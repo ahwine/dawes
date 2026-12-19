@@ -1,0 +1,150 @@
+# Carbonfox 2-line Sharp Prompt Configuration
+"$schema" = "https://starship.rs/config-schema.json"
+
+add_newline = true
+command_timeout = 1000
+palette = "carbonfox"
+
+format = """
+[┌─](fg:muted)\
+$os\
+$username\
+$hostname\
+$directory\
+$git_branch\
+$git_status\
+$python\
+$nodejs\
+$rust\
+$php\
+$golang\
+$docker_context\
+$fill\
+$jobs\
+$cmd_duration\
+$status\
+$time\
+$line_break\
+[└─](fg:muted)$character"""
+
+[palettes.carbonfox]
+bg = "#000000"
+surface = "#111111"
+surface_dim = "#080808"
+fg = "#f2f4f8"
+muted = "#7b7c7e"
+blue = "#78a9ff"
+purple = "#be95ff"
+pink = "#ff7eb6"
+red = "#ee5396"
+green = "#25be6a"
+teal = "#08bdba"
+bright_teal = "#3ddbd9"
+cyan = "#33b1ff"
+
+[fill]
+symbol = " "
+
+[os]
+disabled = false
+style = "bg:surface fg:purple bold"
+format = "[ $symbol]($style)"
+
+[os.symbols]
+Arch = "󰣇 "
+CachyOS = "󰣇 "
+Linux = "󰌽 "
+
+[username]
+show_always = true
+style_user = "bg:surface fg:purple bold"
+style_root = "bg:red fg:bg bold"
+format = "[$user]($style)"
+
+[hostname]
+ssh_only = false
+style = "bg:surface fg:blue bold"
+format = "[@$hostname ]($style)"
+
+[directory]
+style = "bg:surface_dim fg:blue bold"
+truncation_length = 3
+truncation_symbol = "…/"
+read_only = " 󰌾"
+read_only_style = "bg:surface_dim fg:red"
+format = "[ $path ]($style)[$read_only]($read_only_style)"
+
+[git_branch]
+symbol = "󰘬 "
+style = "bg:surface_dim fg:green bold"
+format = "[ $symbol$branch ]($style)"
+
+[git_status]
+style = "bg:surface_dim fg:bright_teal"
+format = "([$all_status$ahead_behind]($style))"
+conflicted = "󰞇 "
+ahead = "⇡${count} "
+behind = "⇣${count} "
+diverged = "⇡${ahead_count}⇣${behind_count} "
+untracked = "?${count} "
+stashed = "*${count} "
+modified = "!${count} "
+staged = "+${count} "
+renamed = "»${count} "
+deleted = "✘${count} "
+
+[python]
+symbol = "󰌠 "
+style = "bg:surface_dim fg:bright_teal"
+format = "[ $symbol$virtualenv ]($style)"
+
+[nodejs]
+symbol = "󰎙 "
+style = "bg:surface_dim fg:green"
+format = "[ $symbol$version ]($style)"
+
+[rust]
+symbol = "󱘗 "
+style = "bg:surface_dim fg:pink"
+format = "[ $symbol$version ]($style)"
+
+[php]
+symbol = "󰌟 "
+style = "bg:surface_dim fg:purple"
+format = "[ $symbol$version ]($style)"
+
+[golang]
+symbol = "󰟓 "
+style = "bg:surface_dim fg:cyan"
+format = "[ $symbol$version ]($style)"
+
+[docker_context]
+symbol = "󰡨 "
+style = "bg:surface_dim fg:blue"
+format = "[ $symbol$context ]($style)"
+
+[jobs]
+threshold = 1
+symbol = "󰒓 "
+style = "bg:surface fg:teal"
+format = "[ $symbol$number ]($style)"
+
+[cmd_duration]
+min_time = 2_000
+style = "bg:surface fg:bright_teal"
+format = "[ 󱎫 $duration ]($style)"
+
+[status]
+disabled = false
+style = "bg:red fg:bg bold"
+format = "[ ✗ $status ]($style)"
+
+[time]
+disabled = false
+time_format = "%H:%M"
+style = "bg:surface_dim fg:cyan"
+format = "[ $time ]($style)"
+
+[character]
+success_symbol = "[❯](bold green)"
+error_symbol = "[❯](bold red)"
