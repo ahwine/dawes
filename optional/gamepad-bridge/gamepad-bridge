@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""Hyprland persistent controller bridge daemon.
+
+Automatically bridges Twin USB Gamepad (0810:*) controllers on hotplug into standard
+virtual Xbox 360 controllers (045e:028e) with fixed Right Stick axes (ABS_RZ->ABS_RX,
+ABS_Z->ABS_RY), analog triggers, rumble forwarding, and Control Center calibration.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+import evdev
+from evdev import AbsInfo, UInput, ecodes as e
+import gi
+
+gi.require_version("GUdev", "1.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import GLib, GUdev
+
+SOCKET_PATH = "/tmp/hypr-gamepad-bridge.sock"
+STATE_FILE = Path.home() / ".config/hypr/control-center-state.json"
+
+UI_BEGIN_FF_UPLOAD = 0xC06855C8
+UI_END_FF_UPLOAD = 0x406855C9
+UI_BEGIN_FF_ERASE = 0xC00C55CA
+UI_END_FF_ERASE = 0x400C55CB
+UI_FF_UPLOAD = 1
+UI_FF_ERASE = 2
+
+EVIOCGBIT_FF_16 = 0x80104535
+EVIOCSFF_IOCTL = 0x40304580
+EVIOCRMFF_IOCTL = 0x40044581
+EVIOCGABS_BASE = 0x80184540
+
+INPUT_EVENT_STRUCT = struct.Struct("<qqHHi")
+INPUT_ABSINFO_STRUCT = struct.Struct("<iiiiii")
+FF_RUMBLE_STRUCT = struct.Struct("<HhHHHHH2xHH28x")
+
+XBOX360_VID = 0x045E
+XBOX360_PID = 0x028E
+XBOX360_VER = 0x0114
+PHYS_PREFIX = "hypr-gamepad-bridge/"
+TWIN_USB_IDS = {("0810", "0001"), ("0810", "0002"), ("0810", "0003"), ("0810", "e301")}
+
+BUTTON_MAP = {
+    0x120: e.BTN_Y,       # Triangle -> Y
+    0x121: e.BTN_B,       # Circle -> B
+    0x122: e.BTN_A,       # Cross -> A
+    0x123: e.BTN_X,       # Square -> X
+    0x124: e.BTN_TL,      # L1 -> LB
+    0x125: e.BTN_TR,      # R1 -> RB
+    0x128: e.BTN_SELECT,  # Select -> Back
+    0x129: e.BTN_START,   # Start -> Start
+    0x12A: e.BTN_THUMBL,  # L3
+    0x12B: e.BTN_THUMBR,  # R3
+}
+
+TRIGGER_MAP = {
+    0x126: e.ABS_Z,   # L2 -> LT
+    0x127: e.ABS_RZ,  # R2 -> RT
+}
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def _ev_num(p: Path) -> int:
+    m = re.search(r"(\d+)$", p.name)
+    return int(m.group(1)) if m else 9999
+
+
+def discover_twin_controllers() -> list[dict]:
+    """Return physical Twin USB Gamepad (0810:*) event nodes sorted by (js_idx, ev_idx)."""
+    sys_input = Path("/sys/class/input")
+    if not sys_input.is_dir():
+        return []
+
+    found = []
+    for ev_dir in sorted(sys_input.glob("event*"), key=_ev_num):
+        dev_dir = ev_dir / "device"
+        if not dev_dir.exists():
+            continue
+        phys = _read_text(dev_dir / "phys")
+        if phys.startswith(PHYS_PREFIX):
+            continue
+        vid = _read_text(dev_dir / "id/vendor").lower().zfill(4)
+        pid = _read_text(dev_dir / "id/product").lower().zfill(4)
+        if (vid, pid) not in TWIN_USB_IDS:
+            continue
+        ev_path = f"/dev/input/{ev_dir.name}"
+        if not os.access(ev_path, os.R_OK):
+            continue
+        js_nodes = sorted(p.name for p in dev_dir.glob("js*"))
+        js_name = js_nodes[0] if js_nodes else ""
+        js_idx = int(m.group(1)) if (js_name and (m := re.search(r"(\d+)$", js_name))) else 9999
+        uniq = _read_text(dev_dir / "uniq")
+        ident_tail = uniq or phys or js_name or ev_dir.name
+        node_tag = js_name or ev_dir.name
+        cal_key = f"{vid}:{pid}:{ident_tail}:{node_tag}" if (uniq or phys) else f"{vid}:{pid}:{ident_tail}"
+        found.append({
+            "event_path": ev_path,
+            "js_name": js_name,
+            "js_idx": js_idx,
+            "ev_idx": _ev_num(ev_dir),
+            "name": _read_text(dev_dir / "name") or "Twin USB Gamepad",
+            "vid": vid,
+            "pid": pid,
+            "cal_key": cal_key,
+        })
+
+    found.sort(key=lambda c: (c["js_idx"], c["ev_idx"]))
+    return found
+
+
+def load_calibration(cal_key: str) -> tuple[int, dict]:
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        entry = data.get("controllers", {}).get("calibration", {}).get(cal_key, {})
+        dz = max(0, min(30, int(entry.get("deadzone_pct", 5))))
+        centers = {str(k): float(v) for k, v in (entry.get("centers") or {}).items()}
+        return dz, centers
+    except Exception:
+        return 5, {}
+
+
+class SlotBridge:
+    """Bridges one physical Twin USB Gamepad event node into one virtual Xbox 360 pad."""
+
+    def __init__(self, slot: int, info: dict, dpad_as_ls: bool = False):
+        self.slot = slot
+        self.info = info
+        self.dpad_as_ls = dpad_as_ls
+        self.in_fd = None
+        self.in_writable = False
+        self.has_rumble = False
+        self.ui = None
+        self.axes = {}
+        self.ff_id_map = {}
+        self.ls_x = 0
+        self.ls_y = 0
+        self.hat_x = 0
+        self.hat_y = 0
+        self._last_emitted: dict[tuple[int, int], int] = {}
+        self._stop = threading.Event()
+        self._thread = None
+        self._cal_lock = threading.Lock()
+        self.deadzone_pct, self.centers = load_calibration(info["cal_key"])
+
+    def reload_calibration(self):
+        dz, centers = load_calibration(self.info["cal_key"])
+        with self._cal_lock:
+            self.deadzone_pct = dz
+            self.centers = centers
+
+    def start(self):
+        try:
+            self.in_fd = os.open(self.info["event_path"], os.O_RDWR | os.O_NONBLOCK)
+            self.in_writable = True
+        except PermissionError:
+            self.in_fd = os.open(self.info["event_path"], os.O_RDONLY | os.O_NONBLOCK)
+            self.in_writable = False
+
+        for code in (0x00, 0x01, 0x02, 0x05, 0x10, 0x11):
+            buf = bytearray(24)
+            try:
+                fcntl.ioctl(self.in_fd, EVIOCGABS_BASE + code, buf, True)
+                val, mn, mx, _fuzz, _flat, _res = INPUT_ABSINFO_STRUCT.unpack(buf)
+                self.axes[code] = {"val": val, "min": mn, "max": mx}
+            except OSError:
+                self.axes[code] = {
+                    "val": 128 if code < 0x10 else 0,
+                    "min": 0 if code < 0x10 else -1,
+                    "max": 255 if code < 0x10 else 1,
+                }
+
+        if self.in_writable:
+            ff_bits = bytearray(16)
+            try:
+                fcntl.ioctl(self.in_fd, EVIOCGBIT_FF_16, ff_bits, True)
+                self.has_rumble = bool((ff_bits[e.FF_RUMBLE // 8] >> (e.FF_RUMBLE % 8)) & 1)
+            except OSError:
+                self.has_rumble = False
+
+        cap = {
+            e.EV_KEY: [
+                e.BTN_A, e.BTN_B, e.BTN_X, e.BTN_Y,
+                e.BTN_TL, e.BTN_TR, e.BTN_SELECT, e.BTN_START,
+                e.BTN_MODE, e.BTN_THUMBL, e.BTN_THUMBR,
+            ],
+            e.EV_ABS: [
+                (e.ABS_X, AbsInfo(0, -32768, 32767, 16, 128, 0)),
+                (e.ABS_Y, AbsInfo(0, -32768, 32767, 16, 128, 0)),
+                (e.ABS_Z, AbsInfo(0, 0, 255, 0, 0, 0)),
+                (e.ABS_RX, AbsInfo(0, -32768, 32767, 16, 128, 0)),
+                (e.ABS_RY, AbsInfo(0, -32768, 32767, 16, 128, 0)),
+                (e.ABS_RZ, AbsInfo(0, 0, 255, 0, 0, 0)),
+                (e.ABS_HAT0X, AbsInfo(0, -1, 1, 0, 0, 0)),
+                (e.ABS_HAT0Y, AbsInfo(0, -1, 1, 0, 0, 0)),
+            ],
+        }
+        if self.has_rumble:
+            cap[e.EV_FF] = [e.FF_RUMBLE]
+
+        self.ui = UInput(
+            cap,
+            name="Microsoft X-Box 360 pad",
+            vendor=XBOX360_VID,
+            product=XBOX360_PID,
+            version=XBOX360_VER,
+            bustype=e.BUS_USB,
+            phys=f"{PHYS_PREFIX}p{self.slot}",
+            max_effects=16 if self.has_rumble else 0,
+        )
+        os.set_blocking(self.ui.fd, False)
+
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+
+    def _map_stick_val(self, src_code: int, raw_val: int) -> int:
+        ax = self.axes.get(src_code)
+        if not ax:
+            return 0
+        span = ax["max"] - ax["min"]
+        if span <= 0:
+            return 0
+        with self._cal_lock:
+            dz = self.deadzone_pct / 100.0
+            center = float(self.centers.get(str(src_code), 0.0))
+        mid = (ax["max"] + ax["min"]) * 0.5
+        unit = ((raw_val - mid) / (span * 0.5)) - center
+        unit = max(-1.0, min(1.0, unit))
+        if abs(unit) <= dz:
+            return 0
+        scaled = (abs(unit) - dz) / max(0.01, 1.0 - dz)
+        scaled = min(1.0, scaled)
+        return max(-32768, min(32767, int(round(math.copysign(scaled, unit) * 32767))))
+
+    def _emit_events(self, events: list[tuple[int, int, int]]):
+        if not events or self.ui is None:
+            return
+        try:
+            for et, ec, ev in events:
+                self.ui.write(et, ec, ev)
+            self.ui.syn()
+        except OSError:
+            pass
+
+    def _handle_uinput_ff(self, code: int, request_id: int):
+        if self.ui is None:
+            return
+        if code == UI_FF_UPLOAD:
+            buf = bytearray(struct.pack("<Ii96x", request_id, 0))
+            try:
+                fcntl.ioctl(self.ui.fd, UI_BEGIN_FF_UPLOAD, buf, True)
+                virt_id = struct.unpack_from("<h", buf, 10)[0]
+                eff_type = struct.unpack_from("<H", buf, 8)[0]
+                retval = 0
+                if self.has_rumble and eff_type == e.FF_RUMBLE:
+                    length = struct.unpack_from("<H", buf, 18)[0]
+                    delay = struct.unpack_from("<H", buf, 20)[0]
+                    strong = struct.unpack_from("<H", buf, 24)[0]
+                    weak = struct.unpack_from("<H", buf, 26)[0]
+                    phys_id = self.ff_id_map.get(virt_id, -1)
+                    ff_pkt = bytearray(
+                        FF_RUMBLE_STRUCT.pack(e.FF_RUMBLE, phys_id, 0, 0, 0, length, delay, strong, weak)
+                    )
+                    try:
+                        fcntl.ioctl(self.in_fd, EVIOCSFF_IOCTL, ff_pkt, True)
+                        self.ff_id_map[virt_id] = struct.unpack_from("<h", ff_pkt, 2)[0]
+                    except OSError:
+                        retval = -22
+                struct.pack_into("<i", buf, 4, retval)
+                fcntl.ioctl(self.ui.fd, UI_END_FF_UPLOAD, buf, True)
+            except OSError:
+                pass
+        elif code == UI_FF_ERASE:
+            buf = bytearray(struct.pack("<IiI", request_id, 0, 0))
+            try:
+                fcntl.ioctl(self.ui.fd, UI_BEGIN_FF_ERASE, buf, True)
+                virt_id = struct.unpack_from("<I", buf, 8)[0]
+                phys_id = self.ff_id_map.pop(virt_id, None)
+                if phys_id is not None and self.in_writable:
+                    try:
+                        fcntl.ioctl(self.in_fd, EVIOCRMFF_IOCTL, struct.pack("<i", phys_id))
+                    except OSError:
+                        pass
+                fcntl.ioctl(self.ui.fd, UI_END_FF_ERASE, buf, True)
+            except OSError:
+                pass
+
+    def _run_loop(self):
+        fds = [self.in_fd] + ([self.ui.fd] if self.has_rumble and self.ui else [])
+        while not self._stop.is_set():
+            try:
+                rlist, _, _ = select.select(fds, [], [], 0.1)
+            except (OSError, ValueError):
+                break
+
+            for fd in rlist:
+                if fd == self.in_fd:
+                    try:
+                        raw = os.read(self.in_fd, INPUT_EVENT_STRUCT.size * 64)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        return
+                    if not raw:
+                        return
+                    out = []
+                    def _queue(et: int, ec: int, ev: int):
+                        key = (et, ec)
+                        if self._last_emitted.get(key) != ev:
+                            self._last_emitted[key] = ev
+                            out.append((et, ec, ev))
+
+                    for i in range(len(raw) // INPUT_EVENT_STRUCT.size):
+                        _s, _u, et, ec, ev = INPUT_EVENT_STRUCT.unpack_from(raw, i * INPUT_EVENT_STRUCT.size)
+                        if et == e.EV_SYN and ec == e.SYN_REPORT:
+                            if out:
+                                self._emit_events(out)
+                                out.clear()
+                        elif et == e.EV_KEY:
+                            if ec in BUTTON_MAP:
+                                _queue(e.EV_KEY, BUTTON_MAP[ec], 1 if ev else 0)
+                            elif ec in TRIGGER_MAP:
+                                _queue(e.EV_ABS, TRIGGER_MAP[ec], 255 if ev else 0)
+                        elif et == e.EV_ABS:
+                            if ec in self.axes:
+                                self.axes[ec]["val"] = ev
+                            if ec in (0x00, 0x01):
+                                mapped = self._map_stick_val(ec, ev)
+                                if ec == 0x00:
+                                    self.ls_x = mapped
+                                    val = (self.hat_x * 32767) if (self.dpad_as_ls and self.hat_x) else self.ls_x
+                                    _queue(e.EV_ABS, e.ABS_X, val)
+                                else:
+                                    self.ls_y = mapped
+                                    val = (self.hat_y * 32767) if (self.dpad_as_ls and self.hat_y) else self.ls_y
+                                    _queue(e.EV_ABS, e.ABS_Y, val)
+                            elif ec == 0x05:
+                                # Hardware ABS_RZ (0x05) is Right Stick X on 0810:0001
+                                _queue(e.EV_ABS, e.ABS_RX, self._map_stick_val(0x05, ev))
+                            elif ec == 0x02:
+                                # Hardware ABS_Z (0x02) is Right Stick Y on 0810:0001
+                                _queue(e.EV_ABS, e.ABS_RY, self._map_stick_val(0x02, ev))
+                            elif ec == 0x10:
+                                hx = max(-1, min(1, ev))
+                                self.hat_x = hx
+                                if self.dpad_as_ls:
+                                    _queue(e.EV_ABS, e.ABS_X, (hx * 32767) if hx else self.ls_x)
+                                else:
+                                    _queue(e.EV_ABS, e.ABS_HAT0X, hx)
+                            elif ec == 0x11:
+                                hy = max(-1, min(1, ev))
+                                self.hat_y = hy
+                                if self.dpad_as_ls:
+                                    _queue(e.EV_ABS, e.ABS_Y, (hy * 32767) if hy else self.ls_y)
+                                else:
+                                    _queue(e.EV_ABS, e.ABS_HAT0Y, hy)
+                    if out:
+                        self._emit_events(out)
+
+                elif self.ui is not None and fd == self.ui.fd:
+                    try:
+                        raw = os.read(self.ui.fd, INPUT_EVENT_STRUCT.size * 16)
+                    except (BlockingIOError, OSError):
+                        continue
+                    for i in range(len(raw) // INPUT_EVENT_STRUCT.size):
+                        _s, _u, et, ec, ev = INPUT_EVENT_STRUCT.unpack_from(raw, i * INPUT_EVENT_STRUCT.size)
+                        if et == 0x0101:  # EV_UINPUT
+                            self._handle_uinput_ff(ec, ev)
+                        elif et == e.EV_FF and self.has_rumble and ec in self.ff_id_map:
+                            try:
+                                os.write(self.in_fd, INPUT_EVENT_STRUCT.pack(0, 0, e.EV_FF, self.ff_id_map[ec], ev))
+                            except OSError:
+                                pass
+
+    def stop(self):
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        if self.ui is not None:
+            try:
+                self.ui.close()
+            except OSError:
+                pass
+            self.ui = None
+        if self.in_fd is not None:
+            try:
+                os.close(self.in_fd)
+            except OSError:
+                pass
+            self.in_fd = None
+
+
+class GamepadBridgeDaemon:
+    """Manages virtual Xbox 360 bridges across hotplug events and per-game mode overrides."""
+
+    def __init__(self):
+        self.loop = GLib.MainLoop()
+        self.gudev = GUdev.Client.new(["input"])
+        self.bridges: dict[int, SlotBridge] = {}
+        self.mode = "all"
+        self.dpad_as_ls = False
+        self.hold_pid: int | None = None
+        self._auto_sober_p1 = False
+        self._resync_id = 0
+        self._state_mtime = self._get_state_mtime()
+        self._sock_server = None
+
+        self.gudev.connect("uevent", self._on_uevent)
+        self._setup_socket()
+        GLib.timeout_add(1500, self._periodic_check)
+        self.reconcile()
+
+    @staticmethod
+    def _get_state_mtime() -> float:
+        try:
+            return STATE_FILE.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _on_uevent(self, _client, _action: str, dev: GUdev.Device):
+        name = dev.get_name() or ""
+        if not name.startswith("event"):
+            return
+        if (dev.get_property("ID_INPUT_JOYSTICK") or "") != "1":
+            # Also trigger resync on remove when ID_INPUT_JOYSTICK may be cleared
+            if _action != "remove":
+                return
+        if self._resync_id:
+            GLib.source_remove(self._resync_id)
+        self._resync_id = GLib.timeout_add(180, self._debounced_reconcile)
+
+    def _debounced_reconcile(self) -> bool:
+        self._resync_id = 0
+        self.reconcile()
+        return False
+
+    @staticmethod
+    def _is_sober_running() -> bool:
+        """Detect running Sober Flatpak processes so P1-only works even without sober-wrap."""
+        uid = os.getuid()
+        try:
+            for entry in os.scandir("/proc"):
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    if os.stat(entry.path).st_uid != uid:
+                        continue
+                    raw = Path(entry.path, "cmdline").read_bytes()
+                    if b"sober-wrap" in raw:
+                        continue
+                    if b"org.vinegarhq.Sober" in raw or b"/app/bin/sober" in raw or b"\x00sober\x00" in raw:
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return False
+
+    def _periodic_check(self) -> bool:
+        if self.hold_pid is not None:
+            try:
+                os.kill(self.hold_pid, 0)
+            except ProcessLookupError:
+                self.hold_pid = None
+                if (self.mode != "all" or self.dpad_as_ls) and not self._is_sober_running():
+                    self.mode = "all"
+                    self.dpad_as_ls = False
+                    self.reconcile()
+            except PermissionError:
+                pass
+
+        if self.hold_pid is None:
+            sober_active = self._is_sober_running()
+            if sober_active:
+                self._auto_sober_p1 = True
+                if self.mode != "p1_only" or self.dpad_as_ls:
+                    self.mode = "p1_only"
+                    self.dpad_as_ls = False
+                    self.reconcile()
+            elif self._auto_sober_p1:
+                self._auto_sober_p1 = False
+                if self.mode == "p1_only" and not self.dpad_as_ls:
+                    self.mode = "all"
+                    self.reconcile()
+
+        mtime = self._get_state_mtime()
+        if mtime != self._state_mtime:
+            self._state_mtime = mtime
+            for br in self.bridges.values():
+                br.reload_calibration()
+        return True
+
+    def reconcile(self):
+        phys_list = discover_twin_controllers()
+        desired_slots: dict[int, dict] = {}
+        if self.mode == "all":
+            for idx, info in enumerate(phys_list[:2], start=1):
+                desired_slots[idx] = info
+        elif self.mode == "p1_only" and phys_list:
+            desired_slots[1] = phys_list[0]
+
+        for slot in sorted(list(self.bridges.keys()), reverse=True):
+            target = desired_slots.get(slot)
+            cur = self.bridges[slot]
+            if not target or cur.info["event_path"] != target["event_path"]:
+                cur.stop()
+                del self.bridges[slot]
+
+        for slot in sorted(desired_slots.keys()):
+            if slot in self.bridges:
+                self.bridges[slot].dpad_as_ls = bool(self.dpad_as_ls and slot == 1)
+                continue
+            br = SlotBridge(slot, desired_slots[slot], dpad_as_ls=bool(self.dpad_as_ls and slot == 1))
+            try:
+                br.start()
+                self.bridges[slot] = br
+                # Brief stagger ensures P1 registers before P2 in Wine/SDL index order
+                if len(desired_slots) > 1 and slot == 1:
+                    time.sleep(0.1)
+            except OSError:
+                br.stop()
+
+    def _setup_socket(self):
+        sock_p = Path(SOCKET_PATH)
+        if sock_p.exists():
+            try:
+                sock_p.unlink()
+            except OSError:
+                pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
+        srv.listen(8)
+        srv.setblocking(False)
+        self._sock_server = srv
+        GLib.io_add_watch(srv.fileno(), GLib.IO_IN, self._on_socket_accept)
+
+    def _on_socket_accept(self, _fd, _cond) -> bool:
+        try:
+            conn, _ = self._sock_server.accept()
+        except OSError:
+            return True
+        try:
+            conn.settimeout(0.5)
+            req = conn.recv(256).decode("utf-8", errors="ignore").strip()
+            parts = req.split()
+            cmd = parts[0].lower() if parts else "status"
+            resp = {"ok": True, "mode": self.mode, "dpad_as_ls": self.dpad_as_ls}
+
+            if cmd == "mode" and len(parts) >= 2 and parts[1] in ("all", "p1_only", "off"):
+                self.mode = parts[1]
+                self.hold_pid = int(parts[2]) if (len(parts) >= 3 and parts[2].isdigit()) else None
+                self.dpad_as_ls = "dpad_as_ls" in parts[2:]
+                self.reconcile()
+                resp["mode"] = self.mode
+                resp["dpad_as_ls"] = self.dpad_as_ls
+            elif cmd == "reload":
+                for br in self.bridges.values():
+                    br.reload_calibration()
+            resp["slots"] = {
+                s: {"name": b.info["name"], "event_path": b.info["event_path"], "js": b.info["js_name"]}
+                for s, b in sorted(self.bridges.items())
+            }
+            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        except Exception as exc:
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+        finally:
+            conn.close()
+        return True
+
+    def run(self):
+        def _quit(*_):
+            self.loop.quit()
+
+        def _reload(*_):
+            GLib.idle_add(lambda: [br.reload_calibration() for br in self.bridges.values()] and False)
+
+        signal.signal(signal.SIGTERM, _quit)
+        signal.signal(signal.SIGINT, _quit)
+        signal.signal(signal.SIGUSR1, _reload)
+        try:
+            self.loop.run()
+        finally:
+            for br in list(self.bridges.values()):
+                br.stop()
+            self.bridges.clear()
+            if self._sock_server:
+                try:
+                    self._sock_server.close()
+                except OSError:
+                    pass
+            try:
+                Path(SOCKET_PATH).unlink()
+            except OSError:
+                pass
+
+
+def main() -> int:
+    GamepadBridgeDaemon().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

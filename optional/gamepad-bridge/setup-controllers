@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+printf '%s\n' \
+  uinput \
+  uhid \
+  joydev \
+  xpad \
+  hid_playstation \
+  hid_nintendo \
+  hid_sony \
+  hid_dr \
+  hid_pl \
+  hid_gaff > /etc/modules-load.d/controllers.conf
+
+printf '%s\n' 'options bluetooth disable_ertm=1' > /etc/modprobe.d/bluetooth-controllers.conf
+
+printf '%s\n' \
+  'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", GROUP="input", MODE="0660"' \
+  'SUBSYSTEM=="hidraw", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="uaccess", GROUP="input", MODE="0660"' \
+  'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c|045e|057e|28de|2dc8|046d|0f0d|20d6|0e6f|1532|2f24|3537|044f|0079|0e8f|0810", TAG+="uaccess", GROUP="input", MODE="0660"' \
+  > /etc/udev/rules.d/71-controllers-hidraw.rules
+
+systemctl enable --now ds-inhibit.service
+systemctl restart systemd-modules-load.service
+udevadm control --reload-rules
+udevadm trigger
+echo "Controller system setup complete."

@@ -1,0 +1,2085 @@
+diff --git a/docs/usage.md b/docs/usage.md
+index 3ec8033..76a966f 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -259,6 +259,22 @@ or the GitHub shortcode: `:red hea` → ❤️. Enter copies.
+ searches it. Enter copies the entry again. The pane on the right shows the selected entry in full:
+ the whole text, scrollable and wrapped, or the image.
+ 
++Hold **Shift + Up/Down** to select a range in the same list. Releasing Shift keeps the
++selection; **Space** toggles the focused entry, and **Ctrl+click** toggles a clicked entry.
++Drag any selected row to attach the whole selection to a browser upload area or copy it into
++a file manager. Images retain their original bytes and format; each text entry becomes a
++separate UTF-8 `.txt` file. The drag icon shows an image preview or document icon and a count.
++On Hyprland the panel becomes transparent and moves behind application windows during
++the drag. Its Wayland surface keeps serving the files to the destination under the pointer. Once the drop
++finishes (or is cancelled), the same panel returns with its selection, scroll, and preview
++preserved. If a destination never acknowledges the drag, Super+V recalls the selection.
++
++**Ctrl+S** (or **Ctrl+Enter** while selecting) saves the files to a chosen folder without
++overwriting existing files. Enter and copy/paste shortcuts do not copy while bulk selection
++is active. **Esc** clears the selection first; press it again to close the history. A cancelled
++or rejected drag keeps the selection. The existing search, grouping, and preview pane stay in
++place throughout.
++
+ Entries are grouped by when you copied them: Today, Yesterday, 3 days ago, Last week… Pinned
+ clips stay on top under their own header. cliphist keeps no dates, so on Linux the server notes
+ when each entry shows up (in `clipboard-times.json`); entries from before it ran go under Older.
+diff --git a/packaging/arch/PKGBUILD.local b/packaging/arch/PKGBUILD.local
+new file mode 100644
+index 0000000..72724b2
+--- /dev/null
++++ b/packaging/arch/PKGBUILD.local
+@@ -0,0 +1,40 @@
++# Builds the edited checkout as an update of the existing zunder package.
++# Invoke through tools/build-local-package.sh; no extra launcher or service.
++pkgname=zunder
++pkgver=0.6.0
++pkgrel=7
++pkgdesc='Terminal-styled launcher and ALT+TAB switcher with clipboard multi-file drag'
++arch=('x86_64' 'aarch64')
++url='https://github.com/elyesghazel/zunder'
++license=('MIT')
++depends=('gtk4' 'gtk4-layer-shell' 'wl-clipboard' 'hyprland')
++makedepends=('cargo')
++optdepends=('grim: window previews' 'cliphist: clipboard history' 'fd: file search'
++            'curl: currency conversion' 'ttf-jetbrains-mono-nerd: default glyphs')
++source=()
++sha256sums=()
++
++: "${ZUNDER_SOURCE_DIR:?Use tools/build-local-package.sh from the edited checkout}"
++
++build() {
++    cd "$ZUNDER_SOURCE_DIR"
++    CARGO_TARGET_DIR="$ZUNDER_SOURCE_DIR/target" cargo build --locked --offline --profile fast
++}
++
++check() {
++    cd "$ZUNDER_SOURCE_DIR"
++    CARGO_TARGET_DIR="$ZUNDER_SOURCE_DIR/target" cargo test --locked --offline --profile fast
++}
++
++package() {
++    cd "$ZUNDER_SOURCE_DIR"
++    install -Dm755 target/fast/zunder "$pkgdir/usr/bin/zunder"
++    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/zunder/LICENSE"
++    install -Dm644 README.md "$pkgdir/usr/share/doc/zunder/README.md"
++    cp -r docs "$pkgdir/usr/share/doc/zunder/"
++    install -Dm755 -t "$pkgdir/usr/share/zunder/plugins" examples/plugins/*
++    install -Dm644 assets/logo.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/zunder.svg"
++    for size in 16 22 24 32 48 64 128 256 512; do
++        install -Dm644 "assets/icons/zunder-$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/zunder.png"
++    done
++}
+diff --git a/src/clipboard_bulk.rs b/src/clipboard_bulk.rs
+new file mode 100644
+index 0000000..847255e
+--- /dev/null
++++ b/src/clipboard_bulk.rs
+@@ -0,0 +1,268 @@
++//! Clipboard range selection and lossless, separate-file export.
++//! Kept independent of GTK so the selection and file operations can be tested headlessly.
++
++use std::collections::BTreeSet;
++use std::fs::{self, OpenOptions};
++use std::io::{self, Write};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++#[derive(Default)]
++pub struct Selection {
++    pub selected: BTreeSet<usize>,
++    anchor: Option<usize>,
++    base: BTreeSet<usize>,
++}
++
++impl Selection {
++    pub fn clear(&mut self) {
++        self.selected.clear();
++        self.release();
++    }
++
++    pub fn release(&mut self) {
++        self.anchor = None;
++        self.base.clear();
++    }
++
++    pub fn range(&mut self, from: usize, to: usize) {
++        let anchor = *self.anchor.get_or_insert_with(|| {
++            self.base = self.selected.clone();
++            self.base.remove(&from);
++            from
++        });
++        self.selected = self.base.clone();
++        self.selected.extend(anchor.min(to)..=anchor.max(to));
++    }
++
++    pub fn toggle(&mut self, index: usize) {
++        self.release();
++        if !self.selected.remove(&index) {
++            self.selected.insert(index);
++        }
++    }
++}
++
++pub struct Payload {
++    pub bytes: Vec<u8>,
++    pub extension: String,
++}
++
++fn write_new(directory: &Path, index: usize, payload: &Payload) -> io::Result<PathBuf> {
++    if payload.extension.is_empty() || !payload.extension.bytes().all(|c| c.is_ascii_alphanumeric())
++    {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Invalid clipboard file extension",
++        ));
++    }
++    let kind = if payload.extension == "txt" {
++        "Text"
++    } else {
++        "Image"
++    };
++    for suffix in 0..10000 {
++        let extra = if suffix == 0 {
++            String::new()
++        } else {
++            format!("_{suffix}")
++        };
++        let path = directory.join(format!(
++            "Clipboard_{kind}_{:02}{extra}.{}",
++            index + 1,
++            payload.extension
++        ));
++        let mut options = OpenOptions::new();
++        options.write(true).create_new(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            options.mode(0o600);
++        }
++        match options.open(&path) {
++            Ok(mut file) => {
++                if let Err(error) = file.write_all(&payload.bytes).and_then(|_| file.flush()) {
++                    drop(file);
++                    let _ = fs::remove_file(&path);
++                    return Err(error);
++                }
++                return Ok(path);
++            }
++            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
++            Err(error) => return Err(error),
++        }
++    }
++    Err(io::Error::new(
++        io::ErrorKind::AlreadyExists,
++        "No free clipboard filename",
++    ))
++}
++
++/// Save every entry separately. On failure remove only files made by this batch.
++pub fn save(directory: &Path, payloads: &[Payload]) -> io::Result<Vec<PathBuf>> {
++    let mut paths = Vec::new();
++    for (index, payload) in payloads.iter().enumerate() {
++        match write_new(directory, index, payload) {
++            Ok(path) => paths.push(path),
++            Err(error) => {
++                for path in paths {
++                    let _ = fs::remove_file(path);
++                }
++                return Err(error);
++            }
++        }
++    }
++    Ok(paths)
++}
++
++static NEXT_BATCH: AtomicU64 = AtomicU64::new(0);
++
++/// Real files let Chromium, Firefox, and native file managers receive the same batch.
++pub fn stage(root: &Path, payloads: &[Payload]) -> io::Result<Vec<PathBuf>> {
++    fs::create_dir_all(root)?;
++    let timestamp = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_nanos();
++    let directory = loop {
++        let serial = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
++        let path = root.join(format!("drag-{timestamp}-{}-{serial}", std::process::id()));
++        let mut builder = fs::DirBuilder::new();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::DirBuilderExt;
++            builder.mode(0o700);
++        }
++        match builder.create(&path) {
++            Ok(()) => break path,
++            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
++            Err(error) => return Err(error),
++        }
++    };
++    match save(&directory, payloads) {
++        Ok(paths) => Ok(paths),
++        Err(error) => {
++            let _ = fs::remove_dir_all(directory);
++            Err(error)
++        }
++    }
++}
++
++/// Browsers may read files after drag-end, so keep them until a later day's startup.
++pub fn cleanup(root: &Path) {
++    let Ok(entries) = fs::read_dir(root) else {
++        return;
++    };
++    for entry in entries.flatten() {
++        if !entry.file_name().to_string_lossy().starts_with("drag-") {
++            continue;
++        }
++        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
++            continue;
++        };
++        if meta.is_dir()
++            && meta
++                .modified()
++                .ok()
++                .and_then(|t| t.elapsed().ok())
++                .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60))
++        {
++            let _ = fs::remove_dir_all(entry.path());
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn temp() -> PathBuf {
++        let path = std::env::temp_dir().join(format!(
++            "zunder-bulk-test-{}-{}",
++            std::process::id(),
++            NEXT_BATCH.fetch_add(1, Ordering::Relaxed)
++        ));
++        fs::create_dir(&path).unwrap();
++        path
++    }
++
++    fn payload(bytes: &[u8], extension: &str) -> Payload {
++        Payload {
++            bytes: bytes.to_vec(),
++            extension: extension.into(),
++        }
++    }
++
++    #[test]
++    fn shift_range_extends_and_shrinks_in_visual_order() {
++        let mut s = Selection::default();
++        s.range(0, 1);
++        s.range(1, 3);
++        assert_eq!(s.selected, BTreeSet::from([0, 1, 2, 3]));
++        s.range(3, 1);
++        assert_eq!(s.selected, BTreeSet::from([0, 1]));
++        s.release();
++        assert_eq!(s.selected, BTreeSet::from([0, 1]));
++    }
++
++    #[test]
++    fn non_contiguous_selection_survives_a_new_shift_range() {
++        let mut s = Selection::default();
++        s.toggle(0);
++        s.toggle(7);
++        s.range(7, 5);
++        assert_eq!(s.selected, BTreeSet::from([0, 5, 6, 7]));
++        s.release();
++        s.toggle(6);
++        assert_eq!(s.selected, BTreeSet::from([0, 5, 7]));
++        s.clear();
++        assert!(s.selected.is_empty());
++    }
++
++    #[test]
++    fn four_texts_remain_four_exact_files_and_names_never_overwrite() {
++        let directory = temp();
++        let items: Vec<_> = (0..4)
++            .map(|i| payload(format!("text {i}\n日本語\t\n").as_bytes(), "txt"))
++            .collect();
++        let first = save(&directory, &items).unwrap();
++        let second = save(&directory, &items).unwrap();
++        assert_eq!(first.len(), 4);
++        for ((a, b), item) in first.iter().zip(&second).zip(&items) {
++            assert_ne!(a, b);
++            assert_eq!(fs::read(a).unwrap(), item.bytes);
++            assert_eq!(fs::read(b).unwrap(), item.bytes);
++        }
++        fs::remove_dir_all(directory).unwrap();
++    }
++
++    #[test]
++    fn mixed_batch_preserves_image_bytes_and_order() {
++        let directory = temp();
++        let items = [
++            payload(b"\x89PNG\r\n\x1a\nimage", "png"),
++            payload(b"text", "txt"),
++            payload(b"\xff\xd8\xffimage", "jpg"),
++        ];
++        let paths = stage(&directory, &items).unwrap();
++        for (path, item) in paths.iter().zip(&items) {
++            assert_eq!(fs::read(path).unwrap(), item.bytes);
++        }
++        cleanup(&directory);
++        assert!(paths.iter().all(|p| p.exists()));
++        fs::remove_dir_all(directory).unwrap();
++    }
++
++    #[test]
++    fn failed_batch_removes_only_its_files() {
++        let directory = temp();
++        let keep = directory.join("Clipboard_Text_01.txt");
++        fs::write(&keep, b"existing").unwrap();
++        let items = [payload(b"new", "txt"), payload(b"invalid", "../../escape")];
++        assert!(save(&directory, &items).is_err());
++        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
++        assert_eq!(fs::read(&keep).unwrap(), b"existing");
++        fs::remove_dir_all(directory).unwrap();
++    }
++}
+diff --git a/src/config.rs b/src/config.rs
+index 7f11a98..992aa74 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -76,7 +76,7 @@ impl Default for Config {
+             start_apps: 24,
+             disabled: Vec::new(),
+             hide_windows: Vec::new(),
+-            update_check: true,
++            update_check: false,
+             tray: true,
+             clipboard_history: true,
+             win_v: true,
+diff --git a/src/main.rs b/src/main.rs
+index 86d2130..4b4b7cf 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4,6 +4,7 @@
+ mod actions;
+ mod auth;
+ mod changelog_window;
++mod clipboard_bulk;
+ // Linux keeps its history in cliphist; the tests run everywhere
+ #[cfg(any(not(target_os = "linux"), test))]
+ #[cfg_attr(target_os = "linux", allow(dead_code))]
+diff --git a/src/providers/clipboard.rs b/src/providers/clipboard.rs
+index d8ee2eb..874c7d2 100644
+--- a/src/providers/clipboard.rs
++++ b/src/providers/clipboard.rs
+@@ -16,6 +16,7 @@ use own as source;
+ pub struct Clipboard;
+ 
+ const PREFIX: &str = "clip";
++#[cfg(not(target_os = "linux"))]
+ const SHOWN: usize = 300;
+ const GLYPH: &str = "\u{f0ea}";
+ const IMAGE_GLYPH: &str = "\u{f03e}";
+@@ -51,6 +52,11 @@ impl Provider for Clipboard {
+         }
+         source::history(cx, cx.query[PREFIX.len()..].trim())
+     }
++
++    fn reload(&mut self) {
++        #[cfg(target_os = "linux")]
++        cliphist::invalidate();
++    }
+ }
+ 
+ /// Dates new clipboard entries as they're copied, for as long as the server runs. cliphist keeps
+@@ -60,6 +66,31 @@ pub fn watch() {
+     cliphist::watch();
+ }
+ 
++/// Decode the original history payload, without executing its clipboard-write action.
++pub fn can_export(item: &Item) -> bool {
++    item.pin.is_some() || (item.id.starts_with(PINNED) && matches!(item.action, Action::Copy(_) | Action::CopyImage(_)))
++}
++
++pub fn export_payload(item: &Item) -> Result<crate::clipboard_bulk::Payload, String> {
++    let bytes = if let Some(pin) = &item.pin {
++        source::content(pin).ok_or("Clipboard entry is no longer available")?
++    } else if item.id.starts_with(PINNED) {
++        match &item.action {
++            Action::Copy(text) => text.as_bytes().to_vec(),
++            Action::CopyImage(path) => std::fs::read(path).map_err(|e| e.to_string())?,
++            _ => return Err("This is not a clipboard history entry".into()),
++        }
++    } else { return Err("This is not a clipboard history entry".into()); };
++    let image_path = item.image.as_deref().or_else(|| match &item.action {
++        Action::CopyImage(path) => Some(path.as_str()),
++        _ => None,
++    });
++    let extension = if let Some(path) = image_path {
++        std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("png").to_owned()
++    } else { "txt".to_owned() };
++    Ok(crate::clipboard_bulk::Payload { bytes, extension })
++}
++
+ fn date_of(t: i64) -> Option<DateTime<Local>> {
+     Local.timestamp_opt(t, 0).single()
+ }
+@@ -129,6 +160,7 @@ mod cliphist {
+     use std::io::{BufRead, BufReader};
+     use std::path::PathBuf;
+     use std::process::{Command, Stdio};
++    use std::sync::atomic::{AtomicBool, Ordering};
+     use std::sync::{LazyLock, Mutex};
+     use std::thread;
+     use std::time::Duration;
+@@ -136,14 +168,121 @@ mod cliphist {
+     use chrono::Local;
+     use regex::Regex;
+ 
+-    use super::{GLYPH, IMAGE_GLYPH, SHOWN, day_group, time_hint};
++    use super::{GLYPH, IMAGE_GLYPH, day_group, time_hint};
+     use crate::engine::Ctx;
+     use crate::item::{Action, Item, Text, shell_quote};
+ 
++    /// Rows rendered in the list. Searching still scans the entire cliphist history and ranks the
++    /// best matches first, so older entries remain instantly findable by typing.
++    const ROWS: usize = 50;
++
++    #[derive(Clone, Debug, PartialEq, Eq)]
++    struct Entry {
++        id: String,
++        id_num: Option<u64>,
++        preview: String,
++        line: String,
++        image: bool,
++        title: String,
++        ext: Option<String>,
++    }
++
++    #[derive(Default)]
++    struct Cache {
++        loaded: bool,
++        missing: bool,
++        entries: Vec<Entry>,
++    }
++
++    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
++    static DIRTY: AtomicBool = AtomicBool::new(true);
++
++    pub fn invalidate() {
++        DIRTY.store(true, Ordering::Release);
++    }
++
++    fn parse_entries(stdout: &str) -> Vec<Entry> {
++        stdout
++            .lines()
++            .filter_map(|line| {
++                let (id, preview) = line.split_once('\t')?;
++                let image = preview.starts_with("[[ binary data");
++                let (title, ext) = if image {
++                    let (t, e) = parse_image_meta(preview);
++                    (t, Some(e))
++                } else {
++                    (preview.trim().replace('\t', " "), None)
++                };
++                Some(Entry {
++                    id: id.to_owned(),
++                    id_num: id.parse().ok(),
++                    preview: preview.to_owned(),
++                    line: line.to_owned(),
++                    image,
++                    title,
++                    ext,
++                })
++            })
++            .collect()
++    }
++
++    fn load_entries() -> Result<Vec<Entry>, ()> {
++        if !DIRTY.load(Ordering::Acquire) {
++            let cache = CACHE.lock().unwrap();
++            if cache.loaded {
++                return if cache.missing { Err(()) } else { Ok(cache.entries.clone()) };
++            }
++        }
++        let result = match Command::new("cliphist").arg("list").output() {
++            Ok(out) => Ok(parse_entries(&String::from_utf8_lossy(&out.stdout))),
++            Err(_) => Err(()),
++        };
++        let mut cache = CACHE.lock().unwrap();
++        cache.loaded = true;
++        match &result {
++            Ok(entries) => {
++                cache.missing = false;
++                cache.entries = entries.clone();
++            }
++            Err(()) => {
++                cache.missing = true;
++                cache.entries.clear();
++            }
++        }
++        DIRTY.store(false, Ordering::Release);
++        result
++    }
++
++    fn select_entries<'a>(
++        entries: &'a [Entry],
++        rest: &str,
++        limit: usize,
++        mut score_fn: impl FnMut(&str, &str) -> Option<i64>,
++    ) -> Vec<(i64, &'a Entry)> {
++        if rest.is_empty() {
++            return entries.iter().take(limit).map(|e| (0, e)).collect();
++        }
++        let mut matched: Vec<(i64, usize, &'a Entry)> = entries
++            .iter()
++            .enumerate()
++            .filter_map(|(idx, e)| {
++                let mut best = score_fn(rest, &e.preview);
++                if e.image {
++                    if let Some(title_score) = score_fn(rest, &e.title) {
++                        best = Some(best.map_or(title_score, |s| s.max(title_score)));
++                    }
++                }
++                best.map(|score| (score, idx, e))
++            })
++            .collect();
++        matched.sort_by_key(|(score, idx, _)| (std::cmp::Reverse(*score), *idx));
++        matched.into_iter().take(limit).map(|(score, _, e)| (score, e)).collect()
++    }
++
+     pub fn history(cx: &Ctx, rest: &str) -> Vec<Item> {
+-        let out = match Command::new("cliphist").arg("list").output() {
+-            Ok(out) => out,
+-            Err(_) => {
++        let entries = match load_entries() {
++            Ok(entries) => entries,
++            Err(()) => {
+                 return vec![crate::providers::missing_tool(
+                     "cliphist",
+                     "keeps the clipboard history",
+@@ -151,33 +290,44 @@ mod cliphist {
+                 )];
+             }
+         };
+-        let seen = SEEN.lock().unwrap().clone();
+-        let newest = seen.keys().max().copied().unwrap_or(0);
++        let ranked = select_entries(&entries, rest, ROWS, |pat, text| cx.matcher_score(pat, text));
++        let (seen, newest) = {
++            let guard = SEEN.lock().unwrap();
++            let newest = guard.keys().max().copied().unwrap_or(0);
++            (guard.clone(), newest)
++        };
+         let now = Local::now();
+-        String::from_utf8_lossy(&out.stdout)
+-            .lines()
+-            .filter_map(|line| {
+-                let (id, preview) = line.split_once('\t')?;
+-                let score = if rest.is_empty() { 0 } else { cx.matcher_score(rest, preview)? };
+-                Some((score, id, preview, line))
+-            })
+-            .take(SHOWN)
++        let now_ts = now.timestamp();
++        let today = now.date_naive();
++        let runtime_clip_dir = dirs::runtime_dir().map(|d| d.join("zunder-clip"));
++
++        ranked
++            .into_iter()
+             .enumerate()
+-            .map(|(i, (score, id, preview, line))| {
+-                let image = preview.starts_with("[[ binary data");
+-                let at = copied_at(id, &seen, newest, now.timestamp());
++            .map(|(i, (score, entry))| {
++                let at = copied_at_num(entry.id_num, &seen, newest, now_ts);
++                let img_path = if entry.image {
++                    runtime_clip_dir.as_ref().map(|dir| {
++                        let ext = entry.ext.as_deref().unwrap_or("png");
++                        dir.join(format!("{}.{ext}", entry.id)).to_string_lossy().into_owned()
++                    })
++                } else {
++                    None
++                };
++                let image_cmd = img_path.as_deref().map(|path| decode_cmd_for_path(path, &entry.line));
+                 Item {
+-                    title: if image { image_title(preview) } else { preview.trim().replace('\t', " ") },
+-                    image: image.then(|| image_path(id, preview)).flatten(),
+-                    image_cmd: image.then(|| decode_cmd(id, preview, line)).flatten(),
+-                    text: (!image).then(|| Text::Command(format!("printf '%s' {} | cliphist decode", shell_quote(line)))),
++                    title: entry.title.clone(),
++                    image: img_path,
++                    image_cmd,
++                    text: (!entry.image)
++                        .then(|| Text::Command(format!("printf '%s' {} | cliphist decode", shell_quote(&entry.line)))),
+                     hint: at.map(|t| time_hint(t, now)).unwrap_or_default(),
+-                    group: day_group(at, now.date_naive()),
+-                    glyph: if image { IMAGE_GLYPH.into() } else { GLYPH.into() },
+-                    subtitle: if image { "image".into() } else { String::new() },
+-                    pin: Some(line.to_owned()),
++                    group: day_group(at, today),
++                    glyph: if entry.image { IMAGE_GLYPH.into() } else { GLYPH.into() },
++                    subtitle: if entry.image { "image".into() } else { String::new() },
++                    pin: Some(entry.line.clone()),
+                     // cliphist decode takes the whole list line on stdin
+-                    action: Action::Run(format!("printf '%s' {} | cliphist decode | wl-copy", shell_quote(line))),
++                    action: Action::Run(format!("printf '%s' {} | cliphist decode | wl-copy", shell_quote(&entry.line))),
+                     score: score * 1000 - i as i64,
+                     ..Default::default()
+                 }
+@@ -215,10 +365,16 @@ mod cliphist {
+     /// Records `at` for every entry not seen yet and forgets entries cliphist dropped.
+     fn stamp(at: i64) {
+         let Ok(out) = Command::new("cliphist").arg("list").output() else { return };
+-        let ids: HashSet<u64> = String::from_utf8_lossy(&out.stdout)
+-            .lines()
+-            .filter_map(|l| l.split_once('\t')?.0.parse().ok())
+-            .collect();
++        let stdout = String::from_utf8_lossy(&out.stdout);
++        let entries = parse_entries(&stdout);
++        let ids: HashSet<u64> = entries.iter().filter_map(|e| e.id_num).collect();
++        {
++            let mut cache = CACHE.lock().unwrap();
++            cache.loaded = true;
++            cache.missing = false;
++            cache.entries = entries;
++            DIRTY.store(false, Ordering::Release);
++        }
+         let mut seen = SEEN.lock().unwrap();
+         let before = seen.clone();
+         seen.retain(|id, _| ids.contains(id));
+@@ -232,14 +388,19 @@ mod cliphist {
+ 
+     /// When entry `id` was copied. One newer than anything recorded was copied just now and the
+     /// watcher hasn't caught up yet; before the first look at the history nothing is dated.
+-    fn copied_at(id: &str, seen: &HashMap<u64, i64>, newest: u64, now: i64) -> Option<i64> {
+-        let id: u64 = id.parse().ok()?;
++    fn copied_at_num(id: Option<u64>, seen: &HashMap<u64, i64>, newest: u64, now: i64) -> Option<i64> {
++        let id = id?;
+         match seen.get(&id) {
+             Some(&t) => (t > 0).then_some(t),
+             None => (!seen.is_empty() && id > newest).then_some(now),
+         }
+     }
+ 
++    #[cfg(test)]
++    fn copied_at(id: &str, seen: &HashMap<u64, i64>, newest: u64, now: i64) -> Option<i64> {
++        copied_at_num(id.parse().ok(), seen, newest, now)
++    }
++
+     /// The decoded content of a cliphist list line.
+     pub fn content(line: &str) -> Option<Vec<u8>> {
+         Command::new("sh")
+@@ -253,31 +414,23 @@ mod cliphist {
+     static BINARY: LazyLock<Regex> =
+         LazyLock::new(|| Regex::new(r"binary data ([\d.]+ \w+) (\w+) (\d+x\d+)").unwrap());
+ 
+-    /// `[[ binary data 120 KiB png 800x600 ]]` → `png 800×600 · 120 KiB`
+-    fn image_title(preview: &str) -> String {
++    /// `[[ binary data 120 KiB png 800x600 ]]` → (`png 800×600 · 120 KiB`, `png`)
++    fn parse_image_meta(preview: &str) -> (String, String) {
+         match BINARY.captures(preview) {
+-            Some(c) => format!("{} {} · {}", &c[2], c[3].replace('x', "×"), &c[1]),
+-            None => preview.trim().to_owned(),
++            Some(c) => (format!("{} {} · {}", &c[2], c[3].replace('x', "×"), &c[1]), c[2].to_owned()),
++            None => (preview.trim().to_owned(), "png".into()),
+         }
+     }
+ 
+-    /// Where a clipboard image is decoded to: $XDG_RUNTIME_DIR/zunder-clip/<id>.<ext>
+-    fn image_path(id: &str, preview: &str) -> Option<String> {
+-        let ext = BINARY.captures(preview).map(|c| c[2].to_owned()).unwrap_or_else(|| "png".into());
+-        let path: PathBuf = dirs::runtime_dir()?.join("zunder-clip").join(format!("{id}.{ext}"));
+-        Some(path.to_string_lossy().into_owned())
+-    }
+-
+     /// Decodes it there; the preview pane runs this the first time the entry is selected.
+-    fn decode_cmd(id: &str, preview: &str, line: &str) -> Option<String> {
+-        let path = image_path(id, preview)?;
++    fn decode_cmd_for_path(path: &str, line: &str) -> String {
+         let tmp = format!("{path}.tmp");
+-        Some(format!(
++        format!(
+             "mkdir -p \"$(dirname {p})\" && printf '%s' {l} | cliphist decode > {t} && mv {t} {p}",
+-            p = shell_quote(&path),
++            p = shell_quote(path),
+             l = shell_quote(line),
+             t = shell_quote(&tmp)
+-        ))
++        )
+     }
+ 
+     #[cfg(test)]
+@@ -293,6 +446,37 @@ mod cliphist {
+             assert_eq!(copied_at("4", &seen, 6, 999), None);
+             assert_eq!(copied_at("7", &HashMap::new(), 0, 999), None);
+         }
++
++        #[test]
++        fn ranks_entire_history_before_capping_rows() {
++            let mut raw = String::new();
++            for i in (1..=600).rev() {
++                if i == 10 {
++                    raw.push_str(&format!("{i}\texact target query\n"));
++                } else {
++                    raw.push_str(&format!("{i}\tsome entry {i}\n"));
++                }
++            }
++            let entries = parse_entries(&raw);
++            assert_eq!(entries.len(), 600);
++
++            let empty = select_entries(&entries, "", ROWS, |_, _| Some(1));
++            assert_eq!(empty.len(), ROWS);
++            assert_eq!(empty[0].1.id, "600");
++
++            let matched = select_entries(&entries, "target", ROWS, |pat, text| {
++                if text.contains(pat) {
++                    Some(100)
++                } else if text.contains("entry") {
++                    Some(10)
++                } else {
++                    None
++                }
++            });
++            assert_eq!(matched.len(), ROWS);
++            assert_eq!(matched[0].1.id, "10");
++            assert_eq!(matched[1].1.id, "600");
++        }
+     }
+ }
+ 
+@@ -419,4 +603,46 @@ mod tests {
+         assert_eq!(time_hint(ts(2026, 10, 1, 9), now), "1 Oct");
+         assert_eq!(time_hint(ts(2025, 10, 1, 9), now), "1 Oct 2025");
+     }
++
++    #[test]
++    fn pinned_text_exports_exact_content_without_clipboard_write() {
++        let text = "first line\n日本語\tsecond line\n";
++        let item = crate::item::Item {
++            id: "clip:test".into(),
++            action: crate::item::Action::Copy(text.into()),
++            ..Default::default()
++        };
++        assert!(super::can_export(&item));
++        let payload = super::export_payload(&item).unwrap();
++        assert_eq!(payload.extension, "txt");
++        assert_eq!(payload.bytes, text.as_bytes());
++    }
++
++    #[test]
++    fn pinned_image_exports_original_file_without_reencoding() {
++        let path = std::env::temp_dir().join(format!("zunder-export-image-{}.png", std::process::id()));
++        let bytes = b"\x89PNG\r\n\x1a\noriginal image bytes";
++        std::fs::write(&path, bytes).unwrap();
++        let item = crate::item::Item {
++            id: "clip:test-image".into(),
++            action: crate::item::Action::CopyImage(path.to_string_lossy().into_owned()),
++            ..Default::default()
++        };
++        assert!(super::can_export(&item));
++        let payload = super::export_payload(&item).unwrap();
++        assert_eq!(payload.extension, "png");
++        assert_eq!(payload.bytes, bytes);
++        std::fs::remove_file(path).unwrap();
++    }
++
++    #[test]
++    fn non_clipboard_actions_are_not_exportable() {
++        let item = crate::item::Item {
++            id: "app:test".into(),
++            action: crate::item::Action::Copy("not a clipboard entry".into()),
++            ..Default::default()
++        };
++        assert!(!super::can_export(&item));
++        assert!(super::export_payload(&item).is_err());
++    }
+ }
+diff --git a/src/providers/mod.rs b/src/providers/mod.rs
+index f06a7df..0acb8ee 100644
+--- a/src/providers/mod.rs
++++ b/src/providers/mod.rs
+@@ -25,7 +25,6 @@ pub fn all() -> Vec<Box<dyn Provider>> {
+     vec![
+         Box::new(welcome::Welcome),
+         Box::new(setup::Setup),
+-        Box::new(update::Update),
+         Box::new(calc::Calc),
+         Box::new(time::Time),
+         Box::new(convert::Convert),
+diff --git a/src/providers/update.rs b/src/providers/update.rs
+index 113e78b..763dc8b 100644
+--- a/src/providers/update.rs
++++ b/src/providers/update.rs
+@@ -1,3 +1,4 @@
++#![allow(dead_code)]
+ //! Start screen notice when a newer zunder is out. Checks GitHub at most once a day, in the
+ //! background; turn it off with `update_check = false`. Enter updates (in a terminal on Linux,
+ //! through `update install` on Windows). `update` checks right now, whatever the setting says.
+diff --git a/src/style.css b/src/style.css
+index f7db029..15c6361 100644
+--- a/src/style.css
++++ b/src/style.css
+@@ -94,6 +94,13 @@ row:selected .glyph  { color: @accent; }
+ row:selected .title  { font-weight: bold; }
+ row:selected .hint   { color: @muted; }
+ 
++/* Clipboard bulk selection reuses the existing row, marker, and theme palette. */
++list.results > row.clipboard-selected { background: @sel; }
++row.clipboard-selected .marker { color: @accent; }
++row.clipboard-selected .title { font-weight: bold; }
++.clipboard-drag { background: @bg; color: @fg; border: 1px solid @accent; padding: 6px; }
++.clipboard-drag-count { color: @accent; font-weight: bold; padding: 3px 6px; }
++
+ /* ── footer ───────────────────────────── */
+ .footer { padding: 10px 24px 0; }
+ .key    { color: @muted; margin-right: 6px; }
+@@ -164,3 +171,5 @@ flowbox.workspaces > flowboxchild { padding: 0; background: none; }
+ .workspace { background: alpha(@hover, 0.6); border-radius: 12px; padding: 8px; }
+ .group-title { color: @faint; font-size: 0.9em; margin: 2px 8px 8px; }
+ .switch-hint { color: @faint; font-size: 0.85em; margin-top: 12px; }
++
++window.zunder.clipboard-transferring { background: transparent; box-shadow: none; }
+diff --git a/src/ui.rs b/src/ui.rs
+index e5c8473..ced2daf 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -1,5 +1,7 @@
+ //! The overlay: a full-screen dimmed layer surface with a terminal-styled panel in the middle.
+ 
++mod clipboard;
++
+ use std::cell::RefCell;
+ use std::path::{Path, PathBuf};
+ use std::process::ExitCode;
+@@ -12,6 +14,7 @@ use gtk::{gdk, glib, graphene, prelude::*};
+ use gtk4 as gtk;
+ 
+ use crate::actions;
++use crate::clipboard_bulk;
+ use crate::config;
+ use crate::settings_window;
+ use crate::store;
+@@ -24,6 +27,8 @@ use crate::ipc;
+ const SWITCH_HINT: &str = "↵ focus   ^↵ bring here   ^W close   ^M minimize   ^1-9 move   ^K more   type to search";
+ const PLACEHOLDER: &str = "search apps, windows, commands…";
+ const PREVIEW_WIDTH: i32 = 420;
++const PREVIEW_DEBOUNCE_MS: u64 = 70;
++const PREVIEW_TEXT_CAP: usize = 12_000;
+ /// The switcher's window screenshots get a wider column than launcher image previews.
+ const SWITCH_PREVIEW_WIDTH: i32 = 760;
+ const ICON_SIZE: i32 = 20;
+@@ -44,6 +49,11 @@ struct State {
+     /// One per item: the row and its `▏` marker.
+     rows: Vec<(gtk::ListBoxRow, gtk::Label)>,
+     selected: usize,
++    bulk: clipboard_bulk::Selection,
++    has_bulk_styles: bool,
++    active_drag: Option<(gdk::Drag, gtk::DragSource)>,
++    drag_image: Option<PathBuf>,
++    saving_clips: bool,
+     switch: bool,
+     /// Opened with `overview`: the switcher stays open until a window is picked (no Alt to release).
+     hold: bool,
+@@ -98,6 +108,8 @@ struct Ui {
+     list: gtk::ListBox,
+     scroll: gtk::ScrolledWindow,
+     status: gtk::Label,
++    footer: gtk::Box,
++    bulk_footer: gtk::Box,
+     /// Which provider took over the prompt: `calc`, `time`, `clip` …; hidden otherwise.
+     chip: gtk::Label,
+     preview: Preview,
+@@ -112,6 +124,8 @@ struct Ui {
+     /// `seq` for background jobs: they stop (and kill their scripts) once it moves on.
+     live: Arc<AtomicU64>,
+     capture_tx: async_channel::Sender<String>,
++    preview_tx: async_channel::Sender<PreviewResult>,
++    preview_seq: Arc<AtomicU64>,
+ }
+ 
+ /// Results from a background job for query `seq`. `first` is its first message (it makes the
+@@ -142,6 +156,36 @@ fn run_job(seq: u64, title: String, job: Job, tx: async_channel::Sender<Batch>,
+     let _ = tx.send_blocking(Batch { seq, title, items, first, done: true });
+ }
+ 
++#[derive(Clone)]
++struct CachedText {
++    body: String,
++    lines: usize,
++    chars: usize,
++}
++
++struct DecodedImage {
++    width: i32,
++    height: i32,
++    rowstride: usize,
++    has_alpha: bool,
++    pixels: Vec<u8>,
++}
++
++enum PreviewResult {
++    Text {
++        seq: u64,
++        cmd: String,
++        cached: CachedText,
++    },
++    Image {
++        seq: u64,
++        cache_key: Option<String>,
++        title: String,
++        meta: String,
++        decoded: Option<DecodedImage>,
++    },
++}
++
+ /// Right-hand pane in ALT+TAB mode: a screenshot of the selected window.
+ struct Preview {
+     pane: gtk::Box,
+@@ -149,7 +193,10 @@ struct Preview {
+     text: gtk::TextView,
+     text_scroll: gtk::ScrolledWindow,
+     /// command → output, so moving through the list doesn't rerun it
+-    text_cache: RefCell<std::collections::HashMap<String, String>>,
++    text_cache: RefCell<std::collections::HashMap<String, CachedText>>,
++    /// image path → scaled texture + metadata, cleared when reopened
++    image_cache: RefCell<std::collections::HashMap<String, (gdk::Texture, String)>>,
++    pending: Rc<RefCell<Option<glib::SourceId>>>,
+     title: gtk::Label,
+     meta: gtk::Label,
+ }
+@@ -325,6 +372,13 @@ impl Ui {
+             footer.append(&label(key, "key"));
+             footer.append(&label(desc, "desc"));
+         }
++        let bulk_footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
++        bulk_footer.add_css_class("footer");
++        for (key, desc) in [("⇧↑↓", "select"), ("space", "toggle"), ("drag", "attach"), ("^S", "save files"), ("esc", "clear")] {
++            bulk_footer.append(&label(key, "key"));
++            bulk_footer.append(&label(desc, "desc"));
++        }
++        bulk_footer.set_visible(false);
+ 
+         let preview = Preview::new();
+         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+@@ -337,6 +391,7 @@ impl Ui {
+         panel.append(&body);
+         panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+         panel.append(&footer);
++        panel.append(&bulk_footer);
+         let groups = gtk::Box::new(gtk::Orientation::Vertical, 0);
+         groups.add_css_class("groups");
+         let groups_scroll = gtk::ScrolledWindow::builder()
+@@ -365,6 +420,7 @@ impl Ui {
+ 
+         let (plugin_tx, plugin_rx) = async_channel::unbounded();
+         let (capture_tx, capture_rx) = async_channel::unbounded::<String>();
++        let (preview_tx, preview_rx) = async_channel::unbounded::<PreviewResult>();
+         let ui = Rc::new(Ui {
+             window,
+             panel,
+@@ -372,6 +428,8 @@ impl Ui {
+             list,
+             scroll,
+             status,
++            footer,
++            bulk_footer,
+             chip,
+             preview,
+             switcher,
+@@ -384,6 +442,11 @@ impl Ui {
+                 items: Vec::new(),
+                 rows: Vec::new(),
+                 selected: 0,
++                bulk: clipboard_bulk::Selection::default(),
++                has_bulk_styles: false,
++                active_drag: None,
++                drag_image: None,
++                saving_clips: false,
+                 switch: false,
+                 hold: false,
+                 seq: 0,
+@@ -399,8 +462,11 @@ impl Ui {
+             plugin_tx,
+             live: Arc::new(AtomicU64::new(0)),
+             capture_tx,
++            preview_tx,
++            preview_seq: Arc::new(AtomicU64::new(0)),
+         });
+         ui.connect();
++        std::thread::spawn(|| clipboard_bulk::cleanup(&clipboard::stage_root()));
+ 
+         // a fresh screenshot landed: redraw if it belongs to the selected window
+         let ui2 = ui.clone();
+@@ -420,10 +486,33 @@ impl Ui {
+             }
+         });
+ 
++        let ui2 = ui.clone();
++        glib::spawn_future_local(async move {
++            while let Ok(result) = preview_rx.recv().await {
++                match result {
++                    PreviewResult::Text { seq, cmd, cached } => {
++                        ui2.preview.text_cache.borrow_mut().insert(cmd, cached.clone());
++                        if ui2.preview_seq.load(Ordering::Acquire) == seq && ui2.state.borrow().preview_column {
++                            ui2.apply_text_preview(&cached);
++                        }
++                    }
++                    PreviewResult::Image { seq, cache_key, title, meta, decoded } => {
++                        let texture = decoded.map(texture_from_decoded);
++                        if let (Some(key), Some(tex)) = (cache_key, &texture) {
++                            ui2.preview.image_cache.borrow_mut().insert(key, (tex.clone(), meta.clone()));
++                        }
++                        if ui2.preview_seq.load(Ordering::Acquire) == seq && ui2.state.borrow().preview_column {
++                            ui2.apply_image_preview(texture.as_ref(), &title, &meta);
++                        }
++                    }
++                }
++            }
++        });
++
+         let ui2 = ui.clone();
+         glib::spawn_future_local(async move {
+             while let Ok(Batch { seq, title, items, first, done }) = plugin_rx.recv().await {
+-                if ui2.state.borrow().seq != seq {
++                if ui2.state.borrow().seq != seq || ui2.state.borrow().active_drag.is_some() {
+                     continue;
+                 }
+                 let mut sections = ui2.state.borrow().sections.clone();
+@@ -475,6 +564,9 @@ impl Ui {
+                 ui.record(key, mods);
+                 return glib::Propagation::Stop;
+             }
++            if ui.clipboard_key(key, mods) {
++                return glib::Propagation::Stop;
++            }
+             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+             if ui.state.borrow().menu.is_some() && (key == gdk::Key::Escape || (ctrl && key == gdk::Key::k)) {
+                 ui.close_menu();
+@@ -525,6 +617,9 @@ impl Ui {
+         // ALT+TAB: letting go of Alt switches to the selected window
+         let ui = self.clone();
+         keys.connect_key_released(move |_, key, _, _| {
++            if matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R) {
++                ui.state.borrow_mut().bulk.release();
++            }
+             if matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R) && ui.alt_release_switches() {
+                 let i = ui.state.borrow().selected;
+                 ui.activate(i);
+@@ -555,7 +650,8 @@ impl Ui {
+             self.window.connect_is_active_notify(move |w| {
+                 if w.is_active() {
+                     ui.state.borrow_mut().had_focus = true;
+-                } else if w.is_visible() && ui.state.borrow().had_focus && ui.state.borrow().recording.is_none() {
++                } else if w.is_visible() && ui.state.borrow().had_focus && ui.state.borrow().recording.is_none()
++                    && ui.state.borrow().active_drag.is_none() && !ui.state.borrow().saving_clips {
+                     ui.hide();
+                 }
+             });
+@@ -573,6 +669,7 @@ impl Ui {
+         let click = gtk::GestureClick::new();
+         let ui = self.clone();
+         click.connect_released(move |_, _, x, y| {
++            if ui.state.borrow().active_drag.is_some() || ui.state.borrow().saving_clips { return; }
+             let target = if ui.state.borrow().strip { ui.switcher.clone() } else { ui.panel.clone() };
+             let p = ui.window.compute_point(&target, &graphene::Point::new(x as f32, y as f32));
+             if p.is_some_and(|p| !target.contains(f64::from(p.x()), f64::from(p.y()))) {
+@@ -598,7 +695,19 @@ impl Ui {
+     }
+ 
+     fn command(self: &Rc<Self>, cmd: &str) {
+-        let visible = self.window.is_visible();
++        let was_dragging = self.state.borrow().active_drag.is_some();
++        if cmd != "quit" {
++            if self.state.borrow().saving_clips { return; }
++            if was_dragging {
++                if !clipboard::interrupts_drag(cmd) { return; }
++                self.cancel_clipboard_drag();
++                if cmd.strip_prefix("show ") == Some(self.entry.text().as_str()) {
++                    // Super+V explicitly recalls the same selection.
++                    return;
++                }
++            }
++        }
++        let visible = self.window.is_visible() && !was_dragging;
+         if let Some(query) = cmd.strip_prefix("show ") {
+             self.show_with(false, query);
+             self.entry.set_position(-1);
+@@ -675,6 +784,7 @@ impl Ui {
+             s.strip = switch;
+             s.had_focus = false;
+             s.menu = None;
++            s.bulk.clear();
+             s.windows = windows::list();
+             timing("windows", started);
+             crate::providers::setup::reset();
+@@ -699,7 +809,9 @@ impl Ui {
+         self.fit_panel(switch && previews);
+         self.scroll.set_min_content_height(height);
+         self.scroll.set_max_content_height(height);
++        self.cancel_preview_timer();
+         self.preview.text_cache.borrow_mut().clear();
++        self.preview.image_cache.borrow_mut().clear();
+         // a new text searches by itself (the entry's changed signal): search only once
+         if self.entry.text() == query {
+             self.refresh();
+@@ -740,11 +852,16 @@ impl Ui {
+     fn hide(&self) {
+         {
+             let mut s = self.state.borrow_mut();
++            if s.active_drag.is_some() || s.saving_clips { return; }
++            s.bulk.clear();
++            s.has_bulk_styles = false;
+             s.hold = false;
+             s.menu = None;
+             s.seq += 1; // late results are dropped and running plugins stop
+             self.live.store(s.seq, Ordering::Relaxed);
+         }
++        self.cancel_preview_timer();
++        self.preview_seq.fetch_add(1, Ordering::AcqRel);
+         self.window.set_visible(false);
+     }
+ 
+@@ -779,9 +896,10 @@ impl Ui {
+     }
+ 
+     /// Show `sections`. `keep` holds the selection and scroll (late results merging in).
+-    fn render(&self, sections: Vec<Section>, keep: bool) {
++    fn render(self: &Rc<Self>, sections: Vec<Section>, keep: bool) {
+         // same results as on screen (reopening the start screen): keep the rows, just reset
+         if !keep && !sections.is_empty() && self.state.borrow().sections == sections {
++            self.clear_clipboard_selection();
+             let first = {
+                 let s = self.state.borrow();
+                 usize::from(s.switch && s.menu.is_none() && s.items.len() > 1 && self.entry.text().is_empty())
+@@ -796,7 +914,12 @@ impl Ui {
+             self.select(first);
+             return;
+         }
+-        let (previous, scroll) = (self.state.borrow().selected, self.scroll.vadjustment().value());
++        let (previous, scroll) = {
++            let mut s = self.state.borrow_mut();
++            s.bulk.clear();
++            s.has_bulk_styles = false;
++            (s.selected, self.scroll.vadjustment().value())
++        };
+         self.state.borrow_mut().sections = sections.clone();
+         let t = std::time::Instant::now();
+         self.list.remove_all();
+@@ -825,6 +948,9 @@ impl Ui {
+             for item in rest {
+                 let t = std::time::Instant::now();
+                 let (row, marker) = item_row(&item);
++                if crate::providers::clipboard::can_export(&item) {
++                    self.wire_clipboard_drag(&row, items.len());
++                }
+                 self.list.append(&row);
+                 if timing_on() && t.elapsed() > Duration::from_millis(5) {
+                     timing(&format!("    row {:?}", item.title.chars().take(24).collect::<String>()), t);
+@@ -1038,6 +1164,7 @@ impl Ui {
+         }
+         drop(s);
+         self.show_preview();
++        self.sync_clipboard_selection();
+     }
+ 
+     /// The list keeps the configured width; the preview column gets exactly the extra space.
+@@ -1050,6 +1177,8 @@ impl Ui {
+         self.panel.set_size_request(if column { width + preview } else { width }, -1);
+         self.state.borrow_mut().preview_column = column;
+         if !column {
++            self.cancel_preview_timer();
++            self.preview_seq.fetch_add(1, Ordering::AcqRel);
+             self.preview.pane.set_visible(false);
+             // a hidden text view still lays out what it holds (a long clip took 450 ms to select
+             // the next row on Windows): let go of it
+@@ -1061,6 +1190,31 @@ impl Ui {
+         if self.state.borrow().switch { SWITCH_PREVIEW_WIDTH } else { PREVIEW_WIDTH }
+     }
+ 
++    fn cancel_preview_timer(&self) {
++        if let Some(id) = self.preview.pending.borrow_mut().take() {
++            id.remove();
++        }
++    }
++
++    fn apply_text_preview(&self, cached: &CachedText) {
++        self.preview.text.buffer().set_text(&cached.body);
++        self.preview.text_scroll.vadjustment().set_value(0.0);
++        self.preview.picture.set_visible(false);
++        self.preview.text_scroll.set_visible(true);
++        self.preview.title.set_text(&format!("{} {}", cached.lines, if cached.lines == 1 { "line" } else { "lines" }));
++        self.preview.meta.set_text(&format!("{} characters", cached.chars));
++        self.preview.pane.set_visible(true);
++    }
++
++    fn apply_image_preview(&self, texture: Option<&gdk::Texture>, title: &str, meta: &str) {
++        self.preview.text_scroll.set_visible(false);
++        self.preview.picture.set_visible(true);
++        self.preview.picture.set_paintable(texture);
++        self.preview.title.set_text(title);
++        self.preview.meta.set_text(meta);
++        self.preview.pane.set_visible(true);
++    }
++
+     fn show_preview(&self) {
+         let t = std::time::Instant::now();
+         self.show_preview_now();
+@@ -1068,61 +1222,142 @@ impl Ui {
+     }
+ 
+     fn show_preview_now(&self) {
+-        let s = self.state.borrow();
+-        if !s.preview_column {
++        self.cancel_preview_timer();
++        let pseq = self.preview_seq.fetch_add(1, Ordering::AcqRel) + 1;
++        let (preview_column, switch, item) = {
++            let s = self.state.borrow();
++            (s.preview_column, s.switch, s.items.get(s.selected).cloned())
++        };
++        if !preview_column {
+             self.preview.pane.set_visible(false);
+             return;
+         }
+-        let Some(item) = s.items.get(s.selected) else { return };
++        let Some(item) = item else { return };
+         if let Some(text) = &item.text {
+-            let body = match text {
+-                crate::item::Text::Literal(body) => body.clone(),
+-                crate::item::Text::Command(cmd) => self.preview_text(cmd),
+-            };
+-            let lines = body.lines().count();
+-            self.preview.text.buffer().set_text(&body);
+-            self.preview.text_scroll.vadjustment().set_value(0.0);
+-            self.preview.picture.set_visible(false);
+-            self.preview.text_scroll.set_visible(true);
+-            self.preview.title.set_text(&format!("{} {}", lines, if lines == 1 { "line" } else { "lines" }));
+-            self.preview.meta.set_text(&format!("{} characters", body.chars().count()));
+-            self.preview.pane.set_visible(true);
++            match text {
++                crate::item::Text::Literal(body) => {
++                    let cached = summarize_text(body);
++                    self.apply_text_preview(&cached);
++                }
++                crate::item::Text::Command(cmd) => {
++                    if let Some(cached) = self.preview.text_cache.borrow().get(cmd).cloned() {
++                        self.apply_text_preview(&cached);
++                        return;
++                    }
++                    self.preview.text.buffer().set_text("");
++                    self.preview.picture.set_visible(false);
++                    self.preview.text_scroll.set_visible(true);
++                    self.preview.title.set_text(&item.title);
++                    self.preview.meta.set_text("loading…");
++                    self.preview.pane.set_visible(true);
++
++                    let cmd = cmd.clone();
++                    let tx = self.preview_tx.clone();
++                    let live = self.preview_seq.clone();
++                    let pending = self.preview.pending.clone();
++                    let id = glib::timeout_add_local_once(Duration::from_millis(PREVIEW_DEBOUNCE_MS), move || {
++                        *pending.borrow_mut() = None;
++                        if live.load(Ordering::Acquire) != pseq {
++                            return;
++                        }
++                        std::thread::spawn(move || {
++                            if live.load(Ordering::Acquire) != pseq {
++                                return;
++                            }
++                            let out = crate::platform::shell(&cmd).output();
++                            let raw = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
++                            let cached = summarize_text(&raw);
++                            let _ = tx.send_blocking(PreviewResult::Text { seq: pseq, cmd, cached });
++                        });
++                    });
++                    *self.preview.pending.borrow_mut() = Some(id);
++                }
++            }
+             return;
+         }
+-        self.preview.text_scroll.set_visible(false);
+-        self.preview.picture.set_visible(true);
+-        // an image result, or the window screenshot in ALT+TAB
+-        if let (Some(img), Some(cmd)) = (&item.image, &item.image_cmd)
+-            && !Path::new(img).exists()
++        if let Some(img) = &item.image
++            && let Some((texture, meta)) = self.preview.image_cache.borrow().get(img).cloned()
+         {
+-            let _ = crate::platform::shell(cmd).status();
++            self.apply_image_preview(Some(&texture), &item.title, &meta);
++            return;
+         }
+-        let (path, meta) = match (&item.image, &item.preview) {
+-            (Some(img), _) => (Some(PathBuf::from(img)), image_meta(Path::new(img))),
+-            (None, Some(id)) if s.switch => (Some(preview_path(id)), format!("{}  ·  {}", item.subtitle, item.hint)),
+-            _ => (None, "no preview".to_owned()),
++
++        let target_w = self.preview_width() - 36;
++        let target_h = config::get().height;
++        let scale = self.preview.picture.scale_factor();
++        let (path, image_cmd, cache_key, fallback_meta) = match (&item.image, &item.preview) {
++            (Some(img), _) => (Some(PathBuf::from(img)), item.image_cmd.clone(), Some(img.clone()), String::new()),
++            (None, Some(id)) if switch => (
++                Some(preview_path(id)),
++                None,
++                None,
++                format!("{}  ·  {}", item.subtitle, item.hint),
++            ),
++            _ => (None, None, None, "no preview".to_owned()),
++        };
++
++        let Some(path) = path else {
++            self.apply_image_preview(None, &item.title, &fallback_meta);
++            return;
++        };
++
++        self.apply_image_preview(None, &item.title, "loading…");
++        let tx = self.preview_tx.clone();
++        let live = self.preview_seq.clone();
++        let title = item.title.clone();
++        let use_file_meta = item.image.is_some();
++        let delay = if switch { 0 } else { PREVIEW_DEBOUNCE_MS };
++        let spawn_job = move || {
++            if live.load(Ordering::Acquire) != pseq {
++                return;
++            }
++            std::thread::spawn(move || {
++                if live.load(Ordering::Acquire) != pseq {
++                    return;
++                }
++                if let Some(cmd) = image_cmd
++                    && !path.exists()
++                {
++                    let _ = crate::platform::shell(&cmd).status();
++                }
++                if live.load(Ordering::Acquire) != pseq {
++                    return;
++                }
++                let meta = if use_file_meta {
++                    image_meta(&path)
++                } else {
++                    fallback_meta
++                };
++                let decoded = path
++                    .exists()
++                    .then(|| decode_scaled_image(&path, target_w, target_h, scale))
++                    .flatten();
++                let _ = tx.send_blocking(PreviewResult::Image {
++                    seq: pseq,
++                    cache_key,
++                    title,
++                    meta,
++                    decoded,
++                });
++            });
+         };
+-        let texture = path.filter(|p| p.exists()).and_then(|p| {
+-            scaled_texture(&p, self.preview_width() - 36, config::get().height, self.preview.picture.scale_factor())
+-        });
+-        self.preview.picture.set_paintable(texture.as_ref());
+-        self.preview.title.set_text(&item.title);
+-        self.preview.meta.set_text(&meta);
+-        self.preview.pane.set_visible(true);
+-    }
+ 
+-    /// Output of a text-preview command, cut at 50k characters.
+-    fn preview_text(&self, cmd: &str) -> String {
+-        if let Some(cached) = self.preview.text_cache.borrow().get(cmd) {
+-            return cached.clone();
++        if delay == 0 {
++            spawn_job();
++        } else {
++            let pending = self.preview.pending.clone();
++            let id = glib::timeout_add_local_once(Duration::from_millis(delay), move || {
++                *pending.borrow_mut() = None;
++                spawn_job();
++            });
++            *self.preview.pending.borrow_mut() = Some(id);
+         }
+-        let out = crate::platform::shell(cmd).output();
+-        let text: String = out.map(|o| String::from_utf8_lossy(&o.stdout).chars().take(50_000).collect()).unwrap_or_default();
+-        self.preview.text_cache.borrow_mut().insert(cmd.to_owned(), text.clone());
+-        text
+     }
+ 
+     fn activate(self: &Rc<Self>, i: usize) {
++        if !self.state.borrow().bulk.selected.is_empty() || self.state.borrow().active_drag.is_some() || self.state.borrow().saving_clips {
++            return;
++        }
+         let Some(item) = self.state.borrow().items.get(i).cloned() else { return };
+         if let crate::item::Action::Set { key, .. } = &item.action
+             && let Some(target) = self.state.borrow().menu.as_ref().map(|m| m.item.clone())
+@@ -1204,17 +1439,55 @@ impl Preview {
+         pane.append(&text_scroll);
+         pane.append(&title);
+         pane.append(&meta);
+-        Preview { pane, picture, text, text_scroll, text_cache: RefCell::default(), title, meta }
++        Preview {
++            pane,
++            picture,
++            text,
++            text_scroll,
++            text_cache: RefCell::default(),
++            image_cache: RefCell::default(),
++            pending: Rc::default(),
++            title,
++            meta,
++        }
+     }
+ }
+ 
++fn summarize_text(raw: &str) -> CachedText {
++    let lines = raw.lines().count();
++    let chars = raw.chars().count();
++    let body = match raw.char_indices().nth(PREVIEW_TEXT_CAP) {
++        Some((cut, _)) => format!("{}\n…", &raw[..cut]),
++        None => raw.to_owned(),
++    };
++    CachedText { body, lines, chars }
++}
++
++fn decode_scaled_image(path: &Path, width: i32, height: i32, scale: i32) -> Option<DecodedImage> {
++    let scale = scale.max(1);
++    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, width * scale, height * scale, true).ok()?;
++    let width = pixbuf.width();
++    let height = pixbuf.height();
++    let rowstride = usize::try_from(pixbuf.rowstride()).ok()?;
++    let has_alpha = pixbuf.has_alpha();
++    let pixels = pixbuf.read_pixel_bytes().to_vec();
++    Some(DecodedImage { width, height, rowstride, has_alpha, pixels })
++}
++
++fn texture_from_decoded(img: DecodedImage) -> gdk::Texture {
++    let format = if img.has_alpha {
++        gdk::MemoryFormat::R8g8b8a8
++    } else {
++        gdk::MemoryFormat::R8g8b8
++    };
++    let bytes = glib::Bytes::from_owned(img.pixels);
++    gdk::MemoryTexture::new(img.width, img.height, format, &bytes, img.rowstride).upcast()
++}
++
+ /// The image shrunk to the preview pane (in device pixels, so it stays sharp on HiDPI),
+ /// so big photos don't stall the list.
+ fn scaled_texture(path: &Path, width: i32, height: i32, scale: i32) -> Option<gdk::Texture> {
+-    let scale = scale.max(1);
+-    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, width * scale, height * scale, true).ok()?;
+-    #[allow(deprecated)]
+-    Some(gdk::Texture::for_pixbuf(&pixbuf))
++    decode_scaled_image(path, width, height, scale).map(texture_from_decoded)
+ }
+ 
+ /// `1920×1080 · png · 2.4 MB`
+@@ -1588,7 +1861,7 @@ impl Ui {
+         }
+     }
+ 
+-    fn render_menu(&self, query: &str) {
++    fn render_menu(self: &Rc<Self>, query: &str) {
+         let (item, windows) = {
+             let s = self.state.borrow();
+             let Some(menu) = &s.menu else { return };
+diff --git a/src/ui/clipboard.rs b/src/ui/clipboard.rs
+new file mode 100644
+index 0000000..7313494
+--- /dev/null
++++ b/src/ui/clipboard.rs
+@@ -0,0 +1,527 @@
++//! Bulk interactions on the existing clipboard rows, prompt, and preview pane.
++use super::*;
++use gtk::gio;
++
++pub(super) fn stage_root() -> PathBuf {
++    dirs::cache_dir()
++        .unwrap_or_else(std::env::temp_dir)
++        .join("zunder/clipboard-drag")
++}
++
++fn payloads(items: &[Item]) -> Result<Vec<clipboard_bulk::Payload>, String> {
++    items
++        .iter()
++        .map(crate::providers::clipboard::export_payload)
++        .collect()
++}
++
++fn file_uri_list(files: &[gio::File]) -> String {
++    files
++        .iter()
++        .map(|file| format!("{}\r\n", file.uri()))
++        .collect()
++}
++
++fn file_provider(files: &[gio::File]) -> gdk::ContentProvider {
++    let uris = file_uri_list(files);
++    let uri_provider = gdk::ContentProvider::for_bytes(
++        "text/uri-list",
++        &glib::Bytes::from_owned(uris.into_bytes()),
++    );
++    // On Linux, advertise exactly the file format we can serve immediately.
++    // An additional GdkFileList advertises portal formats via GDK's serializers.
++    #[cfg(target_os = "linux")]
++    return uri_provider;
++    #[cfg(not(target_os = "linux"))]
++    {
++        let native_files =
++            gdk::ContentProvider::for_value(&gdk::FileList::from_array(files).to_value());
++        gdk::ContentProvider::new_union(&[uri_provider, native_files])
++    }
++}
++
++pub(super) fn interrupts_drag(cmd: &str) -> bool {
++    matches!(cmd, "toggle" | "hide" | "show") || cmd.starts_with("show ")
++}
++
++impl Ui {
++    fn clipboard_mode(&self) -> bool {
++        let state = self.state.borrow();
++        let query = self.entry.text();
++        !state.switch && state.menu.is_none() && (query == "clip" || query.starts_with("clip "))
++    }
++
++    pub(super) fn clear_clipboard_selection(&self) {
++        let mut state = self.state.borrow_mut();
++        let had_bulk = !state.bulk.selected.is_empty() || state.has_bulk_styles;
++        state.bulk.clear();
++        drop(state);
++        if had_bulk {
++            self.sync_clipboard_selection();
++        }
++    }
++
++    pub(super) fn sync_clipboard_selection(&self) {
++        let (count, items_len) = {
++            let mut state = self.state.borrow_mut();
++            let count = state.bulk.selected.len();
++            if count > 0 || state.has_bulk_styles {
++                for (index, (row, marker)) in state.rows.iter().enumerate() {
++                    let selected = state.bulk.selected.contains(&index);
++                    if selected {
++                        row.add_css_class("clipboard-selected");
++                    } else {
++                        row.remove_css_class("clipboard-selected");
++                    }
++                    marker.set_text(if selected {
++                        "✓"
++                    } else if state.selected == index {
++                        "▌"
++                    } else {
++                        "▏"
++                    });
++                }
++                state.has_bulk_styles = count > 0;
++            }
++            (count, state.items.len())
++        };
++        self.footer.set_visible(count == 0);
++        self.bulk_footer.set_visible(count > 0);
++        if count > 0 {
++            self.status.set_text(&format!("{count} selected"));
++        } else if self.clipboard_mode() {
++            self.status
++                .set_text(&format!("{items_len} results · ⇧↑↓ select"));
++        }
++    }
++
++    pub(super) fn clipboard_key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> bool {
++        if !self.clipboard_mode() {
++            return false;
++        }
++        if self.state.borrow().active_drag.is_some() {
++            return false;
++        }
++        if self.state.borrow().saving_clips {
++            return true;
++        }
++        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
++        let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
++        let bulk = !self.state.borrow().bulk.selected.is_empty();
++        match key {
++            gdk::Key::Up | gdk::Key::Down if shift => {
++                let mut state = self.state.borrow_mut();
++                if state.items.is_empty() {
++                    return true;
++                }
++                let old = state.selected;
++                let next = if key == gdk::Key::Down {
++                    (old + 1).min(state.items.len() - 1)
++                } else {
++                    old.saturating_sub(1)
++                };
++                state.bulk.range(old, next);
++                let eligible: std::collections::BTreeSet<_> = state
++                    .items
++                    .iter()
++                    .enumerate()
++                    .filter_map(|(i, item)| {
++                        crate::providers::clipboard::can_export(item).then_some(i)
++                    })
++                    .collect();
++                state.bulk.selected.retain(|i| eligible.contains(i));
++                drop(state);
++                self.select(next);
++            }
++            gdk::Key::space if bulk || ctrl || self.entry.text().trim() == "clip" => {
++                let mut state = self.state.borrow_mut();
++                let selected = state.selected;
++                if state
++                    .items
++                    .get(selected)
++                    .is_some_and(|item| crate::providers::clipboard::can_export(item))
++                {
++                    state.bulk.toggle(selected);
++                }
++                drop(state);
++                self.sync_clipboard_selection();
++            }
++            gdk::Key::Escape if bulk => self.clear_clipboard_selection(),
++            gdk::Key::s if ctrl => self.save_clipboard_files(),
++            gdk::Key::Return | gdk::Key::KP_Enter if bulk && ctrl => self.save_clipboard_files(),
++            gdk::Key::Return | gdk::Key::KP_Enter if bulk => {}
++            gdk::Key::c
++            | gdk::Key::C
++            | gdk::Key::v
++            | gdk::Key::V
++            | gdk::Key::x
++            | gdk::Key::X
++            | gdk::Key::k
++            | gdk::Key::f
++            | gdk::Key::b
++                if bulk && ctrl => {}
++            _ => return false,
++        }
++        true
++    }
++
++    fn clipboard_items(&self, fallback: usize) -> Vec<Item> {
++        let state = self.state.borrow();
++        if state.bulk.selected.is_empty() {
++            state
++                .items
++                .get(fallback)
++                .filter(|item| crate::providers::clipboard::can_export(item))
++                .cloned()
++                .into_iter()
++                .collect()
++        } else {
++            state
++                .bulk
++                .selected
++                .iter()
++                .filter_map(|&i| state.items.get(i))
++                .filter(|item| crate::providers::clipboard::can_export(item))
++                .cloned()
++                .collect()
++        }
++    }
++
++    pub(super) fn wire_clipboard_drag(self: &Rc<Self>, row: &gtk::ListBoxRow, index: usize) {
++        let click = gtk::GestureClick::new();
++        click.set_button(1);
++        click.set_propagation_phase(gtk::PropagationPhase::Capture);
++        let weak = Rc::downgrade(self);
++        click.connect_pressed(move |gesture, _, _, _| {
++            let Some(ui) = weak.upgrade() else { return };
++            if !ui.clipboard_mode() {
++                return;
++            }
++            let mods = gesture.current_event_state();
++            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
++            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
++            let mut state = ui.state.borrow_mut();
++            if shift {
++                let old = state.selected;
++                state.bulk.range(old, index);
++            } else if ctrl {
++                state.bulk.toggle(index);
++            } else if !state.bulk.selected.is_empty() && !state.bulk.selected.contains(&index) {
++                state.bulk.clear();
++                state.bulk.toggle(index);
++            } else if state.bulk.selected.is_empty() {
++                return; // ordinary single-click keeps Zunder's existing behavior
++            }
++            drop(state);
++            if shift || ctrl {
++                gesture.set_state(gtk::EventSequenceState::Claimed);
++            }
++            ui.select(index);
++        });
++        row.add_controller(click);
++
++        let source = gtk::DragSource::new();
++        source.set_actions(gdk::DragAction::COPY);
++        let weak = Rc::downgrade(self);
++        source.connect_prepare(move |_, _, _| {
++            let ui = weak.upgrade()?;
++            if !ui.clipboard_mode() || ui.state.borrow().saving_clips {
++                return None;
++            }
++            if !ui.state.borrow().bulk.selected.is_empty()
++                && !ui.state.borrow().bulk.selected.contains(&index)
++            {
++                ui.clear_clipboard_selection();
++            }
++            ui.select(index);
++            let items = ui.clipboard_items(index);
++            if items.is_empty() {
++                return None;
++            }
++            let files = match payloads(&items).and_then(|data| {
++                clipboard_bulk::stage(&stage_root(), &data).map_err(|e| e.to_string())
++            }) {
++                Ok(paths) => {
++                    let image = items.first().is_some_and(|item| {
++                        item.image.is_some()
++                            || matches!(item.action, crate::item::Action::CopyImage(_))
++                    });
++                    ui.state.borrow_mut().drag_image =
++                        if image { paths.first().cloned() } else { None };
++                    paths
++                        .into_iter()
++                        .map(gio::File::for_path)
++                        .collect::<Vec<_>>()
++                }
++                Err(error) => {
++                    ui.status.set_text(&format!("drag failed: {error}"));
++                    return None;
++                }
++            };
++            Some(file_provider(&files))
++        });
++        let weak = Rc::downgrade(self);
++        source.connect_drag_begin(move |source, drag| {
++            let Some(ui) = weak.upgrade() else { return };
++            {
++                let mut state = ui.state.borrow_mut();
++                state.active_drag = Some((drag.clone(), source.clone()));
++                state.bulk.release();
++            }
++            let icon = gtk::Box::new(gtk::Orientation::Horizontal, 8);
++            icon.add_css_class("clipboard-drag");
++            let image_path = ui.state.borrow().drag_image.clone();
++            // A mouse drag may precede the deferred preview refresh. Read the
++            // staged batch's first image so its thumbnail always matches.
++            let texture = image_path.as_ref().and_then(|path| {
++                let pixels =
++                    gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 48, 48, true).ok()?;
++                #[allow(deprecated)]
++                Some(gdk::Texture::for_pixbuf(&pixels))
++            });
++            if let Some(paintable) = texture {
++                let picture = gtk::Picture::for_paintable(&paintable);
++                picture.set_size_request(48, 48);
++                picture.set_can_shrink(true);
++                picture.set_content_fit(gtk::ContentFit::Contain);
++                icon.append(&picture);
++            } else {
++                let glyph = gtk::Image::from_icon_name(if image_path.is_some() {
++                    "image-x-generic-symbolic"
++                } else {
++                    "text-x-generic-symbolic"
++                });
++                glyph.set_pixel_size(32);
++                icon.append(&glyph);
++            }
++            let count = ui.clipboard_items(index).len();
++            icon.append(&label(&count.to_string(), "clipboard-drag-count"));
++            gtk::DragIcon::for_drag(drag).set_child(Some(&icon));
++            ui.set_clipboard_drag_overlay(true);
++            // Some receivers acknowledge the drop before finishing the data transfer.
++            // At this point the pointer is released and the staged files remain valid.
++            let weak = Rc::downgrade(&ui);
++            drag.connect_drop_performed(move |drag| {
++                if let Some(ui) = weak.upgrade() {
++                    ui.restore_after_drag(drag, "dropped · selection kept");
++                }
++            });
++        });
++        let weak = Rc::downgrade(self);
++        source.connect_drag_cancel(move |_, drag, _| {
++            if let Some(ui) = weak.upgrade() {
++                ui.restore_after_drag(drag, "drop cancelled · selection kept");
++            }
++            false
++        });
++        let weak = Rc::downgrade(self);
++        source.connect_drag_end(move |_, drag, _| {
++            if let Some(ui) = weak.upgrade() {
++                ui.restore_after_drag(drag, "drop complete · selection kept");
++            }
++        });
++        row.add_controller(source);
++    }
++
++    fn set_clipboard_drag_overlay(&self, active: bool) {
++        // The origin, row and drag icon stay mapped for the entire native drag.
++        // A bottom layer is behind application windows even if GTK recalculates
++        // the input region as the pointer leaves the row.
++        #[cfg(target_os = "linux")]
++        {
++            use gtk4_layer_shell::{Layer, LayerShell};
++            if gtk4_layer_shell::protocol_version() >= 2 {
++                self.window.set_layer(if active {
++                    Layer::Bottom
++                } else {
++                    Layer::Overlay
++                });
++            }
++        }
++        if active {
++            self.window.add_css_class("clipboard-transferring");
++        } else {
++            self.window.remove_css_class("clipboard-transferring");
++        }
++        self.panel.set_opacity(if active { 0.0 } else { 1.0 });
++        self.pass_through_overlay(active);
++    }
++
++    fn restore_after_drag(self: &Rc<Self>, drag: &gdk::Drag, status: &'static str) {
++        // The release must finish dispatching before the backdrop accepts clicks.
++        let ui = self.clone();
++        let drag = drag.clone();
++        glib::idle_add_local_once(move || {
++            let mut state = ui.state.borrow_mut();
++            if !state
++                .active_drag
++                .as_ref()
++                .is_some_and(|(active, _)| active == &drag)
++            {
++                return;
++            }
++            state.active_drag = None;
++            state.drag_image = None;
++            drop(state);
++            ui.set_clipboard_drag_overlay(false);
++            ui.sync_clipboard_selection();
++            ui.status.set_text(status);
++        });
++    }
++
++    pub(super) fn cancel_clipboard_drag(&self) {
++        let mut state = self.state.borrow_mut();
++        let Some((drag, source)) = state.active_drag.take() else {
++            return;
++        };
++        state.drag_image = None;
++        drop(state);
++        if source.drag().as_ref() == Some(&drag) {
++            source.drag_cancel();
++        }
++        self.set_clipboard_drag_overlay(false);
++        self.sync_clipboard_selection();
++    }
++
++    /// Keep the file chooser's parent mapped while the chooser has input.
++    fn pass_through_overlay(&self, pass: bool) {
++        #[cfg(target_os = "linux")]
++        {
++            use gtk4_layer_shell::{KeyboardMode, LayerShell};
++            self.window.set_keyboard_mode(if pass {
++                KeyboardMode::None
++            } else {
++                KeyboardMode::Exclusive
++            });
++        }
++        if let Some(surface) = self.window.surface() {
++            let empty = gtk::cairo::Region::create();
++            surface.set_input_region(if pass { Some(&empty) } else { None });
++        }
++        self.window.set_opacity(if pass { 0.0 } else { 1.0 });
++        if let Some(surface) = self.window.surface() {
++            surface.queue_render();
++        }
++    }
++
++    fn save_clipboard_files(self: &Rc<Self>) {
++        let items = self.clipboard_items(self.state.borrow().selected);
++        if items.is_empty() || self.state.borrow().saving_clips {
++            return;
++        }
++        self.state.borrow_mut().saving_clips = true;
++        self.pass_through_overlay(true);
++        let dialog = gtk::FileDialog::builder()
++            .title(format!("Save {} separate files", items.len()))
++            .modal(true)
++            .build();
++        let weak = Rc::downgrade(self);
++        dialog.select_folder(
++            Some(&self.window),
++            None::<&gio::Cancellable>,
++            move |result| {
++                let Some(ui) = weak.upgrade() else { return };
++                ui.pass_through_overlay(false);
++                let folder = match result {
++                    Ok(folder) => folder,
++                    Err(_) => {
++                        ui.state.borrow_mut().saving_clips = false;
++                        return;
++                    }
++                };
++                let Some(path) = folder.path() else {
++                    ui.state.borrow_mut().saving_clips = false;
++                    ui.status.set_text("choose a local folder");
++                    return;
++                };
++                ui.status.set_text("saving separate files…");
++                let (tx, rx) = async_channel::bounded(1);
++                std::thread::spawn(move || {
++                    let result = payloads(&items).and_then(|data| {
++                        clipboard_bulk::save(&path, &data).map_err(|e| e.to_string())
++                    });
++                    let _ = tx.send_blocking(result);
++                });
++                glib::spawn_future_local(async move {
++                    let Ok(result) = rx.recv().await else { return };
++                    ui.state.borrow_mut().saving_clips = false;
++                    match result {
++                        Ok(paths) => {
++                            ui.clear_clipboard_selection();
++                            ui.status
++                                .set_text(&format!("saved {} separate files", paths.len()));
++                        }
++                        Err(error) => ui.status.set_text(&format!("save failed: {error}")),
++                    }
++                });
++            },
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn explicit_shortcuts_can_recover_an_unacknowledged_drag() {
++        for command in ["toggle", "show", "show clip ", "hide"] {
++            assert!(interrupts_drag(command));
++        }
++        for command in ["alt-up", "reload", "reload-binds"] {
++            assert!(!interrupts_drag(command));
++        }
++    }
++
++    #[test]
++    fn browser_transfer_has_four_separate_escaped_file_uris() {
++        let files: Vec<_> = (1..=4)
++            .map(|i| gio::File::for_path(format!("/tmp/clipboard folder # 日本語/item {i}.txt")))
++            .collect();
++        let uris = file_uri_list(&files);
++        assert!(uris.ends_with("\r\n"));
++        let lines: Vec<_> = uris.split_terminator("\r\n").collect();
++        assert_eq!(lines.len(), 4);
++        for (line, file) in lines.into_iter().zip(files) {
++            assert!(!line.contains(' '));
++            assert!(line.contains("%23"));
++            assert_eq!(gio::File::for_uri(line).path(), file.path());
++        }
++    }
++
++    #[test]
++    fn native_drag_provider_transfers_each_file_to_the_receiver() {
++        // Normal GTK startup registers the MIME deserializers. Registration
++        // happens even on test machines without a display to connect to.
++        let _ = gtk::init();
++        let files: Vec<_> = (1..=4)
++            .map(|i| gio::File::for_path(format!("/tmp/clipboard item {i}.txt")))
++            .collect();
++        let provider = file_provider(&files);
++        assert!(provider.formats().contain_mime_type("text/uri-list"));
++        #[cfg(target_os = "linux")]
++        assert_eq!(provider.formats().mime_types(), ["text/uri-list"]);
++        let output = gio::MemoryOutputStream::new_resizable();
++        glib::MainContext::new()
++            .block_on(provider.write_mime_type_future(
++                "text/uri-list",
++                &output,
++                glib::Priority::DEFAULT,
++            ))
++            .unwrap();
++        output.close(None::<&gio::Cancellable>).unwrap();
++        let bytes = output.steal_as_bytes();
++        assert_eq!(bytes.as_ref(), file_uri_list(&files).as_bytes());
++        let native = glib::MainContext::new()
++            .block_on(gdk::content_deserialize_future(
++                &gio::MemoryInputStream::from_bytes(&bytes),
++                "text/uri-list",
++                gdk::FileList::static_type(),
++                glib::Priority::DEFAULT,
++            ))
++            .unwrap()
++            .get::<gdk::FileList>()
++            .unwrap();
++        assert_eq!(file_uri_list(&native.files()), file_uri_list(&files));
++    }
++}
+diff --git a/tools/build-local-package.sh b/tools/build-local-package.sh
+new file mode 100755
+index 0000000..394c71b
+--- /dev/null
++++ b/tools/build-local-package.sh
+@@ -0,0 +1,16 @@
++#!/usr/bin/env bash
++set -euo pipefail
++if (( EUID == 0 )); then
++    echo 'Run this build as your desktop user, without sudo.' >&2
++    exit 1
++fi
++project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
++export ZUNDER_SOURCE_DIR="$project_dir"
++export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
++build_dir="$project_dir/target/local-package"
++mkdir -p "$build_dir"
++install -m644 "$project_dir/packaging/arch/PKGBUILD.local" "$build_dir/PKGBUILD"
++cd "$build_dir"
++makepkg --force --cleanbuild --noconfirm
++echo 'Built and tested the replacement zunder package:'
++makepkg --packagelist
+diff --git a/tools/install-local-package.sh b/tools/install-local-package.sh
+new file mode 100755
+index 0000000..38093db
+--- /dev/null
++++ b/tools/install-local-package.sh
+@@ -0,0 +1,43 @@
++#!/usr/bin/env bash
++set -euo pipefail
++project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
++"$project_dir/tools/build-local-package.sh"
++export ZUNDER_SOURCE_DIR="$project_dir"
++cd "$project_dir/target/local-package"
++mapfile -t packages < <(makepkg --packagelist)
++if (( ${#packages[@]} != 1 )) || [[ ! -f ${packages[0]} ]]; then
++    echo 'Expected exactly one tested zunder package.' >&2
++    exit 1
++fi
++
++# pacman updates the existing package and /usr/bin/zunder in place.
++sudo pacman -U "${packages[0]}"
++
++# Retire the earlier Python panel if its daemon is still running. Connect first
++# so this cannot start another panel when the old one is already gone.
++retired_panel="$HOME/.local/state/zunder-clipboard-backup/2026-12-07/retired-panel/app.py"
++if [[ -f $retired_panel ]] && python3 - <<'PY'
++import socket
++try:
++    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
++        s.settimeout(0.3)
++        s.connect('/tmp/hypr-clipboard.sock')
++except OSError:
++    raise SystemExit(1)
++PY
++then
++    python3 "$retired_panel" quit
++fi
++
++# Reuse the user's original service and IPC socket; never start a second daemon.
++systemctl --user stop zunder.service
++runtime_socket="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zunder.sock"
++if [[ -S $runtime_socket ]]; then
++    /usr/bin/zunder quit || true
++fi
++for ((attempt=0; attempt<50; attempt++)); do
++    [[ ! -S $runtime_socket ]] && break
++    sleep 0.1
++done
++systemctl --user start zunder.service
++"$HOME/.local/bin/zunder" show 'clip '

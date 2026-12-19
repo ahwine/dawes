@@ -1,0 +1,11 @@
+[Unit]
+Description=Ensure linuwu_sense kernel module is loaded before DAMX starts
+Before=damx-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c "modprobe linuwu_sense || /opt/Linuwu-Sense/auto-build.sh"
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

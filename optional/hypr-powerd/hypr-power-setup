@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+    exec pkexec "$0" "$@"
+fi
+
+SRC_DAEMON="$HOME/.local/bin/hypr-powerd"
+DST_DAEMON="/usr/local/bin/hypr-powerd"
+UNIT_PATH="/etc/systemd/system/hypr-powerd.service"
+
+if [[ "${1:-}" == "uninstall" ]]; then
+    systemctl disable --now hypr-powerd.service 2>/dev/null || true
+    rm -f "$UNIT_PATH" "$DST_DAEMON"
+    systemctl daemon-reload
+    echo "hypr-powerd uninstalled cleanly."
+    exit 0
+fi
+
+install -Dm755 "$SRC_DAEMON" "$DST_DAEMON"
+
+cat > "$UNIT_PATH" <<'EOF'
+[Unit]
+Description=Standalone Hyprland Power Mode Daemon (CPU/RAPL/iGPU/RTX)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/hypr-powerd
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+if [[ -w /sys/module/pcie_aspm/parameters/policy ]]; then
+    printf '%s' "default" > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+fi
+
+systemctl daemon-reload
+systemctl enable hypr-powerd.service
+systemctl restart hypr-powerd.service
+systemctl is-active --quiet hypr-powerd.service
+echo "hypr-powerd installed and active."

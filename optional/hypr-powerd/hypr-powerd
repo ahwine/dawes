@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+"""Standalone Linux power mode daemon for Hyprland (independent of DAMX/NitroSense).
+
+Implements four modes (auto, powersave, balanced, performance), anti-spam debounced
+hardware writes, passive Optimus D3 detection for RTX 2050 clock cap / undervolt
+offset, and Plan B automatic fallbacks (boot crash guard, NVIDIA Xid watchdog,
+thermal safeguard, DAMX platform_profile resync, and clean stock restore on exit).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import glob
+import grp
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+SOCK_PATH = "/run/hypr-powerd.sock"
+STATE_DIR = Path("/var/lib/hypr-powerd")
+STATE_FILE = STATE_DIR / "state.json"
+
+# Factory stock ceilings for Acer Nitro ANV15-51 (i5-13420H + UHD + RTX 2050).
+# Values are strictly clamped so overclocking above factory defaults is impossible.
+STOCK_PL1_W = 55
+STOCK_PL2_W = 115
+STOCK_CPU_MAX_PCT = 100
+STOCK_IGPU_MIN_MHZ = 100
+STOCK_IGPU_MAX_MHZ = 1400
+STOCK_RTX_MIN_MHZ = 210
+STOCK_RTX_MAX_MHZ = 2100
+STOCK_RTX_DEFAULT_PL_W = 50
+STOCK_RTX_MAX_PL_W = 60
+
+VALID_MODES = ("auto", "powersave", "balanced", "performance")
+VALID_GPU_PRESETS = ("stock", "cap1800", "uv75", "uv100", "uv125")
+
+GPU_PRESET_SPECS = {
+    "stock":   {"max_clk": 2100, "offset": 0,   "pl": 60, "label": "Stock (2100 MHz)"},
+    "cap1800": {"max_clk": 1800, "offset": 0,   "pl": 50, "label": "Cap 1800 MHz"},
+    "uv75":    {"max_clk": 1800, "offset": 75,  "pl": 50, "label": "1800 MHz + UV 75"},
+    "uv100":   {"max_clk": 1800, "offset": 100, "pl": 50, "label": "1800 MHz + UV 100"},
+    "uv125":   {"max_clk": 1800, "offset": 125, "pl": 50, "label": "1800 MHz + UV 125"},
+}
+
+RTX_PCI_STATUS = Path("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status")
+PLATFORM_PROFILE_PATH = Path("/sys/firmware/acpi/platform_profile")
+RAPL_PKG = Path("/sys/class/powercap/intel-rapl:0")
+RAPL_MMIO_PKG = Path("/sys/class/powercap/intel-rapl-mmio:0")
+IGPU_GT = Path("/sys/class/drm/card1/gt/gt0")
+PSTATE_DIR = Path("/sys/devices/system/cpu/intel_pstate")
+PCIE_ASPM_PATH = Path("/sys/module/pcie_aspm/parameters/policy")
+AUDIO_PM_PATH = Path("/sys/module/snd_hda_intel/parameters/power_save")
+
+DEBOUNCE_SECONDS = 0.25
+LOOP_INTERVAL_SECONDS = 2.5
+
+
+def _read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return default
+
+
+def _read_int(path: Path, default: int = 0) -> int:
+    try:
+        return int(_read_text(path, str(default)))
+    except ValueError:
+        return default
+
+
+def _write_text(path: Path, value: str, dry_run: bool = False) -> bool:
+    if not path.exists():
+        return False
+    if dry_run:
+        return True
+    try:
+        path.write_text(str(value), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _clamp(val: int, lo: int, hi: int) -> int:
+    return max(lo, min(hi, int(val)))
+
+
+def read_ac_and_battery() -> tuple[bool, int]:
+    ac_online = False
+    for p in sorted(glob.glob("/sys/class/power_supply/AC*/online")):
+        if _read_int(Path(p), 0) == 1:
+            ac_online = True
+            break
+    bat_pct = 100
+    for p in sorted(glob.glob("/sys/class/power_supply/BAT*/capacity")):
+        bat_pct = _clamp(_read_int(Path(p), 100), 0, 100)
+        break
+    return ac_online, bat_pct
+
+
+def read_cpu_temp_c() -> float:
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if _read_text(Path(hw) / "name") == "coretemp":
+            # temp1_input is Package id 0
+            raw = _read_int(Path(hw) / "temp1_input", 0)
+            if raw > 0:
+                return round(raw / 1000.0, 1)
+    for tz in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+        if _read_text(Path(tz) / "type") in ("x86_pkg_temp", "TCPU"):
+            raw = _read_int(Path(tz) / "temp", 0)
+            if raw > 0:
+                return round(raw / 1000.0, 1)
+    return 0.0
+
+
+def read_cpu_avg_freq_mhz() -> int:
+    freqs = []
+    for p in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq"):
+        v = _read_int(Path(p), 0)
+        if v > 0:
+            freqs.append(v // 1000)
+    return int(sum(freqs) / len(freqs)) if freqs else 0
+
+
+def read_cpu_stat_totals() -> tuple[int, int]:
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            line = f.readline()
+        parts = [int(x) for x in line.split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts)
+        return idle, total
+    except Exception:
+        return 0, 0
+
+
+def read_rapl_energy_uj() -> int:
+    return _read_int(RAPL_PKG / "energy_uj", 0)
+
+
+def read_rtx_runtime_status() -> str:
+    """Passive PCI sysfs read that never wakes an Optimus GPU from D3 sleep."""
+    if not RTX_PCI_STATUS.exists():
+        return "unavailable"
+    return _read_text(RTX_PCI_STATUS, "unknown")
+
+
+def read_current_hw_summary() -> dict:
+    gov = _read_text(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"), "unknown")
+    epp = _read_text(Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"), "unknown")
+    epb = _read_int(Path("/sys/devices/system/cpu/cpu0/power/energy_perf_bias"), -1)
+    no_turbo = _read_int(PSTATE_DIR / "no_turbo", 0)
+    max_pct = _read_int(PSTATE_DIR / "max_perf_pct", 100)
+    pl1_uw = _read_int(RAPL_PKG / "constraint_0_power_limit_uw", STOCK_PL1_W * 1_000_000)
+    pl2_uw = _read_int(RAPL_PKG / "constraint_1_power_limit_uw", STOCK_PL2_W * 1_000_000)
+    igpu_max = _read_int(IGPU_GT / "rps_max_freq_mhz", STOCK_IGPU_MAX_MHZ)
+    slpc_raw = _read_text(IGPU_GT / "slpc_power_profile", "base")
+    igpu_prof = "power_saving" if "[power_saving]" in slpc_raw else "base"
+    audio_pm = _read_int(AUDIO_PM_PATH, 0)
+    plat_prof = _read_text(PLATFORM_PROFILE_PATH, "unknown")
+    return {
+        "governor": gov,
+        "epp": epp,
+        "epb": epb,
+        "turbo_on": (no_turbo == 0),
+        "max_perf_pct": max_pct,
+        "pl1_w": round(pl1_uw / 1_000_000.0, 1),
+        "pl2_w": round(pl2_uw / 1_000_000.0, 1),
+        "igpu_profile": igpu_prof,
+        "igpu_max_mhz": igpu_max,
+        "audio_pm": bool(audio_pm),
+        "damx_platform_profile": plat_prof,
+    }
+
+
+def _set_nvml_vf_offset(offset_mhz: int, dry_run: bool = False) -> tuple[bool, str]:
+    offset_mhz = _clamp(offset_mhz, 0, 125)
+    if dry_run:
+        return True, "dry-run"
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        if nvml.nvmlInit_v2() != 0:
+            return False, "nvmlInit failed"
+        try:
+            dev = ctypes.c_void_p()
+            if nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev)) != 0:
+                return False, "nvml handle failed"
+            nvml.nvmlDeviceSetGpcClkVfOffset.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            nvml.nvmlDeviceSetGpcClkVfOffset.restype = ctypes.c_int
+            rc = nvml.nvmlDeviceSetGpcClkVfOffset(dev, int(offset_mhz))
+            if rc != 0:
+                return False, f"nvmlSetGpcClkVfOffset rc={rc}"
+            return True, "ok"
+        finally:
+            nvml.nvmlShutdown()
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _apply_rtx_profile(
+    max_clk: int,
+    offset_mhz: int,
+    power_limit_w: int,
+    reset: bool = False,
+    need_nvml_reset: bool = False,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    """Apply NVIDIA RTX 2050 clock cap, power limit, and optional V/F offset while GPU is active."""
+    if read_rtx_runtime_status() != "active":
+        return False, "sleeping"
+
+    max_clk = _clamp(max_clk, 1200, STOCK_RTX_MAX_MHZ)
+    # Never allow positive V/F offset without a clock cap <= 1800 MHz (no overclocking).
+    offset_mhz = _clamp(offset_mhz, 0, 125) if max_clk <= 1800 else 0
+    power_limit_w = _clamp(power_limit_w, 30, STOCK_RTX_MAX_PL_W)
+
+    if dry_run:
+        return True, "dry-run"
+
+    try:
+        if reset:
+            if need_nvml_reset:
+                _set_nvml_vf_offset(0, dry_run=False)
+            subprocess.run(["nvidia-smi", "-i", "0", "-rgc"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            subprocess.run(["nvidia-smi", "-i", "0", "-pl", str(STOCK_RTX_DEFAULT_PL_W)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            return True, "reset"
+
+        if max_clk >= STOCK_RTX_MAX_MHZ and offset_mhz == 0:
+            if need_nvml_reset:
+                _set_nvml_vf_offset(0, dry_run=False)
+            subprocess.run(["nvidia-smi", "-i", "0", "-rgc"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        else:
+            # Apply clock cap before V/F offset so peak clock can never momentarily exceed max_clk.
+            subprocess.run(
+                ["nvidia-smi", "-i", "0", "-lgc", f"{STOCK_RTX_MIN_MHZ},{max_clk}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            if offset_mhz > 0 or need_nvml_reset:
+                ok, msg = _set_nvml_vf_offset(offset_mhz, dry_run=False)
+                if not ok and offset_mhz > 0:
+                    return False, msg
+
+        subprocess.run(
+            ["nvidia-smi", "-i", "0", "-pl", str(power_limit_w)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return True, "applied"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _check_recent_nvidia_xid(since_ts: float) -> str:
+    """Inspect kernel ring buffer for NVIDIA Xid errors occurring after since_ts."""
+    try:
+        boot_ts = time.time() - float(_read_text(Path("/proc/uptime"), "0 0").split()[0])
+        out = subprocess.check_output(["dmesg", "--time-format=raw"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+        for line in reversed(out.splitlines()[-120:]):
+            if "NVRM: Xid" not in line:
+                continue
+            # Raw format: <pri>,<seq>,<usec>,...;message
+            head = line.split(";", 1)[0]
+            parts = head.split(",")
+            if len(parts) >= 3:
+                ev_ts = boot_ts + (int(parts[2]) / 1_000_000.0)
+                if ev_ts >= since_ts:
+                    return line.split(";", 1)[-1].strip()[:120]
+    except Exception:
+        pass
+    return ""
+
+
+class PowerDaemon:
+    def __init__(self, dry_run: bool = False, sock_path: str = SOCK_PATH, state_file: Path = STATE_FILE):
+        self.dry_run = dry_run
+        self.sock_path = sock_path
+        self.state_file = state_file
+        self._stop_event = threading.Event()
+        self._apply_event = threading.Event()
+        self._lock = threading.RLock()
+
+        # Debounce/coalesce tracking so spamming mode switches never hammers sysfs/NVML
+        self._gen = 0
+        self._last_req_ts = 0.0
+        self._last_applied_gen = -1
+
+        # Telemetry sampling state
+        self._prev_cpu_idle, self._prev_cpu_total = read_cpu_stat_totals()
+        self._prev_rapl_uj = read_rapl_energy_uj()
+        self._prev_rapl_ts = time.monotonic()
+        self._cpu_load_pct = 0.0
+        self._cpu_power_w = 0.0
+
+        # Auto engine hysteresis & Plan B state
+        self._auto_high_ticks = 0
+        self._auto_thermal_guard = False
+        self._effective_mode = "balanced"
+        self._last_platform_profile = _read_text(PLATFORM_PROFILE_PATH, "")
+        self._last_rtx_status = read_rtx_runtime_status()
+        self._rtx_applied_spec: tuple[int, int, int] | None = None
+        self._rtx_offset_active = False
+        self._last_hw_applied: dict | None = None
+        self._uv_applied_ts = 0.0
+        self._uv_verified = True
+
+        # Cache static CPU sysfs paths once to keep background CPU usage near zero
+        self._cpu_gov_paths = [Path(p) for p in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor"))]
+        self._cpu_epp_paths = [Path(p) for p in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference"))]
+        self._cpu_epb_paths = [Path(p) for p in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/power/energy_perf_bias"))]
+
+        self.state = self._load_state()
+        self._check_boot_crash_guard()
+
+    def _default_state(self) -> dict:
+        return {
+            "mode": "auto",
+            "gpu_preset": "cap1800",
+            "audio_pm": False,
+            "rtx_applying": False,
+            "fallback_notice": "",
+        }
+
+    def _load_state(self) -> dict:
+        st = self._default_state()
+        if self.state_file.exists():
+            try:
+                raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+                if raw.get("mode") in VALID_MODES:
+                    st["mode"] = raw["mode"]
+                if raw.get("gpu_preset") in VALID_GPU_PRESETS:
+                    st["gpu_preset"] = raw["gpu_preset"]
+                st["audio_pm"] = bool(raw.get("audio_pm", False))
+                st["rtx_applying"] = bool(raw.get("rtx_applying", False))
+                st["fallback_notice"] = str(raw.get("fallback_notice", ""))
+            except Exception:
+                pass
+        return st
+
+    def _save_state(self) -> None:
+        if self.dry_run:
+            return
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
+            os.replace(tmp, self.state_file)
+        except OSError:
+            pass
+
+    def _check_boot_crash_guard(self) -> None:
+        """Plan B #1: If previous boot/run died while applying a GPU V/F offset, revert to safe cap1800."""
+        if self.state.get("rtx_applying") and self.state.get("gpu_preset", "").startswith("uv"):
+            self.state["gpu_preset"] = "cap1800"
+            self.state["rtx_applying"] = False
+            self.state["fallback_notice"] = (
+                "Boot guard reset RTX offset to 0 MHz (Cap 1800 MHz) after an unclean shutdown."
+            )
+            self._save_state()
+
+    def _request_apply(self, immediate: bool = False) -> None:
+        with self._lock:
+            self._gen += 1
+            self._last_req_ts = 0.0 if immediate else time.monotonic()
+            self._apply_event.set()
+
+    def set_mode(self, mode: str) -> dict:
+        if mode not in VALID_MODES:
+            return {"ok": False, "error": f"Invalid mode: {mode}"}
+        with self._lock:
+            self.state["mode"] = mode
+            self._auto_high_ticks = 0
+            self._auto_thermal_guard = False
+            self._save_state()
+        self._request_apply(immediate=False)
+        return {"ok": True, "mode": mode}
+
+    def set_gpu_preset(self, preset: str) -> dict:
+        if preset not in VALID_GPU_PRESETS:
+            return {"ok": False, "error": f"Invalid GPU preset: {preset}"}
+        with self._lock:
+            self.state["gpu_preset"] = preset
+            self.state["fallback_notice"] = ""
+            self._rtx_applied_spec = None
+            self._save_state()
+        self._request_apply(immediate=False)
+        return {"ok": True, "gpu_preset": preset}
+
+    def set_audio_pm(self, enabled: bool) -> dict:
+        with self._lock:
+            self.state["audio_pm"] = bool(enabled)
+            self._save_state()
+        self._request_apply(immediate=False)
+        return {"ok": True, "audio_pm": bool(enabled)}
+
+    def clear_fallback_notice(self) -> dict:
+        with self._lock:
+            self.state["fallback_notice"] = ""
+            self._save_state()
+        return {"ok": True}
+
+    def reset_to_stock(self) -> dict:
+        """Plan B #5: Immediate full restore to factory stock parameters."""
+        with self._lock:
+            self.state["mode"] = "balanced"
+            self.state["gpu_preset"] = "stock"
+            self.state["audio_pm"] = False
+            self.state["rtx_applying"] = False
+            self.state["fallback_notice"] = ""
+            self._rtx_applied_spec = None
+            self._save_state()
+        self._apply_stock_hardware()
+        return {"ok": True, "mode": "balanced", "gpu_preset": "stock"}
+
+    def _apply_cpu_igpu_pm(
+        self,
+        governor: str,
+        epp: str,
+        epb: int,
+        max_perf_pct: int,
+        no_turbo: int,
+        hwp_boost: int,
+        pl1_w: int,
+        pl2_w: int,
+        igpu_profile: str,
+        igpu_max_mhz: int,
+        aspm: str,
+        audio_pm: bool,
+    ) -> None:
+        max_perf_pct = _clamp(max_perf_pct, 50, STOCK_CPU_MAX_PCT)
+        pl1_w = _clamp(pl1_w, 15, STOCK_PL1_W)
+        pl2_w = _clamp(pl2_w, 25, STOCK_PL2_W)
+        if pl2_w < pl1_w:
+            pl2_w = pl1_w
+        igpu_max_mhz = _clamp(igpu_max_mhz, 600, STOCK_IGPU_MAX_MHZ)
+        epb = _clamp(epb, 0, 15)
+
+        for p in self._cpu_gov_paths:
+            _write_text(p, governor, self.dry_run)
+        for p in self._cpu_epp_paths:
+            _write_text(p, epp, self.dry_run)
+        for p in self._cpu_epb_paths:
+            _write_text(p, str(epb), self.dry_run)
+
+        _write_text(PSTATE_DIR / "no_turbo", "1" if no_turbo else "0", self.dry_run)
+        _write_text(PSTATE_DIR / "max_perf_pct", str(max_perf_pct), self.dry_run)
+        _write_text(PSTATE_DIR / "hwp_dynamic_boost", "1" if hwp_boost else "0", self.dry_run)
+
+        pl1_uw = str(pl1_w * 1_000_000)
+        pl2_uw = str(pl2_w * 1_000_000)
+        for base in (RAPL_PKG, RAPL_MMIO_PKG):
+            _write_text(base / "constraint_0_power_limit_uw", pl1_uw, self.dry_run)
+            _write_text(base / "constraint_1_power_limit_uw", pl2_uw, self.dry_run)
+
+        _write_text(IGPU_GT / "slpc_power_profile", igpu_profile, self.dry_run)
+        _write_text(IGPU_GT / "rps_max_freq_mhz", str(igpu_max_mhz), self.dry_run)
+        _write_text(IGPU_GT / "rps_boost_freq_mhz", str(igpu_max_mhz), self.dry_run)
+
+        # Keep kernel/BIOS PCIe ASPM policy untouched: runtime ASPM switching can trigger
+        # mt7921e/NVIDIA/VMD kernel poweroff hangs on Acer Nitro ANV15-51.
+        _write_text(AUDIO_PM_PATH, "1" if audio_pm else "0", self.dry_run)
+
+    def _apply_stock_hardware(self, for_shutdown: bool = False) -> None:
+        self._apply_cpu_igpu_pm(
+            governor="powersave",
+            epp="balance_performance",
+            epb=7,
+            max_perf_pct=STOCK_CPU_MAX_PCT,
+            no_turbo=0,
+            hwp_boost=0,
+            pl1_w=STOCK_PL1_W,
+            pl2_w=STOCK_PL2_W,
+            igpu_profile="base",
+            igpu_max_mhz=STOCK_IGPU_MAX_MHZ,
+            aspm="default",
+            audio_pm=False,
+        )
+        self._last_hw_applied = None
+        if read_rtx_runtime_status() == "active":
+            if for_shutdown:
+                # During system shutdown, only clear an active V/F offset; avoid poking nvidia-smi.
+                if self._rtx_offset_active:
+                    _set_nvml_vf_offset(0, dry_run=self.dry_run)
+            else:
+                _apply_rtx_profile(
+                    STOCK_RTX_MAX_MHZ,
+                    0,
+                    STOCK_RTX_DEFAULT_PL_W,
+                    reset=True,
+                    need_nvml_reset=self._rtx_offset_active,
+                    dry_run=self.dry_run,
+                )
+        self._rtx_applied_spec = None
+        self._rtx_offset_active = False
+
+    def _compute_profile(self, ac_online: bool, bat_pct: int, load_pct: float, temp_c: float) -> tuple[str, dict, tuple[int, int, int]]:
+        with self._lock:
+            mode = self.state["mode"]
+            gpu_preset = self.state["gpu_preset"]
+            audio_pm_opt = bool(self.state["audio_pm"])
+
+        gpu_spec = GPU_PRESET_SPECS.get(gpu_preset, GPU_PRESET_SPECS["cap1800"])
+
+        if mode == "powersave":
+            eff = "powersave"
+            hw = dict(
+                governor="powersave", epp="power", epb=15,
+                max_perf_pct=70, no_turbo=0, hwp_boost=0,
+                pl1_w=20, pl2_w=35,
+                igpu_profile="power_saving", igpu_max_mhz=900,
+                aspm="powersave", audio_pm=audio_pm_opt,
+            )
+            rtx = (1500, 0, 35)
+            return eff, hw, rtx
+
+        if mode == "balanced":
+            eff = "balanced"
+            if ac_online:
+                hw = dict(
+                    governor="powersave", epp="balance_performance", epb=6,
+                    max_perf_pct=100, no_turbo=0, hwp_boost=0,
+                    pl1_w=45, pl2_w=90,
+                    igpu_profile="base", igpu_max_mhz=1400,
+                    aspm="default", audio_pm=False,
+                )
+            else:
+                hw = dict(
+                    governor="powersave", epp="balance_power", epb=8,
+                    max_perf_pct=90, no_turbo=0, hwp_boost=0,
+                    pl1_w=30, pl2_w=55,
+                    igpu_profile="power_saving", igpu_max_mhz=1100,
+                    aspm="powersave", audio_pm=audio_pm_opt,
+                )
+            rtx = (gpu_spec["max_clk"], gpu_spec["offset"], gpu_spec["pl"])
+            return eff, hw, rtx
+
+        if mode == "performance":
+            eff = "performance"
+            hw = dict(
+                governor="performance", epp="performance", epb=0,
+                max_perf_pct=100, no_turbo=0, hwp_boost=1,
+                pl1_w=STOCK_PL1_W, pl2_w=STOCK_PL2_W,
+                igpu_profile="base", igpu_max_mhz=STOCK_IGPU_MAX_MHZ,
+                aspm="performance", audio_pm=False,
+            )
+            rtx = (gpu_spec["max_clk"], gpu_spec["offset"], gpu_spec["pl"])
+            return eff, hw, rtx
+
+        # Dynamic Auto mode inspired by auto-cpufreq
+        if temp_c >= 88.0:
+            self._auto_thermal_guard = True
+        elif temp_c <= 78.0:
+            self._auto_thermal_guard = False
+
+        if not ac_online:
+            if bat_pct <= 20:
+                eff = "auto (critical battery)"
+                hw = dict(
+                    governor="powersave", epp="power", epb=15,
+                    max_perf_pct=60, no_turbo=1, hwp_boost=0,
+                    pl1_w=15, pl2_w=25,
+                    igpu_profile="power_saving", igpu_max_mhz=800,
+                    aspm="powersave", audio_pm=audio_pm_opt,
+                )
+            elif load_pct >= 65.0 and temp_c < 75.0 and not self._auto_thermal_guard:
+                eff = "auto (battery boost)"
+                hw = dict(
+                    governor="powersave", epp="balance_power", epb=9,
+                    max_perf_pct=90, no_turbo=0, hwp_boost=0,
+                    pl1_w=28, pl2_w=45,
+                    igpu_profile="power_saving", igpu_max_mhz=1050,
+                    aspm="powersave", audio_pm=audio_pm_opt,
+                )
+            else:
+                eff = "auto (battery saver)"
+                hw = dict(
+                    governor="powersave", epp="power", epb=15,
+                    max_perf_pct=70, no_turbo=0, hwp_boost=0,
+                    pl1_w=20, pl2_w=35,
+                    igpu_profile="power_saving", igpu_max_mhz=900,
+                    aspm="powersave", audio_pm=audio_pm_opt,
+                )
+            rtx = (1500, 0, 35)
+            return eff, hw, rtx
+
+        # Auto on AC power
+        if load_pct >= 70.0:
+            self._auto_high_ticks = min(self._auto_high_ticks + 1, 10)
+        elif load_pct < 40.0:
+            self._auto_high_ticks = 0
+
+        if self._auto_thermal_guard:
+            eff = "auto (thermal guard)"
+            hw = dict(
+                governor="powersave", epp="balance_performance", epb=7,
+                max_perf_pct=95, no_turbo=0, hwp_boost=0,
+                pl1_w=40, pl2_w=75,
+                igpu_profile="base", igpu_max_mhz=1400,
+                aspm="default", audio_pm=False,
+            )
+        elif self._auto_high_ticks >= 2 and temp_c < 82.0:
+            eff = "auto (ac boost)"
+            hw = dict(
+                governor="powersave", epp="performance", epb=2,
+                max_perf_pct=100, no_turbo=0, hwp_boost=1,
+                pl1_w=STOCK_PL1_W, pl2_w=STOCK_PL2_W,
+                igpu_profile="base", igpu_max_mhz=STOCK_IGPU_MAX_MHZ,
+                aspm="default", audio_pm=False,
+            )
+        else:
+            eff = "auto (ac balanced)"
+            hw = dict(
+                governor="powersave", epp="balance_performance", epb=6,
+                max_perf_pct=100, no_turbo=0, hwp_boost=0,
+                pl1_w=45, pl2_w=90,
+                igpu_profile="base", igpu_max_mhz=STOCK_IGPU_MAX_MHZ,
+                aspm="default", audio_pm=False,
+            )
+        rtx = (gpu_spec["max_clk"], gpu_spec["offset"], gpu_spec["pl"])
+        return eff, hw, rtx
+
+    def _sync_rtx_if_active(self, rtx_spec: tuple[int, int, int], force: bool = False) -> None:
+        rtx_st = read_rtx_runtime_status()
+        woke_up = (rtx_st == "active" and self._last_rtx_status != "active")
+        self._last_rtx_status = rtx_st
+
+        if rtx_st != "active":
+            # Registers reset across D3cold sleep, so clear cached spec without touching the GPU.
+            self._rtx_applied_spec = None
+            self._rtx_offset_active = False
+            return
+
+        # Plan B #2: If a V/F offset is active, check for fresh NVIDIA Xid faults and auto-fallback.
+        if self._rtx_applied_spec and self._rtx_applied_spec[1] > 0:
+            xid = _check_recent_nvidia_xid(self._uv_applied_ts)
+            if xid:
+                with self._lock:
+                    self.state["gpu_preset"] = "cap1800"
+                    self.state["rtx_applying"] = False
+                    self.state["fallback_notice"] = (
+                        "NVIDIA Xid fault detected. GPU offset reverted to 0 MHz (Cap 1800 MHz)."
+                    )
+                    self._save_state()
+                _apply_rtx_profile(1800, 0, 50, reset=False, need_nvml_reset=True, dry_run=self.dry_run)
+                self._rtx_applied_spec = (1800, 0, 50)
+                self._rtx_offset_active = False
+                return
+
+            if not self._uv_verified and (time.time() - self._uv_applied_ts) >= 10.0:
+                self._uv_verified = True
+                with self._lock:
+                    self.state["rtx_applying"] = False
+                    self._save_state()
+
+        if not force and not woke_up and self._rtx_applied_spec == rtx_spec:
+            return
+
+        max_clk, offset_mhz, pl_w = rtx_spec
+        if offset_mhz > 0:
+            with self._lock:
+                self.state["rtx_applying"] = True
+                self._save_state()
+            self._uv_applied_ts = time.time()
+            self._uv_verified = False
+
+        ok, _msg = _apply_rtx_profile(
+            max_clk,
+            offset_mhz,
+            pl_w,
+            reset=False,
+            need_nvml_reset=self._rtx_offset_active,
+            dry_run=self.dry_run,
+        )
+        if ok:
+            self._rtx_applied_spec = rtx_spec
+            self._rtx_offset_active = offset_mhz > 0
+            if offset_mhz == 0:
+                with self._lock:
+                    if self.state.get("rtx_applying"):
+                        self.state["rtx_applying"] = False
+                        self._save_state()
+
+    def _sample_telemetry(self) -> tuple[float, float]:
+        idle, total = read_cpu_stat_totals()
+        d_total = total - self._prev_cpu_total
+        d_idle = idle - self._prev_cpu_idle
+        if d_total > 0:
+            self._cpu_load_pct = round(max(0.0, min(100.0, (1.0 - d_idle / d_total) * 100.0)), 1)
+        self._prev_cpu_idle, self._prev_cpu_total = idle, total
+
+        now = time.monotonic()
+        uj = read_rapl_energy_uj()
+        dt = now - self._prev_rapl_ts
+        if dt >= 0.4 and uj >= self._prev_rapl_uj and self._prev_rapl_uj > 0:
+            self._cpu_power_w = round(((uj - self._prev_rapl_uj) / 1_000_000.0) / dt, 1)
+        self._prev_rapl_uj = uj
+        self._prev_rapl_ts = now
+        return self._cpu_load_pct, self._cpu_power_w
+
+    def apply_once(self, force_rtx: bool = False, force_hw: bool = False) -> None:
+        ac_online, bat_pct = read_ac_and_battery()
+        temp_c = read_cpu_temp_c()
+        load_pct, _ = self._sample_telemetry()
+        eff, hw, rtx = self._compute_profile(ac_online, bat_pct, load_pct, temp_c)
+        self._effective_mode = eff
+        if force_hw or hw != self._last_hw_applied:
+            self._apply_cpu_igpu_pm(**hw)
+            self._last_hw_applied = dict(hw)
+        self._sync_rtx_if_active(rtx, force=force_rtx)
+
+    def get_status(self) -> dict:
+        ac_online, bat_pct = read_ac_and_battery()
+        temp_c = read_cpu_temp_c()
+        freq_mhz = read_cpu_avg_freq_mhz()
+        rtx_st = read_rtx_runtime_status()
+        hw = read_current_hw_summary()
+        with self._lock:
+            st = dict(self.state)
+        gpu_meta = GPU_PRESET_SPECS.get(st["gpu_preset"], GPU_PRESET_SPECS["cap1800"])
+        return {
+            "ok": True,
+            "daemon_active": True,
+            "mode": st["mode"],
+            "effective_mode": self._effective_mode,
+            "gpu_preset": st["gpu_preset"],
+            "gpu_preset_label": gpu_meta["label"],
+            "audio_pm": st["audio_pm"],
+            "fallback_notice": st.get("fallback_notice", ""),
+            "ac_online": ac_online,
+            "battery_pct": bat_pct,
+            "cpu_load_pct": self._cpu_load_pct,
+            "cpu_freq_mhz": freq_mhz,
+            "cpu_temp_c": temp_c,
+            "cpu_power_w": self._cpu_power_w,
+            "rtx_runtime_status": rtx_st,
+            "rtx_applied": list(self._rtx_applied_spec) if self._rtx_applied_spec else None,
+            "display_hz": 165,
+            **hw,
+        }
+
+    def _worker_loop(self) -> None:
+        # Apply initial saved state immediately on boot
+        self.apply_once(force_rtx=True, force_hw=True)
+        with self._lock:
+            self._last_applied_gen = self._gen
+
+        while not self._stop_event.is_set():
+            triggered = self._apply_event.wait(timeout=LOOP_INTERVAL_SECONDS)
+            if self._stop_event.is_set():
+                break
+
+            if triggered:
+                # Anti-spam coalesce loop: wait until requests settle for DEBOUNCE_SECONDS
+                while not self._stop_event.is_set():
+                    with self._lock:
+                        elapsed = time.monotonic() - self._last_req_ts
+                    if elapsed >= DEBOUNCE_SECONDS:
+                        break
+                    time.sleep(min(0.05, DEBOUNCE_SECONDS - elapsed))
+                self._apply_event.clear()
+                with self._lock:
+                    cur_gen = self._gen
+                self.apply_once(force_rtx=True, force_hw=True)
+                with self._lock:
+                    self._last_applied_gen = cur_gen
+                continue
+
+            # Periodic tick: check DAMX platform_profile changes (read-only), AC/battery transitions, Optimus wake, and Auto engine
+            cur_plat = _read_text(PLATFORM_PROFILE_PATH, "")
+            damx_changed = bool(cur_plat and self._last_platform_profile and cur_plat != self._last_platform_profile)
+            if damx_changed:
+                self._last_platform_profile = cur_plat
+                time.sleep(0.5)
+                self.apply_once(force_rtx=False, force_hw=True)
+            else:
+                self.apply_once(force_rtx=False, force_hw=False)
+
+    def _handle_command(self, raw: str) -> dict:
+        parts = raw.strip().split()
+        if not parts:
+            return {"ok": False, "error": "empty command"}
+        cmd = parts[0].lower()
+        if cmd == "status":
+            return self.get_status()
+        if cmd == "set-mode" and len(parts) >= 2:
+            return self.set_mode(parts[1].lower())
+        if cmd == "cycle":
+            with self._lock:
+                cur = self.state["mode"]
+                nxt = VALID_MODES[(VALID_MODES.index(cur) + 1) % len(VALID_MODES)]
+            return self.set_mode(nxt)
+        if cmd == "set-gpu" and len(parts) >= 2:
+            return self.set_gpu_preset(parts[1].lower())
+        if cmd == "set-audio-pm" and len(parts) >= 2:
+            return self.set_audio_pm(parts[1].lower() in ("1", "true", "on", "yes"))
+        if cmd == "clear-notice":
+            return self.clear_fallback_notice()
+        if cmd == "reset-stock":
+            return self.reset_to_stock()
+        return {"ok": False, "error": f"unknown command: {cmd}"}
+
+    def serve(self) -> None:
+        if os.path.exists(self.sock_path):
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(self.sock_path)
+        server.listen(16)
+        # Allow local wheel group (user $USER) to communicate with the whitelisted socket API
+        try:
+            wheel_gid = grp.getgrnam("wheel").gr_gid
+            os.chown(self.sock_path, 0, wheel_gid)
+            os.chmod(self.sock_path, 0o660)
+        except (KeyError, PermissionError, OSError):
+            os.chmod(self.sock_path, 0o660)
+        server.settimeout(0.5)
+
+        worker = threading.Thread(target=self._worker_loop, daemon=True)
+        worker.start()
+
+        def _on_signal(_signum, _frame):
+            self._stop_event.set()
+            self._apply_event.set()
+
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    conn, _ = server.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(1.0)
+                    raw = conn.recv(1024).decode("utf-8", errors="ignore")
+                    resp = self._handle_command(raw)
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+        finally:
+            self._stop_event.set()
+            self._apply_event.set()
+            worker.join(timeout=2.0)
+            # Plan B #4: Restore clean factory stock CPU/RAPL/iGPU parameters on daemon stop
+            self._apply_stock_hardware(for_shutdown=True)
+            try:
+                server.close()
+            except OSError:
+                pass
+            if os.path.exists(self.sock_path):
+                try:
+                    os.unlink(self.sock_path)
+                except OSError:
+                    pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Standalone Hyprland power mode daemon")
+    parser.add_argument("--dry-run", action="store_true", help="Do not write to sysfs or NVML")
+    parser.add_argument("--socket", default=SOCK_PATH, help="Unix socket path")
+    parser.add_argument("--state-file", default=str(STATE_FILE), help="State JSON file path")
+    args = parser.parse_args()
+
+    daemon = PowerDaemon(dry_run=args.dry_run, sock_path=args.socket, state_file=Path(args.state_file))
+    daemon.serve()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

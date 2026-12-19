@@ -1,0 +1,17 @@
+[Unit]
+Description=Nitro/PredatorSense Key Detection Service
+After=multi-user.target
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nitro-key-detection.sh
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+User=root
+Environment=DAMX_TARGET_USER=__USER__
+
+[Install]
+WantedBy=multi-user.target
