@@ -1,0 +1,1151 @@
+#!/usr/bin/env python3
+"""AMOLED monochrome GTK4 viewer for all active Hyprland keyboard and mouse bindings."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+os.environ.setdefault("GSK_RENDERER", "cairo")
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Pango, Gtk
+
+BINDS_LUA_DIR = Path.home() / ".config" / "hypr" / "modules"
+BINDS_LUA_FILE = BINDS_LUA_DIR / "binds.lua"
+
+KEY_LABELS = {
+    "super_l": "Super (Tap)",
+    "super_r": "Super R (Tap)",
+    "period": ".",
+    "comma": ",",
+    "bracketright": "]",
+    "bracketleft": "[",
+    "space": "Space",
+    "return": "Enter",
+    "escape": "Esc",
+    "left": "Left",
+    "right": "Right",
+    "up": "Up",
+    "down": "Down",
+    "print": "Print",
+    "mouse:272": "Left Drag",
+    "mouse:273": "Right Drag",
+    "mouse_down": "Scroll Down",
+    "mouse_up": "Scroll Up",
+    "xf86audiolowervolume": "Vol -",
+    "xf86audioraisevolume": "Vol +",
+    "xf86audiomute": "Mute",
+    "xf86audiomicmute": "Mic Mute",
+    "xf86monbrightnessup": "Bright +",
+    "xf86monbrightnessdown": "Bright -",
+    "xf86audioplay": "Play / Pause",
+    "xf86audioprev": "Prev Track",
+    "xf86audionext": "Next Track",
+    "caps_lock": "Caps Lock",
+    "num_lock": "Num Lock",
+    "xf86touchpadtoggle": "Touchpad Toggle",
+    "xf86touchpadon": "Touchpad On",
+    "xf86touchpadoff": "Touchpad Off",
+    "xf86rfkill": "Airplane Key",
+    "xf86wlan": "WLAN Key",
+    "xf86launch1": "Nitro Key",
+    "xf86display": "Display Key",
+    "xf86video": "Video Key",
+    "xf86screensaver": "Lock Key",
+    "xf86logoff": "Logoff Key",
+    "control": "Ctrl",
+    "ctrl": "Ctrl",
+    "shift": "Shift",
+    "alt": "Alt",
+    "super": "Super",
+}
+
+MODMASK_BITS = (
+    (64, "SUPER"),
+    (4, "CONTROL"),
+    (8, "ALT"),
+    (1, "SHIFT"),
+)
+
+SECTION_CATEGORY_MAP = (
+    ("modal", "Launcher"),
+    ("launcher", "Launcher"),
+    ("terminal", "Apps"),
+    ("application", "Apps"),
+    ("window management", "Windows"),
+    ("in-window fullscreen", "Windows"),
+    ("pseudo", "Windows"),
+    ("split", "Windows"),
+    ("focus", "Navigation"),
+    ("move active", "Navigation"),
+    ("workspace", "Workspaces"),
+    ("mouse window", "Windows"),
+    ("audio", "Hardware"),
+    ("keyboard lock", "Hardware"),
+    ("touchpad", "Hardware"),
+    ("airplane", "Hardware"),
+    ("acer", "Hardware"),
+    ("display", "Hardware"),
+    ("lock screen", "Hardware"),
+    ("resize", "Submaps"),
+    ("logout", "Submaps"),
+)
+
+EXEC_DESCRIPTIONS = {
+    "kitty": "Open terminal (Kitty)",
+    "super-action": "Toggle launcher or close active modal",
+    "zunder toggle": "Toggle Zunder launcher",
+    "zunder show 'clip '": "Open clipboard history",
+    "emoji-picker toggle": "Toggle Emoji Picker",
+    "control-center toggle": "Toggle Control Center",
+    "notification-center toggle": "Toggle Notification Center",
+    "power-menu toggle": "Toggle Power Menu",
+    "waypaper-toggle": "Toggle Wallpaper Manager (Waypaper)",
+    "subtui-toggle": "Toggle SubTUI music player",
+    "media-player toggle": "Toggle Media Player widget",
+    "thunar": "Open file manager (Thunar)",
+    "firefox": "Open Firefox browser",
+    "snipping-tool": "Take screenshot (Snipping Tool)",
+    "screen-recorder": "Record screen (Kooha)",
+    "hypr-window-fullscreen": "Toggle in-window fullscreen",
+    "dunstvol.sh down": "Decrease volume",
+    "dunstvol.sh up": "Increase volume",
+    "dunstvol.sh mute": "Mute or unmute audio",
+    "dunstmic.sh": "Mute or unmute microphone",
+    "dunstback.sh up": "Increase screen brightness",
+    "dunstback.sh down": "Decrease screen brightness",
+    "playerctl play-pause": "Play or pause active media",
+    "playerctl previous": "Skip to previous track",
+    "playerctl next": "Skip to next track",
+    "hypr-osd capslock": "Show Caps Lock status OSD",
+    "hypr-osd numlock": "Show Num Lock status OSD",
+    "touchpad-toggle": "Toggle touchpad",
+    "touchpad-toggle on": "Enable touchpad",
+    "touchpad-toggle off": "Disable touchpad",
+    "damx-toggle --nitro-key": "Toggle Acer NitroSense (DAMX)",
+    "display-osd cycle-or-show": "Cycle or open Display Switcher",
+    "lock": "Lock screen",
+    "suspend": "Suspend system",
+    "hyprctl reload": "Reload Hyprland configuration",
+    "systemctl reboot": "Reboot system",
+    "systemctl poweroff -i": "Power off system",
+}
+
+CATEGORY_ORDER = (
+    "All",
+    "Launcher",
+    "Apps",
+    "Windows",
+    "Navigation",
+    "Workspaces",
+    "Hardware",
+    "Submaps",
+    "Other",
+)
+
+
+@dataclass(frozen=True)
+class BindEntry:
+    mods: tuple[str, ...]
+    key: str
+    tokens: tuple[str, ...]
+    chord_text: str
+    description: str
+    command: str
+    category: str
+    submap: str
+    flags: tuple[str, ...]
+    search_blob: str
+
+
+def _pretty_token(raw: str) -> str:
+    low = raw.strip().lower()
+    return KEY_LABELS.get(low, raw.strip().upper() if len(raw.strip()) == 1 else raw.strip())
+
+
+def _parse_combo(combo_expr: str, vars_map: dict[str, str], loop_var: tuple[str, str] | None = None) -> tuple[tuple[str, ...], str]:
+    expr = combo_expr.strip()
+    if loop_var:
+        for k_name, k_val in (("key", loop_var[1]), loop_var):
+            expr = re.sub(rf"\b{re.escape(k_name)}\b", f'"{k_val}"', expr)
+    for var_name, var_val in vars_map.items():
+        expr = re.sub(rf"\b{re.escape(var_name)}\b", f'"{var_val}"', expr)
+
+    parts = [p.strip().strip('"\'') for p in expr.split("..")]
+    joined = "".join(parts)
+    tokens = [t.strip() for t in joined.split("+") if t.strip()]
+    if not tokens:
+        return (), ""
+    mods = tuple(t.upper() for t in tokens[:-1])
+    key = tokens[-1]
+    return mods, key
+
+
+def _modmask_to_mods(modmask: int) -> tuple[str, ...]:
+    mods = []
+    for bit, name in MODMASK_BITS:
+        if modmask & bit:
+            mods.append(name)
+    return tuple(mods)
+
+
+def _category_from_comment(comment: str, submap: str, key: str) -> str:
+    if submap:
+        return "Submaps"
+    low = comment.lower()
+    for needle, cat in SECTION_CATEGORY_MAP:
+        if needle in low:
+            return cat
+    if key.lower().startswith("xf86") or key.lower() in ("caps_lock", "num_lock"):
+        return "Hardware"
+    return "Other"
+
+
+def _describe_lua_action(action_src: str, mods: tuple[str, ...], key: str, submap: str) -> tuple[str, str]:
+    src = " ".join(action_src.split())
+
+    # Submap actions
+    if submap == "resize":
+        if "hl.dsp.submap" in src:
+            return "Exit resize mode", "submap reset"
+        m_res = re.search(r"x\s*=\s*(-?\d+)\s*,\s*y\s*=\s*(-?\d+)", src)
+        if m_res:
+            dx, dy = int(m_res.group(1)), int(m_res.group(2))
+            if dx > 0:
+                return f"Widen window (+{dx}px)", f"resizeactive {dx} 0"
+            if dx < 0:
+                return f"Narrow window ({dx}px)", f"resizeactive {dx} 0"
+            if dy > 0:
+                return f"Increase window height (+{dy}px)", f"resizeactive 0 {dy}"
+            if dy < 0:
+                return f"Decrease window height ({dy}px)", f"resizeactive 0 {dy}"
+
+    if submap == "logout":
+        for k, desc in sorted(EXEC_DESCRIPTIONS.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if k in src:
+                return desc, k
+        if "hl.dsp.exit" in src:
+            return "Exit Hyprland session", "exit"
+        if "submap" in src and "reset" in src:
+            return "Exit logout mode", "submap reset"
+
+    # Explicit command dispatchers
+    m_exec = re.search(r'hl\.dsp\.exec_cmd\((.+)\)$', src)
+    if m_exec:
+        inner = m_exec.group(1).strip()
+        cleaned = re.sub(r'localBin\s*\.\.\s*"/?([^"]+)"', r'\1', inner)
+        cleaned = cleaned.replace('"', "").strip()
+        for key_cmd, desc in sorted(EXEC_DESCRIPTIONS.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if cleaned == key_cmd or cleaned.endswith("/" + key_cmd) or key_cmd in cleaned:
+                return desc, cleaned
+        if "rfkill-key" in cleaned:
+            return "Toggle airplane mode", "control-center rfkill-key"
+        return f"Run {cleaned}", cleaned
+
+    if "close_active_window" in src or "hypr-close-window" in src or "hl.dsp.window.close" in src:
+        return "Close active window (with game cleanup)", "closewindow + hypr-close-window"
+    if "hl.dsp.window.float" in src:
+        return "Toggle floating mode", "togglefloating"
+    if "hl.dsp.window.fullscreen_state" in src or "exit_workspace_fullscreen" in src:
+        return "Toggle fullscreen", "fullscreenstate / unset"
+    if "hl.dsp.window.pseudo" in src:
+        return "Toggle pseudo-tiling", "pseudo"
+    if 'hl.dsp.layout("togglesplit")' in src:
+        return "Toggle split direction", "togglesplit"
+    if "hl.dsp.window.drag" in src:
+        return "Move window with mouse drag", "movewindow"
+    if "hl.dsp.window.resize" in src:
+        return "Resize window with mouse drag", "resizewindow"
+    if "hl.dsp.submap" in src:
+        m_sub = re.search(r'submap\("([^"]+)"\)', src)
+        sub_name = m_sub.group(1) if m_sub else "submap"
+        return f"Enter {sub_name} mode", f"submap {sub_name}"
+
+    m_dir = re.search(r'direction\s*=\s*"([^"]+)"', src)
+    if "hl.dsp.focus" in src and m_dir:
+        return f"Focus window ({m_dir.group(1)})", f"movefocus {m_dir.group(1)}"
+    if "hl.dsp.window.move" in src and m_dir:
+        return f"Move window ({m_dir.group(1)})", f"movewindow {m_dir.group(1)}"
+
+    if "focus_workspace" in src:
+        m_w = re.search(r'focus_workspace\(([^)]+)\)', src)
+        target = (m_w.group(1) if m_w else key).strip('"\' ')
+        if target == "+1":
+            return "Switch to next workspace", "workspace +1"
+        if target == "-1":
+            return "Switch to previous workspace", "workspace -1"
+        return f"Switch to workspace {target}", f"workspace {target}"
+
+    if "move_window_and_follow" in src:
+        m_w = re.search(r'move_window_and_follow\(([^)]+)\)', src)
+        target = (m_w.group(1) if m_w else key).strip('"\' ')
+        if target == "+1":
+            return "Move window to next workspace and follow", "movetoworkspace +1"
+        if target == "-1":
+            return "Move window to previous workspace and follow", "movetoworkspace -1"
+        return f"Move window to workspace {target} and follow", f"movetoworkspace {target}"
+
+    if "move_window_silent" in src:
+        m_w = re.search(r'move_window_silent\(([^)]+)\)', src)
+        target = (m_w.group(1) if m_w else key).strip('"\' ')
+        return f"Move window silently to workspace {target}", f"movetoworkspacesilent {target}"
+
+    return src[:64], src
+
+
+def _split_top_level_args(call_body: str) -> list[str]:
+    args: list[str] = []
+    cur: list[str] = []
+    depth_p = 0
+    depth_b = 0
+    in_str: str | None = None
+    esc = False
+    for ch in call_body:
+        if esc:
+            cur.append(ch)
+            esc = False
+            continue
+        if ch == "\\" and in_str:
+            cur.append(ch)
+            esc = True
+            continue
+        if in_str:
+            cur.append(ch)
+            if ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            cur.append(ch)
+        elif ch == "(":
+            depth_p += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth_p -= 1
+            cur.append(ch)
+        elif ch == "{":
+            depth_b += 1
+            cur.append(ch)
+        elif ch == "}":
+            depth_b -= 1
+            cur.append(ch)
+        elif ch == "," and depth_p == 0 and depth_b == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        args.append("".join(cur).strip())
+    return args
+
+
+def _make_entry(
+    mods: tuple[str, ...],
+    key: str,
+    description: str,
+    command: str,
+    category: str,
+    submap: str,
+    flags: tuple[str, ...],
+) -> BindEntry:
+    if mods == ("SUPER",) and key.lower() in ("super_l", "super_r"):
+        tokens = ("Super (L)" if key.lower() == "super_l" else "Super (R)",)
+    else:
+        tokens = tuple([*(_pretty_token(m) for m in mods), _pretty_token(key)])
+    chord_text = " + ".join(tokens)
+    blob_parts = [
+        chord_text,
+        " ".join(mods),
+        key,
+        description,
+        command,
+        category,
+        submap,
+        " ".join(flags),
+    ]
+    return BindEntry(
+        mods=mods,
+        key=key,
+        tokens=tokens,
+        chord_text=chord_text,
+        description=description,
+        command=command,
+        category=category,
+        submap=submap,
+        flags=flags,
+        search_blob=" ".join(p.lower() for p in blob_parts if p),
+    )
+
+
+def _parse_binds_lua(path: Path) -> list[BindEntry]:
+    if not path.is_file():
+        return []
+
+    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    vars_map: dict[str, str] = {}
+    current_comment = ""
+    current_submap = ""
+    in_for_1_9 = False
+    for_block: list[tuple[str, str]] = []
+    entries: list[BindEntry] = []
+
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+
+        if stripped.startswith("--"):
+            text = stripped.lstrip("-").strip()
+            if text:
+                current_comment = text
+            i += 1
+            continue
+
+        m_var = re.match(r'^local\s+([A-Za-z_]\w*)\s*=\s*"([^"]+)"', stripped)
+        if m_var:
+            vars_map[m_var.group(1)] = m_var.group(2)
+            i += 1
+            continue
+
+        m_sub = re.match(r'^hl\.define_submap\("([^"]+)"', stripped)
+        if m_sub:
+            current_submap = m_sub.group(1)
+            i += 1
+            continue
+
+        if current_submap and stripped == "end)":
+            current_submap = ""
+            i += 1
+            continue
+
+        if re.match(r"^for\s+i\s*=\s*1\s*,\s*9\s+do", stripped):
+            in_for_1_9 = True
+            for_block = []
+            i += 1
+            continue
+
+        if in_for_1_9:
+            if stripped == "end":
+                for num in range(1, 10):
+                    for bind_line, cmt in for_block:
+                        _append_lua_bind(bind_line, cmt, vars_map, current_submap, entries, ("i", str(num)))
+                in_for_1_9 = False
+                for_block = []
+                i += 1
+                continue
+            if stripped.startswith("hl.bind("):
+                for_block.append((stripped, current_comment))
+            i += 1
+            continue
+
+        if stripped.startswith("hl.bind("):
+            block_lines = [stripped]
+            # Balance parentheses to capture multi-line Lua callback binds cleanly
+            depth = stripped.count("(") - stripped.count(")")
+            while depth > 0 and i + 1 < len(lines):
+                i += 1
+                nxt = lines[i].strip()
+                block_lines.append(nxt)
+                depth += nxt.count("(") - nxt.count(")")
+            _append_lua_bind(" ".join(block_lines), current_comment, vars_map, current_submap, entries)
+
+        i += 1
+
+    return entries
+
+
+def _append_lua_bind(
+    stmt: str,
+    section_comment: str,
+    vars_map: dict[str, str],
+    submap: str,
+    out: list[BindEntry],
+    loop_var: tuple[str, str] | None = None,
+) -> None:
+    m = re.match(r"^hl\.bind\((.*)\)\s*$", stmt.strip(), re.DOTALL)
+    if not m:
+        return
+    args = _split_top_level_args(m.group(1))
+    if len(args) < 2:
+        return
+
+    mods, key = _parse_combo(args[0], vars_map, loop_var)
+    if not key:
+        return
+
+    flags: list[str] = []
+    if len(args) >= 3:
+        opts = args[2].lower()
+        for flag_name in ("release", "repeating", "mouse", "non_consuming", "locked"):
+            if f"{flag_name} = true" in opts:
+                label = "repeat" if flag_name == "repeating" else flag_name.replace("_", " ")
+                flags.append(label)
+
+    # Disambiguate category cleanly when keys live under the same comment
+    key_low = key.lower()
+    comment_eff = section_comment
+    if key_low in ("m",) and "SHIFT" in mods:
+        comment_eff = "Applications"
+    elif "xf86" in key_low or key_low in ("caps_lock", "num_lock"):
+        comment_eff = "Audio"
+    elif key_low in ("p", "l") and "SUPER" in mods and "SHIFT" not in mods and not submap:
+        comment_eff = "Display & Lock"
+    elif "bracket" in key_low or "mouse_down" in key_low or "mouse_up" in key_low or loop_var:
+        comment_eff = "Workspaces"
+    elif key_low in ("mouse:272", "mouse:273"):
+        comment_eff = "Window Management"
+
+    category = _category_from_comment(comment_eff, submap, key)
+    if "xf86" in key_low or key_low in ("caps_lock", "num_lock"):
+        category = "Hardware"
+    elif "Launcher" in section_comment or any(k in args[1] for k in ("super-action", "zunder", "emoji-picker", "control-center", "notification-center", "power-menu")):
+        category = "Launcher"
+    elif ("Applications" in section_comment or "Terminal" in section_comment) and not any(k in args[1] for k in ("control-center", "notification-center", "power-menu")):
+        category = "Apps"
+    elif any(k in args[1] for k in ("hypr-window-fullscreen", "hl.dsp.window.pseudo", 'hl.dsp.layout("togglesplit")')):
+        category = "Windows"
+    elif submap:
+        category = "Submaps"
+
+    if loop_var:
+        action_resolved = re.sub(rf"\b{re.escape(loop_var[0])}\b", loop_var[1], args[1].replace("..", ""))
+        desc, cmd = _describe_lua_action(action_resolved, mods, str(loop_var[1]), submap)
+    else:
+        desc, cmd = _describe_lua_action(args[1], mods, key, submap)
+
+    out.append(_make_entry(mods, key, desc, cmd, category, submap, tuple(flags)))
+
+
+def _sig_for_mods_key_submap(mods: tuple[str, ...], key: str, submap: str, release: bool) -> tuple[tuple[str, ...], str, str, bool]:
+    norm_mods = tuple(sorted("CONTROL" if m in ("CTRL", "CONTROL") else m for m in mods))
+    return (norm_mods, key.lower(), submap.lower(), release)
+
+
+def load_all_binds() -> list[BindEntry]:
+    lua_entries = _parse_binds_lua(BINDS_LUA_FILE)
+    seen_sigs = {
+        _sig_for_mods_key_submap(e.mods, e.key, e.submap, "release" in e.flags)
+        for e in lua_entries
+    }
+
+    live_entries: list[BindEntry] = list(lua_entries)
+    try:
+        raw = subprocess.check_output(["hyprctl", "-j", "binds"], text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+        for item in json.loads(raw):
+            mods = _modmask_to_mods(int(item.get("modmask") or 0))
+            key = str(item.get("key") or "").strip()
+            if not key:
+                keycode = int(item.get("keycode") or 0)
+                key = f"code:{keycode}" if keycode else ""
+            if not key:
+                continue
+            submap = str(item.get("submap") or "").strip()
+            release = bool(item.get("release"))
+            sig = _sig_for_mods_key_submap(mods, key, submap, release)
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            disp = str(item.get("dispatcher") or "").strip()
+            arg = str(item.get("arg") or "").strip()
+            desc = str(item.get("description") or "").strip() or (f"{disp} {arg}".strip() if arg else disp)
+            cmd = f"{disp} {arg}".strip() if arg else disp
+            flags = []
+            for fn in ("release", "repeat", "mouse", "locked", "non_consuming"):
+                if item.get(fn):
+                    flags.append(fn.replace("_", " "))
+            cat = "Submaps" if submap else "Other"
+            live_entries.append(_make_entry(mods, key, desc, cmd, cat, submap, tuple(flags)))
+    except Exception:
+        pass
+
+    return live_entries
+
+
+class BindRow(Gtk.ListBoxRow):
+    def __init__(self, entry: BindEntry):
+        super().__init__()
+        self.entry = entry
+        self.set_css_classes(["bind-row"])
+        self.set_activatable(True)
+        self.set_selectable(True)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        box.set_margin_top(9)
+        box.set_margin_bottom(9)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
+
+        # Left column: monospace keycaps + optional submap/flag tag
+        keys_col = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        keys_col.set_size_request(235, -1)
+        keys_col.set_valign(Gtk.Align.CENTER)
+
+        if entry.submap:
+            sub_lbl = Gtk.Label(label=entry.submap.upper())
+            sub_lbl.set_css_classes(["submap-tag"])
+            keys_col.append(sub_lbl)
+
+        for idx, tok in enumerate(entry.tokens):
+            if idx > 0:
+                plus = Gtk.Label(label="+")
+                plus.set_css_classes(["key-plus"])
+                keys_col.append(plus)
+            cap = Gtk.Label(label=tok)
+            cap.set_css_classes(["kbd-chip"])
+            keys_col.append(cap)
+
+        box.append(keys_col)
+
+        # Right column: action description + command line
+        info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        info_col.set_hexpand(True)
+        info_col.set_valign(Gtk.Align.CENTER)
+
+        top_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_desc = Gtk.Label(label=entry.description, xalign=0)
+        lbl_desc.set_css_classes(["bind-desc"])
+        lbl_desc.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl_desc.set_hexpand(True)
+        top_line.append(lbl_desc)
+
+        if entry.flags:
+            lbl_flag = Gtk.Label(label=" · ".join(entry.flags).upper())
+            lbl_flag.set_css_classes(["bind-meta"])
+            top_line.append(lbl_flag)
+
+        lbl_cat = Gtk.Label(label=entry.category.upper())
+        lbl_cat.set_css_classes(["bind-cat"])
+        top_line.append(lbl_cat)
+        info_col.append(top_line)
+
+        lbl_cmd = Gtk.Label(label=entry.command, xalign=0)
+        lbl_cmd.set_css_classes(["bind-cmd"])
+        lbl_cmd.set_ellipsize(Pango.EllipsizeMode.END)
+        info_col.append(lbl_cmd)
+
+        box.append(info_col)
+        self.set_child(box)
+
+
+class HyprBindsWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application):
+        super().__init__(application=app)
+        self.set_title("Hyprland Keybindings")
+        self.set_default_size(860, 580)
+        self.set_size_request(760, 480)
+        self.set_css_classes(["binds-window"])
+
+        self._all_entries: list[BindEntry] = []
+        self._active_category = "All"
+        self._cat_buttons: dict[str, Gtk.Button] = {}
+        self._status_reset_id = 0
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(root)
+
+        # Header
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hdr.set_css_classes(["binds-header"])
+
+        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        title_box.set_hexpand(True)
+        lbl_title = Gtk.Label(label="HYPRLAND KEYBINDINGS", xalign=0)
+        lbl_title.set_css_classes(["header-title"])
+        self.lbl_count = Gtk.Label(label="0 bindings", xalign=0)
+        self.lbl_count.set_css_classes(["header-count"])
+        title_box.append(lbl_title)
+        title_box.append(self.lbl_count)
+        hdr.append(title_box)
+
+        self.btn_reload = Gtk.Button(label="Reload")
+        self.btn_reload.set_css_classes(["hdr-btn"])
+        self.btn_reload.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        self.btn_reload.set_tooltip_text("Reload bindings from Hyprland config (Ctrl+R)")
+        self.btn_reload.connect("clicked", lambda _b: self.reload_bindings(announce=True))
+        hdr.append(self.btn_reload)
+
+        self.btn_close = Gtk.Button(label="Close")
+        self.btn_close.set_css_classes(["hdr-btn"])
+        self.btn_close.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        self.btn_close.set_tooltip_text("Close window (Esc)")
+        self.btn_close.connect("clicked", lambda _b: self.close())
+        hdr.append(self.btn_close)
+        root.append(hdr)
+
+        # Search + Categories toolbar
+        controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        controls.set_css_classes(["binds-controls"])
+
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text(
+            "Search keys, actions, commands, or submaps (e.g. Super, media, resize)..."
+        )
+        self.search_entry.set_css_classes(["binds-search"])
+        self.search_entry.connect("search-changed", lambda _e: self._apply_filter())
+        controls.append(self.search_entry)
+
+        self.cat_flow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        cat_scroll = Gtk.ScrolledWindow()
+        cat_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        cat_scroll.set_child(self.cat_flow)
+        controls.append(cat_scroll)
+        root.append(controls)
+
+        # Content Stack (list vs empty state)
+        self.stack = Gtk.Stack()
+        self.stack.set_vexpand(True)
+
+        self.list_box = Gtk.ListBox()
+        self.list_box.set_css_classes(["binds-list"])
+        self.list_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.list_box.connect("row-selected", self._on_row_selected)
+        self.list_box.connect("row-activated", self._on_row_activated)
+
+        list_scroll = Gtk.ScrolledWindow()
+        list_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        list_scroll.set_vexpand(True)
+        list_scroll.set_child(self.list_box)
+        self.stack.add_named(list_scroll, "list")
+
+        empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        empty_box.set_valign(Gtk.Align.CENTER)
+        empty_box.set_halign(Gtk.Align.CENTER)
+        lbl_empty = Gtk.Label(label="No matching keybindings")
+        lbl_empty.set_css_classes(["empty-title"])
+        lbl_empty_sub = Gtk.Label(label="Try another key name, action keyword, or switch category.")
+        lbl_empty_sub.set_css_classes(["empty-sub"])
+        btn_reset = Gtk.Button(label="Clear Filter")
+        btn_reset.set_css_classes(["hdr-btn"])
+        btn_reset.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        btn_reset.connect("clicked", lambda _b: self._reset_filter())
+        empty_box.append(lbl_empty)
+        empty_box.append(lbl_empty_sub)
+        empty_box.append(btn_reset)
+        self.stack.add_named(empty_box, "empty")
+        root.append(self.stack)
+
+        # Footer inspector bar
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        footer.set_css_classes(["binds-footer"])
+        self.lbl_status = Gtk.Label(
+            label="Select a row or press Enter / Ctrl+C to copy keybind",
+            xalign=0,
+        )
+        self.lbl_status.set_css_classes(["footer-status"])
+        self.lbl_status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.lbl_status.set_hexpand(True)
+        lbl_hint = Gtk.Label(label="Ctrl+F Search  ·  Ctrl+R Reload  ·  Esc Close")
+        lbl_hint.set_css_classes(["footer-hint"])
+        footer.append(self.lbl_status)
+        footer.append(lbl_hint)
+        root.append(footer)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self.reload_bindings(announce=False)
+        GLib.idle_add(lambda: (self.search_entry.grab_focus(), False)[1])
+
+    def _set_status(self, text: str, transient: bool = False) -> None:
+        if self._status_reset_id:
+            GLib.source_remove(self._status_reset_id)
+            self._status_reset_id = 0
+        self.lbl_status.set_text(text)
+        if transient:
+            def _restore():
+                self._status_reset_id = 0
+                row = self.list_box.get_selected_row()
+                if isinstance(row, BindRow):
+                    self.lbl_status.set_text(f"{row.entry.chord_text}  ->  {row.entry.command}")
+                else:
+                    self.lbl_status.set_text("Select a row or press Enter / Ctrl+C to copy keybind")
+                return False
+            self._status_reset_id = GLib.timeout_add_seconds(2, _restore)
+
+    def _rebuild_categories(self) -> None:
+        child = self.cat_flow.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.cat_flow.remove(child)
+            child = nxt
+        self._cat_buttons.clear()
+
+        counts: dict[str, int] = {"All": len(self._all_entries)}
+        for e in self._all_entries:
+            counts[e.category] = counts.get(e.category, 0) + 1
+
+        if self._active_category not in counts:
+            self._active_category = "All"
+
+        for cat in CATEGORY_ORDER:
+            if cat != "All" and counts.get(cat, 0) == 0:
+                continue
+            btn = Gtk.Button(label=f"{cat} ({counts[cat]})")
+            btn.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+            btn.connect("clicked", lambda _b, c=cat: self._select_category(c))
+            self._cat_buttons[cat] = btn
+            self.cat_flow.append(btn)
+        self._sync_category_styles()
+
+    def _sync_category_styles(self) -> None:
+        for cat, btn in self._cat_buttons.items():
+            if cat == self._active_category:
+                btn.set_css_classes(["cat-chip", "active"])
+            else:
+                btn.set_css_classes(["cat-chip"])
+
+    def _select_category(self, category: str) -> None:
+        self._active_category = category
+        self._sync_category_styles()
+        self._apply_filter()
+
+    def _reset_filter(self) -> None:
+        self.search_entry.set_text("")
+        self._active_category = "All"
+        self._sync_category_styles()
+        self._apply_filter()
+        self.search_entry.grab_focus()
+
+    def reload_bindings(self, announce: bool = False) -> None:
+        self._all_entries = load_all_binds()
+        self._rebuild_categories()
+        self._apply_filter()
+        if announce:
+            self._set_status(f"Reloaded {len(self._all_entries)} active Hyprland bindings", transient=True)
+
+    def _apply_filter(self) -> None:
+        query_terms = [t for t in self.search_entry.get_text().strip().lower().split() if t]
+        cat = self._active_category
+
+        child = self.list_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.list_box.remove(child)
+            child = nxt
+
+        shown = 0
+        for e in self._all_entries:
+            if cat != "All" and e.category != cat:
+                continue
+            if query_terms and not all(term in e.search_blob for term in query_terms):
+                continue
+            self.list_box.append(BindRow(e))
+            shown += 1
+
+        total = len(self._all_entries)
+        self.lbl_count.set_text(f"{shown} of {total} bindings" if shown != total else f"{total} bindings")
+
+        if shown == 0:
+            self.stack.set_visible_child_name("empty")
+        else:
+            self.stack.set_visible_child_name("list")
+            first = self.list_box.get_row_at_index(0)
+            if first is not None:
+                self.list_box.select_row(first)
+
+    def _copy_selected_bind(self) -> None:
+        row = self.list_box.get_selected_row()
+        if not isinstance(row, BindRow):
+            return
+        text = row.entry.chord_text
+        try:
+            clipboard = self.get_clipboard()
+            clipboard.set(text)
+        except Exception:
+            pass
+        self._set_status(f"Copied keybind: {text}", transient=True)
+
+    def _on_row_selected(self, _box, row) -> None:
+        if isinstance(row, BindRow) and self._status_reset_id == 0:
+            self.lbl_status.set_text(f"{row.entry.chord_text}  ->  {row.entry.command}")
+
+    def _on_row_activated(self, _box, row) -> None:
+        if isinstance(row, BindRow):
+            self.list_box.select_row(row)
+            self._copy_selected_bind()
+
+    def _move_selection(self, delta: int) -> None:
+        row = self.list_box.get_selected_row()
+        idx = row.get_index() if row is not None else -1
+        target = self.list_box.get_row_at_index(max(0, idx + delta))
+        if target is not None:
+            self.list_box.select_row(target)
+            target.grab_focus()
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, state) -> bool:
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if keyval == Gdk.KEY_Escape:
+            if self.search_entry.get_text():
+                self.search_entry.set_text("")
+                self.search_entry.grab_focus()
+                return True
+            self.close()
+            return True
+        if ctrl and keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.search_entry.grab_focus()
+            self.search_entry.select_region(0, -1)
+            return True
+        if (ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R)) or keyval == Gdk.KEY_F5:
+            self.reload_bindings(announce=True)
+            return True
+        if ctrl and keyval in (Gdk.KEY_c, Gdk.KEY_C):
+            if not self.search_entry.has_focus():
+                self._copy_selected_bind()
+                return True
+        if keyval == Gdk.KEY_Down and self.search_entry.has_focus():
+            self._move_selection(1)
+            return True
+        if keyval == Gdk.KEY_Up and self.search_entry.has_focus():
+            self._move_selection(-1)
+            return True
+        return False
+
+
+class HyprBindsApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.cachyos.hyprbinds", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.window: HyprBindsWindow | None = None
+
+    def _build_css(self) -> str:
+        return """
+* {
+    font-family: 'JetBrainsMono Nerd Font', 'JetBrains Mono', monospace;
+    border-radius: 0px;
+}
+
+window.binds-window, window.binds-window.background {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #303030;
+    box-shadow: none;
+    outline: none;
+}
+
+.binds-header {
+    background-color: #000000;
+    border-bottom: 1px solid #242424;
+    padding: 12px 16px;
+}
+
+.header-title {
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 1.6px;
+}
+
+.header-count {
+    color: #9a9a9a;
+    font-size: 11px;
+}
+
+.hdr-btn {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #5e5e5e;
+    padding: 5px 12px;
+    font-size: 11px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+.hdr-btn:hover {
+    background-color: #ffffff;
+    color: #000000;
+    border-color: #ffffff;
+}
+
+.hdr-btn:focus-visible {
+    outline: 2px solid #ffffff;
+    outline-offset: -2px;
+    border-color: #ffffff;
+}
+
+.binds-controls {
+    background-color: #000000;
+    border-bottom: 1px solid #242424;
+    padding: 12px 16px;
+}
+
+.binds-search {
+    background-color: #000000;
+    color: #ffffff;
+    border: 1px solid #5e5e5e;
+    padding: 6px 10px;
+    font-size: 12px;
+    min-height: 34px;
+    box-shadow: none;
+}
+
+.binds-search:focus-within {
+    border-color: #ffffff;
+}
+
+.cat-chip {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #5e5e5e;
+    padding: 4px 8px;
+    font-size: 11px;
+    min-height: 28px;
+    box-shadow: none;
+}
+
+.cat-chip:hover {
+    border-color: #ffffff;
+    color: #ffffff;
+}
+
+.cat-chip.active {
+    background-color: #ffffff;
+    color: #000000;
+    border-color: #ffffff;
+    font-weight: 700;
+}
+
+.cat-chip:focus-visible {
+    outline: 2px solid #ffffff;
+    outline-offset: -2px;
+}
+
+.binds-list {
+    background-color: #000000;
+}
+
+.bind-row {
+    background-color: #000000;
+    border-bottom: 1px solid #181818;
+    padding: 0;
+}
+
+.bind-row:hover {
+    background-color: #0d0d0d;
+}
+
+.bind-row:selected {
+    background-color: #161616;
+    border-left: 2px solid #ffffff;
+}
+
+.bind-row:focus-visible {
+    outline: 2px solid #ffffff;
+    outline-offset: -2px;
+}
+
+.kbd-chip {
+    background-color: #121212;
+    color: #f2f2f2;
+    border: 1px solid #5e5e5e;
+    padding: 3px 7px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.key-plus {
+    color: #9a9a9a;
+    font-size: 11px;
+}
+
+.submap-tag {
+    background-color: #ffffff;
+    color: #000000;
+    padding: 3px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.bind-desc {
+    color: #f2f2f2;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.bind-cmd {
+    color: #9a9a9a;
+    font-size: 11px;
+}
+
+.bind-meta {
+    color: #9a9a9a;
+    font-size: 10px;
+}
+
+.bind-cat {
+    color: #cfcfcf;
+    border: 1px solid #303030;
+    padding: 1px 6px;
+    font-size: 10px;
+}
+
+.empty-title {
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 700;
+}
+
+.empty-sub {
+    color: #9a9a9a;
+    font-size: 12px;
+}
+
+.binds-footer {
+    background-color: #000000;
+    border-top: 1px solid #242424;
+    padding: 8px 16px;
+}
+
+.footer-status {
+    color: #cfcfcf;
+    font-size: 11px;
+}
+
+.footer-hint {
+    color: #9a9a9a;
+    font-size: 11px;
+}
+
+tooltip, tooltip.background, tooltip > box {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #242424;
+    box-shadow: none;
+}
+
+tooltip label {
+    color: #f2f2f2;
+    padding: 5px 8px;
+}
+"""
+
+    def do_activate(self):
+        if self.window is None:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(self._build_css().encode("utf-8"))
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_USER + 100,
+            )
+            self.window = HyprBindsWindow(self)
+        else:
+            self.window.reload_bindings(announce=False)
+        self.window.present()
+
+
+def main() -> int:
+    app = HyprBindsApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

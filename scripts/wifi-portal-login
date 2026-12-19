@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+Captive Portal (Wi-Fi Login) detector, notification dispatcher, and browser opener.
+Usage:
+  wifi-portal-login url               Print detected portal login URL
+  wifi-portal-login open [--url URL]  Open captive portal login page in default browser
+  wifi-portal-login notify [--ssid S] Show clickable notification that opens portal in browser
+"""
+
+import argparse
+import configparser
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_CHECK_URL = "http://ping.archlinux.org/nm-check.txt"
+FIREFOX_PORTAL_URL = "http://detectportal.firefox.com/canonical.html"
+NM_CONNECTIVITY_CONF = Path("/usr/lib/NetworkManager/conf.d/20-connectivity.conf")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def get_nm_check_url() -> str:
+    if NM_CONNECTIVITY_CONF.exists():
+        try:
+            cp = configparser.ConfigParser()
+            cp.read(NM_CONNECTIVITY_CONF, encoding="utf-8")
+            uri = cp.get("connectivity", "uri", fallback="").strip()
+            if uri.startswith(("http://", "https://")):
+                return uri
+        except Exception:
+            pass
+    return DEFAULT_CHECK_URL
+
+
+def get_active_wifi_ssid() -> str:
+    try:
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        for line in out.splitlines():
+            if line.startswith("yes:"):
+                return line.split(":", 1)[1].strip() or "Wi-Fi"
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        for line in out.splitlines():
+            parts = line.split(":", 1)
+            if len(parts) == 2 and parts[1].strip() == "802-11-wireless":
+                return parts[0].strip() or "Wi-Fi"
+    except Exception:
+        pass
+    return "Wi-Fi"
+
+
+def resolve_portal_url() -> str:
+    """Probe connectivity URL without following redirects to find exact portal URL."""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    for probe in (get_nm_check_url(), FIREFOX_PORTAL_URL):
+        req = urllib.request.Request(
+            probe,
+            headers={"User-Agent": "NetworkManager/captive-portal"},
+            method="GET",
+        )
+        try:
+            with opener.open(req, timeout=2.5) as resp:
+                # Portal might respond with HTTP 200 HTML/JS redirect instead of 302
+                body = resp.read(512).decode("utf-8", errors="ignore").strip()
+                if "NetworkManager is online" in body or body == "success":
+                    continue
+                return FIREFOX_PORTAL_URL
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                loc = (e.headers.get("Location") or "").strip()
+                if loc.startswith(("http://", "https://")):
+                    return loc
+            return FIREFOX_PORTAL_URL
+        except Exception:
+            continue
+    return FIREFOX_PORTAL_URL
+
+
+def schedule_connectivity_recheck():
+    """Poll NetworkManager connectivity briefly after launching login page."""
+    helper = (
+        "import subprocess, time\n"
+        "for _ in range(8):\n"
+        "    time.sleep(4)\n"
+        "    try:\n"
+        "        out = subprocess.check_output(['nmcli', '-t', 'networking', 'connectivity', 'check'], text=True, timeout=6).strip()\n"
+        "        if out == 'full':\n"
+        "            break\n"
+        "    except Exception:\n"
+        "        pass\n"
+    )
+    subprocess.Popen(
+        [sys.executable, "-c", helper],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def open_portal_in_browser(url: str | None = None):
+    target = url or resolve_portal_url()
+    subprocess.Popen(
+        ["xdg-open", target],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    schedule_connectivity_recheck()
+
+
+def notify_portal(ssid: str | None = None, url: str | None = None):
+    ssid_label = (ssid or "").strip() or get_active_wifi_ssid()
+    portal_url = (url or "").strip() or resolve_portal_url()
+
+    summary = "Wi-Fi Sign-In Required"
+    body = (
+        f'Network "{ssid_label}" requires portal authentication.\n'
+        f"Click this notification to open in browser:\n{portal_url}"
+    )
+
+    try:
+        res = subprocess.run(
+            [
+                "notify-send",
+                "-u", "normal",
+                "-t", "20000",
+                "-i", "network-wireless",
+                "-a", "Wi-Fi Login",
+                "-h", "string:x-dunst-stack-tag:wifi-portal",
+                "-A", "open=Open in Browser",
+                summary,
+                body,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=25,
+        )
+        if res.stdout.strip() == "open":
+            open_portal_in_browser(portal_url)
+    except Exception:
+        pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Wi-Fi captive portal helper")
+    parser.add_argument("action", nargs="?", default="open", choices=["url", "open", "notify"])
+    parser.add_argument("--ssid", default="")
+    parser.add_argument("--url", default="")
+    args = parser.parse_args()
+
+    if args.action == "url":
+        print(resolve_portal_url())
+    elif args.action == "open":
+        open_portal_in_browser(args.url or None)
+    elif args.action == "notify":
+        notify_portal(args.ssid or None, args.url or None)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

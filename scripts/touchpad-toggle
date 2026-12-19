@@ -1,0 +1,40 @@
+#!/bin/bash
+# Toggle touchpad state on Hyprland and notify hypr-osd
+
+TOUCHPAD_DEV="pixa3848:00-093a:3848-touchpad"
+STATE_FILE="/tmp/hypr-touchpad.state"
+ACTION="${1:-toggle}"
+
+exec 9>"${XDG_RUNTIME_DIR}/hypr-osd-touchpad.lock"
+flock -x 9 || exit 1
+
+case "$ACTION" in
+    on|1|true)
+        NEW_STATE=1
+        ;;
+    off|0|false)
+        NEW_STATE=0
+        ;;
+    *)
+        CURRENT=1
+        if [ -f "$STATE_FILE" ]; then
+            read -r CURRENT < "$STATE_FILE"
+        fi
+        if [ "$CURRENT" = "1" ]; then
+            NEW_STATE=0
+        else
+            NEW_STATE=1
+        fi
+        ;;
+esac
+
+if [ "$NEW_STATE" = "1" ]; then
+    BOOL_VAL="true"
+else
+    BOOL_VAL="false"
+fi
+
+RES=$(hyprctl eval "hl.device({ name = \"$TOUCHPAD_DEV\", enabled = $BOOL_VAL, sensitivity = 0.0, accel_profile = \"flat\", natural_scroll = true, scroll_factor = 0.75, tap_to_click = true, tap_and_drag = true, clickfinger_behavior = true, disable_while_typing = true, tap_button_map = \"lrm\" })") || exit 1
+[ "$RES" = "ok" ] || exit 1
+printf '%s\n' "$NEW_STATE" > "$STATE_FILE"
+"$HOME/.local/bin/hypr-osd" "touchpad $NEW_STATE"

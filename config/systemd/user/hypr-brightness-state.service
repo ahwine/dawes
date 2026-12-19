@@ -1,0 +1,17 @@
+[Unit]
+Description=Remember and restore the last Hyprland panel brightness
+ConditionEnvironment=XDG_CURRENT_DESKTOP=Hyprland
+ConditionPathExists=/sys/class/backlight/intel_backlight/brightness
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/hypr-brightness-state
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=5s
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Minimal BlueZ pairing agent for Hyprland (replacement for blueman's agent).
+- Auto-accepts numeric-comparison / just-works confirmations (pairing initiated by you)
+- Authorizes services only for paired/trusted devices
+- Keeps the adapter Pairable and re-registers if bluetoothd restarts
+"""
+import sys
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+AGENT_PATH = "/org/cachyos/btagent"
+CAPABILITY = "KeyboardDisplay"
+XML = """<node><interface name="org.bluez.Agent1">
+<method name="Release"/>
+<method name="RequestPinCode"><arg type="o" direction="in"/><arg type="s" direction="out"/></method>
+<method name="DisplayPinCode"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+<method name="RequestPasskey"><arg type="o" direction="in"/><arg type="u" direction="out"/></method>
+<method name="DisplayPasskey"><arg type="o" direction="in"/><arg type="u" direction="in"/><arg type="q" direction="in"/></method>
+<method name="RequestConfirmation"><arg type="o" direction="in"/><arg type="u" direction="in"/></method>
+<method name="RequestAuthorization"><arg type="o" direction="in"/></method>
+<method name="AuthorizeService"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+<method name="Cancel"/>
+</interface></node>"""
+
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+reg_id = None
+
+
+def log(*a):
+    print("[bt-agent]", *a, flush=True)
+
+
+def dev_prop(path, name):
+    try:
+        v = bus.call_sync("org.bluez", path, "org.freedesktop.DBus.Properties", "Get",
+                          GLib.Variant("(ss)", ("org.bluez.Device1", name)),
+                          GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 2000, None)
+        return v.unpack()[0]
+    except Exception:
+        return None
+
+
+def known(path):
+    return bool(dev_prop(path, "Paired") or dev_prop(path, "Trusted") or dev_prop(path, "Bonded"))
+
+
+def on_call(conn, sender, path, iface, method, params, inv):
+    args = params.unpack()
+    log(method, *args)
+    if method == "RequestPinCode":
+        inv.return_value(GLib.Variant("(s)", ("0000",)))
+    elif method == "RequestPasskey":
+        inv.return_value(GLib.Variant("(u)", (0,)))
+    elif method == "RequestConfirmation":
+        inv.return_value(None)
+    elif method in ("RequestAuthorization", "AuthorizeService"):
+        if known(args[0]):
+            inv.return_value(None)
+        else:
+            inv.return_dbus_error("org.bluez.Error.Rejected", "Unknown device")
+    else:  # Release, Cancel, Display*
+        inv.return_value(None)
+
+
+def set_pairable():
+    try:
+        r = bus.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                          None, None, Gio.DBusCallFlags.NONE, 3000, None)
+        objs = r.unpack()[0]
+    except Exception:
+        return
+
+    for path, ifaces in objs.items():
+        adapter = ifaces.get("org.bluez.Adapter1")
+        if not adapter:
+            continue
+        if not adapter.get("Powered", False) or adapter.get("Pairable", False):
+            continue
+        try:
+            bus.call_sync("org.bluez", path, "org.freedesktop.DBus.Properties", "Set",
+                          GLib.Variant("(ssv)", ("org.bluez.Adapter1", "Pairable", GLib.Variant("b", True))),
+                          None, Gio.DBusCallFlags.NONE, 2000, None)
+        except Exception as e:
+            log("pairable failed:", e)
+
+
+def register(*_):
+    try:
+        mgr = ("org.bluez", "/org/bluez", "org.bluez.AgentManager1")
+        try:
+            bus.call_sync(*mgr, "UnregisterAgent", GLib.Variant("(o)", (AGENT_PATH,)),
+                          None, Gio.DBusCallFlags.NONE, 2000, None)
+        except Exception:
+            pass
+        bus.call_sync(*mgr, "RegisterAgent", GLib.Variant("(os)", (AGENT_PATH, CAPABILITY)),
+                      None, Gio.DBusCallFlags.NONE, 3000, None)
+        bus.call_sync(*mgr, "RequestDefaultAgent", GLib.Variant("(o)", (AGENT_PATH,)),
+                      None, Gio.DBusCallFlags.NONE, 3000, None)
+        set_pairable()
+        log("registered as default agent")
+    except Exception as e:
+        log("register failed:", e)
+
+
+node = Gio.DBusNodeInfo.new_for_xml(XML)
+reg_id = bus.register_object(AGENT_PATH, node.interfaces[0], on_call, None, None)
+Gio.bus_watch_name_on_connection(bus, "org.bluez", Gio.BusNameWatcherFlags.NONE, register, None)
+# Re-assert Pairable periodically (some tools reset it)
+GLib.timeout_add_seconds(60, lambda: (set_pairable(), True)[1])
+GLib.MainLoop().run()

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Automatically isolates desktop entries, MIME associations, and user services
+# between Hyprland and KDE Plasma so neither desktop environment pollutes or conflicts with the other.
+
+MODE="${1:-auto}"
+if [ "$MODE" = "auto" ]; then
+    case "${XDG_CURRENT_DESKTOP:-}" in
+        *Hyprland*|*hyprland*) MODE="hyprland" ;;
+        *KDE*|*kde*|*Plasma*|*plasma*) MODE="plasma" ;;
+        *) MODE="hyprland" ;;
+    esac
+fi
+
+APP_DIR="$HOME/.local/share/applications"
+MASKS_DIR="$HOME/.local/share/hypr-desktop-masks"
+HYPR_APPS_DIR="$HOME/.local/share/hypr-only-apps"
+mkdir -p "$APP_DIR" "$MASKS_DIR" "$HYPR_APPS_DIR"
+
+if [ "$MODE" = "hyprland" ]; then
+    # 1. Install all Hidden=true desktop masks (hides KDE apps and Strawberry in Hyprland)
+    cp -f "$MASKS_DIR"/*.desktop "$APP_DIR"/ 2>/dev/null || true
+    # 2. Install Hyprland-only apps (SubTUI, Waypaper)
+    cp -f "$HYPR_APPS_DIR"/*.desktop "$APP_DIR"/ 2>/dev/null || true
+    # 3. Set Loupe as default image viewer in Hyprland
+    xdg-mime default org.gnome.Loupe.desktop image/png image/jpeg image/gif image/webp image/bmp image/svg+xml image/avif image/heif image/tiff image/jxl 2>/dev/null || true
+    update-desktop-database "$APP_DIR" 2>/dev/null || true
+    /usr/bin/zunder reload 2>/dev/null || true
+elif [ "$MODE" = "plasma" ]; then
+    # 1. Stop any Hyprland-only user services if active
+    systemctl --user stop hyprpaper.service dunst.service zunder.service control-center-daemon.service notification-center-daemon.service power-menu-daemon.service hypr-osd.service bt-agent.service hypr-brightness-state.service 2>/dev/null || true
+    # 2. Remove Hyprland Hidden=true masks so KDE Plasma sees Dolphin, System Settings, Strawberry, etc.
+    for f in "$MASKS_DIR"/*.desktop; do
+        [ -f "$f" ] || continue
+        rm -f "$APP_DIR/$(basename "$f")"
+    done
+    # 3. Remove Hyprland-only apps from Plasma menu
+    for f in "$HYPR_APPS_DIR"/*.desktop; do
+        [ -f "$f" ] || continue
+        rm -f "$APP_DIR/$(basename "$f")"
+    done
+    # 4. Restore Gwenview as default image viewer in KDE Plasma
+    xdg-mime default org.kde.gwenview.desktop image/png image/jpeg image/gif image/webp image/bmp image/svg+xml image/avif image/heif image/tiff image/jxl 2>/dev/null || true
+    update-desktop-database "$APP_DIR" 2>/dev/null || true
+    kbuildsycoca6 2>/dev/null || true
+fi

@@ -1,0 +1,1411 @@
+#!/usr/bin/env python3
+"""
+Resident Notification Center Daemon for Hyprland (Super + N).
+
+Provides instant UNIX-socket toggling with unified pointer + keyboard selection,
+explicit Open and Delete card actions, middle-click dismiss, Do Not Disturb,
+and HyprLua workspace-aware window focusing.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+SOCK_PATH = "/tmp/hypr-notification-center.sock"
+COLORS_FILE = Path.home() / ".config/waybar/colors.css"
+DUNST_ICONS_DIR = Path.home() / ".config/dunst/icons"
+AGENT_WINDOWS_FILE = Path("/tmp/hypr-agent-notify-windows.json")
+
+APP_CLASS_ALIASES = {
+    "codex": ["codex", "kitty", "codium", "vscodium", "code"],
+    "antigravity": ["agy", "antigravity", "kitty", "codium", "vscodium", "code"],
+    "vscodium": ["codium", "vscodium"],
+    "code": ["code", "codium"],
+    "firefox": ["firefox", "navigator"],
+    "mozilla firefox": ["firefox"],
+    "chromium": ["chromium", "google-chrome", "chrome"],
+    "google chrome": ["chrome", "google-chrome"],
+    "brave": ["brave", "brave-browser"],
+    "spotify": ["spotify"],
+    "discord": ["discord", "vesktop"],
+    "telegram": ["telegram", "org.telegram.desktop"],
+    "thunar": ["thunar"],
+    "files": ["thunar", "org.gnome.nautilus", "dolphin"],
+    "kitty": ["kitty"],
+    "terminal": ["kitty", "alacritty", "foot"],
+    "flameshot": ["flameshot", "org.flameshot.Flameshot"],
+    "steam": ["steam"],
+    "obs": ["com.obsproject.studio", "obs"],
+    "vlc": ["vlc"],
+    "mpv": ["mpv"],
+}
+
+APP_LAUNCH_CMDS = {
+    "firefox": ["firefox"],
+    "chromium": ["chromium"],
+    "spotify": ["spotify"],
+    "discord": ["discord"],
+    "thunar": ["thunar"],
+    "files": ["thunar"],
+    "kitty": ["kitty"],
+    "vscodium": ["codium"],
+    "codex": ["kitty", "--title", "codex", "-e", os.path.expanduser("~/.local/bin/codex")],
+    "antigravity": ["kitty", "--title", "agy", "-e", os.path.expanduser("~/.local/bin/agy")],
+}
+
+
+def run_cmd(cmd: list[str], timeout: float = 0.6) -> tuple[int, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return res.returncode, res.stdout.strip()
+    except Exception:
+        return 1, ""
+
+
+def get_theme_colors() -> dict[str, str]:
+    colors = {
+        "bg": "#000000",
+        "fg": "#e6e6ee",
+        "accent": "#ffffff",
+        "muted": "#9a9aac",
+        "hover": "#080808",
+        "sel": "#141414",
+        "ghost": "#242424",
+    }
+    if COLORS_FILE.exists():
+        try:
+            for line in COLORS_FILE.read_text().splitlines():
+                if "@define-color" in line:
+                    parts = line.replace("@define-color", "").replace(";", "").split()
+                    if len(parts) >= 2:
+                        colors[parts[0].strip()] = parts[1].strip()
+        except Exception:
+            pass
+    return colors
+
+
+def close_other_modals() -> None:
+    def _worker() -> None:
+        sockets = (
+            "/tmp/hypr-control-center.sock",
+            "/tmp/hypr-power-menu.sock",
+            "/tmp/hypr-waypaper.sock",
+            "/tmp/hypr-emoji-picker.sock",
+            "/tmp/hypr-display-osd.sock",
+            "/tmp/hypr-media-player.sock",
+            "/tmp/hypr-clock-popover.sock",
+        )
+        for sp in sockets:
+            sock = Path(sp)
+            if sock.exists():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.05)
+                        s.connect(str(sock))
+                        s.sendall(b"hide\n")
+                except Exception:
+                    pass
+        try:
+            subprocess.Popen(
+                ["/usr/bin/zunder", "hide"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def clean_notification_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = html.unescape(cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^\s*#{1,6}\s+", "", cleaned)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = cleaned.replace("—", "-").replace("–", "-")
+    lines = [" ".join(ln.split()) for ln in cleaned.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def format_relative_time(ts_us: int) -> str:
+    if not ts_us or ts_us <= 0:
+        return "Earlier"
+    try:
+        now_us = int(time.monotonic() * 1_000_000)
+        diff_sec = max(0, (now_us - ts_us) // 1_000_000)
+        if diff_sec < 60:
+            return "Just now"
+        if diff_sec < 3600:
+            return f"{diff_sec // 60}m ago"
+        if diff_sec < 86400:
+            return f"{diff_sec // 3600}h ago"
+        return f"{diff_sec // 86400}d ago"
+    except Exception:
+        return "Earlier"
+
+
+def resolve_brand_svg(appname: str, icon_path: str) -> str:
+    low_app = appname.lower().strip()
+    low_icon = icon_path.lower().strip()
+    codex_svg = DUNST_ICONS_DIR / "codex-ascii.svg"
+    agy_svg = DUNST_ICONS_DIR / "antigravity-ascii.svg"
+
+    if "codex" in low_app or "codex-ascii.svg" in low_icon:
+        return str(codex_svg) if codex_svg.exists() else ""
+    if "antigravity" in low_app or "antigravity-ascii.svg" in low_icon:
+        return str(agy_svg) if agy_svg.exists() else ""
+    return ""
+
+
+def choose_notif_icon(appname: str, summary: str, body: str, category: str) -> str:
+    blob = f"{appname} {summary} {body} {category}".lower()
+    if any(k in blob for k in ("gamepad", "controller", "joystick", "xbox", "dualsense", "dualshock")):
+        return "󰊴"
+    if "mouse" in blob:
+        return "󰍽"
+    if "keyboard" in blob:
+        return "󰌌"
+    if any(k in blob for k in ("headset", "headphone", "earbud", "tws", "tozo", "airpods")):
+        return "󰋋"
+    if "speaker" in blob:
+        return "󰓃"
+    if "microphone" in blob:
+        return "󰍬"
+    if any(k in blob for k in ("webcam", "camera", "screenshot", "flameshot", "grim", "snipping")):
+        return "󰄀"
+    if any(k in blob for k in ("usb storage", "sd card", "removable storage", "usb drive")):
+        return "󰋊"
+    if any(k in blob for k in ("usb device", "usb tablet", "drawing tablet", "printer")):
+        return "󰕓"
+    if any(k in blob for k in ("bluetooth", "bluez")):
+        return "󰂯"
+    if any(k in blob for k in ("wi-fi", "wifi", "network", "nmcli", "wlan")):
+        return "󰤨"
+    if any(k in blob for k in ("update", "cachy-update", "pacman", "paru", "upgrade")):
+        return "󰚰"
+    if any(k in blob for k in ("codex", "antigravity", "vscodium", "codium", "vscode", "code")):
+        return "󰨞"
+    if any(k in blob for k in ("firefox", "chromium", "chrome", "brave", "browser")):
+        return "󰈹"
+    if any(k in blob for k in ("spotify", "music", "player", "audio", "strawberry")):
+        return "󰓇"
+    if any(k in blob for k in ("discord", "telegram", "chat", "message", "whatsapp")):
+        return "󰙯"
+    if any(k in blob for k in ("battery", "power", "charging")):
+        return "󰁹"
+    if any(k in blob for k in ("thunar", "file", "folder", "download")):
+        return "󰉋"
+    if "kitty" in blob:
+        return "󰆍"
+    return "󰂚"
+
+
+def extract_target_info(item: dict) -> dict:
+    appname = item.get("appname", "").strip()
+    summary = item.get("summary", "").strip()
+    body = item.get("body", "").strip()
+    urls = item.get("urls", "").strip()
+    icon_path = item.get("icon_path", "").strip()
+    blob = f"{appname} {summary} {body}".lower()
+
+    if appname in ("Codex", "Antigravity"):
+        return {"type": "agent", "target": appname, "label": f"Open {appname}"}
+
+    url_match = re.search(r"(https?://[^\s<>\"')]+)", f"{urls} {body} {summary}")
+    if url_match:
+        return {"type": "url", "target": url_match.group(1), "label": "Open Link"}
+
+    if any(k in blob for k in ("screenshot", "saved to", "flameshot", "grim")):
+        if icon_path and os.path.exists(icon_path) and icon_path.startswith("/home/"):
+            return {"type": "file", "target": icon_path, "label": "Open Screenshot"}
+        m_file = re.search(r"(screenshot-[0-9_-]+\.png)", f"{summary} {body}")
+        if m_file:
+            candidate = Path.home() / "Pictures/Screenshots" / m_file.group(1)
+            if candidate.exists():
+                return {"type": "file", "target": str(candidate), "label": "Open Screenshot"}
+        screenshots_dir = Path.home() / "Pictures/Screenshots"
+        if screenshots_dir.exists():
+            return {"type": "file", "target": str(screenshots_dir), "label": "Open Screenshots"}
+
+    m_path = re.search(r"(/home/[a-zA-Z0-9_./-]+)", body)
+    if m_path and os.path.exists(m_path.group(1)):
+        return {"type": "file", "target": m_path.group(1), "label": "Open File"}
+
+    if "cachy-update" in blob or "updates available" in blob or "arch-update" in blob:
+        return {"type": "update", "target": "arch-update", "label": "Run Update"}
+
+    if any(k in blob for k in ("controller", "gamepad", "joystick")):
+        return {"type": "control-center", "target": "controllers", "label": "Controller Settings"}
+    if any(k in blob for k in ("usb headset", "usb speaker", "usb audio", "usb headphones", "microphone")):
+        return {"type": "control-center", "target": "audio", "label": "Sound Settings"}
+    if any(k in blob for k in ("bluetooth", "bluez", "tozo", "tws earbuds", "earbuds")):
+        return {"type": "control-center", "target": "bluetooth", "label": "Bluetooth Settings"}
+    if any(k in blob for k in ("wi-fi", "wifi", "networkmanager", "wlan0")):
+        return {"type": "control-center", "target": "wifi", "label": "Wi-Fi Settings"}
+    if appname.lower() == "devices":
+        return {"type": "control-center", "target": "", "label": "Open Control Center"}
+
+    label = appname if appname and appname.lower() != "notify-send" else (summary or "App")
+    return {"type": "app", "target": appname or summary, "label": f"Open {label[:18]}"}
+
+
+def _hypr_focus_address(addr: str) -> bool:
+    if not addr or not re.match(r"^0x[0-9a-fA-F]+$", addr):
+        return False
+    lua_expr = f'hl.dispatch(hl.dsp.exec_raw("focuswindow address:{addr}"))'
+    rc, _ = run_cmd(["hyprctl", "eval", lua_expr], timeout=1.0)
+    return rc == 0
+
+
+def _get_hypr_clients() -> list[dict]:
+    rc, out = run_cmd(["hyprctl", "-j", "clients"], timeout=1.2)
+    if rc != 0 or not out:
+        return []
+    try:
+        return json.loads(out)
+    except Exception:
+        return []
+
+
+def _focus_recorded_agent_window(appname: str, summary: str, clients: list[dict]) -> bool:
+    if not AGENT_WINDOWS_FILE.exists():
+        return False
+    try:
+        entries = json.loads(AGENT_WINDOWS_FILE.read_text())
+    except Exception:
+        return False
+    if not isinstance(entries, list):
+        return False
+
+    valid_addrs = {str(c.get("address") or "") for c in clients}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("appname") or "").lower() != appname.lower():
+            continue
+        addr = str(entry.get("window_address") or "")
+        if addr and addr in valid_addrs:
+            if str(entry.get("summary") or "") == summary:
+                return _hypr_focus_address(addr)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("appname") or "").lower() != appname.lower():
+            continue
+        addr = str(entry.get("window_address") or "")
+        if addr and addr in valid_addrs:
+            return _hypr_focus_address(addr)
+    return False
+
+
+def _focus_matching_window(appname: str, summary: str = "") -> bool:
+    clients = _get_hypr_clients()
+    if not clients:
+        return False
+
+    if appname in ("Codex", "Antigravity"):
+        if _focus_recorded_agent_window(appname, summary, clients):
+            return True
+        keywords = ("codex",) if appname == "Codex" else ("agy", "antigravity")
+        for c in clients:
+            title = str(c.get("title") or "").lower()
+            addr = str(c.get("address") or "")
+            if addr and any(k in title for k in keywords):
+                return _hypr_focus_address(addr)
+
+    candidates = []
+    for raw in (appname, summary):
+        low = raw.lower().strip()
+        if not low:
+            continue
+        candidates.append(low)
+        for k, aliases in APP_CLASS_ALIASES.items():
+            if k in low:
+                candidates.extend(aliases)
+
+    for c in clients:
+        cls = (c.get("class") or "").lower()
+        icls = (c.get("initialClass") or "").lower()
+        title = (c.get("title") or "").lower()
+        ititle = (c.get("initialTitle") or "").lower()
+        addr = str(c.get("address") or "")
+        if not addr:
+            continue
+        for cand in candidates:
+            if cand and (cand == cls or cand == icls or cand in cls or cand in title or cand in ititle):
+                return _hypr_focus_address(addr)
+    return False
+
+
+def execute_notification_target(item: dict) -> None:
+    info = extract_target_info(item)
+    ttype = info["type"]
+    target = info["target"]
+
+    if ttype == "url":
+        subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _focus_matching_window("firefox")
+        return
+
+    if ttype == "file":
+        subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+
+    if ttype == "update":
+        if Path("/usr/bin/arch-update").exists():
+            subprocess.Popen(
+                ["kitty", "--title", "System Update", "-e", "arch-update"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            subprocess.Popen(
+                [
+                    "kitty",
+                    "--title",
+                    "System Update",
+                    "-e",
+                    "bash",
+                    "-c",
+                    "paru || sudo pacman -Syu; read -rp 'Press Enter to close...'",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        return
+
+    if ttype == "control-center":
+        cc_bin = os.path.expanduser("~/.local/bin/control-center")
+        cmd = [cc_bin, target] if target else [cc_bin, "toggle"]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+
+    appname = (item.get("appname") or "").strip()
+    summary = (item.get("summary") or "").strip()
+    if _focus_matching_window(appname, summary):
+        return
+
+    for key in (appname.lower(), summary.lower()):
+        for k, cmd in APP_LAUNCH_CMDS.items():
+            if k in key:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+
+
+def get_dunst_paused() -> bool:
+    _, out = run_cmd(["dunstctl", "is-paused"])
+    return out.strip().lower() == "true"
+
+
+def set_dunst_paused(paused: bool) -> None:
+    run_cmd(["dunstctl", "set-paused", "true" if paused else "false"])
+
+
+def fetch_notifications() -> tuple[list[dict], str]:
+    """Return (items, error_message)."""
+    rc, out = run_cmd(["dunstctl", "history"], timeout=2.0)
+    if rc != 0 or not out:
+        return [], "Unable to query Dunst notification history."
+    try:
+        payload = json.loads(out)
+        raw_list = payload.get("data", [[]])[0]
+    except Exception:
+        return [], "Received malformed notification history from Dunst."
+
+    items: list[dict] = []
+    for entry in raw_list:
+        def val(k: str, default=""):
+            v = entry.get(k)
+            return v.get("data", default) if isinstance(v, dict) else default
+
+        nid = val("id", 0)
+        raw_app = clean_notification_text(str(val("appname", ""))) or "System"
+        icon_path = str(val("icon_path", ""))
+        brand_svg = resolve_brand_svg(raw_app, icon_path)
+
+        if "antigravity" in raw_app.lower() or "antigravity-ascii.svg" in icon_path.lower():
+            appname = "Antigravity"
+        elif "codex" in raw_app.lower() or "codex-ascii.svg" in icon_path.lower():
+            appname = "Codex"
+        else:
+            appname = raw_app
+
+        summary = clean_notification_text(str(val("summary", "")))
+        body = clean_notification_text(str(val("body", "")))
+        category = str(val("category", ""))
+        urls = str(val("urls", ""))
+        ts = int(val("timestamp", 0) or 0)
+        urgency = str(val("urgency", "NORMAL"))
+
+        # Strip redundant "<App> · " prefix when appname already shows the agent name.
+        prefix_pat = rf"^(?:{re.escape(appname)}|Antigravity CLI)\s*[·:\-]\s*"
+        summary = re.sub(prefix_pat, "", summary, flags=re.IGNORECASE).strip()
+
+        if not summary and body:
+            lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+            summary = lines[0] if lines else appname
+            body = "\n".join(lines[1:]) if len(lines) > 1 else ""
+        elif not body and len(summary) > 64:
+            # Split long single-field terminal notifications into a concise title + body preview.
+            m_sent = re.match(r"^(.{12,62}?[.!?])\s+(.+)$", summary)
+            if m_sent:
+                summary, body = m_sent.group(1).strip(), m_sent.group(2).strip()
+            else:
+                cut = summary[:48].rsplit(" ", 1)[0].strip()
+                body = summary[len(cut):].strip()
+                summary = cut + "..."
+
+        items.append({
+            "id": nid,
+            "appname": appname,
+            "summary": summary or appname,
+            "body": body,
+            "category": category,
+            "urls": urls,
+            "icon_path": icon_path,
+            "brand_svg": brand_svg,
+            "timestamp": ts,
+            "time_label": format_relative_time(ts),
+            "urgency": urgency,
+            "icon": choose_notif_icon(appname, summary, body, category),
+        })
+    return items, ""
+
+
+class NotificationCenterWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application):
+        super().__init__(application=app)
+        self.add_css_class("hypr-panel")
+        self.set_title("Notification Center")
+        self.set_default_size(404, 524)
+        self.set_size_request(404, 524)
+        self.set_resizable(False)
+
+        self.connect("close-request", self.on_close_request)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(14)
+        root.set_margin_bottom(12)
+        root.set_margin_start(14)
+        root.set_margin_end(14)
+        self.set_child(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        root.append(hdr)
+
+        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_box.set_hexpand(True)
+        lbl_title = Gtk.Label(label="Notifications", xalign=0)
+        lbl_title.set_css_classes(["header-title"])
+        title_box.append(lbl_title)
+
+        self.lbl_count = Gtk.Label(label="0")
+        self.lbl_count.set_css_classes(["count-badge"])
+        self.lbl_count.set_valign(Gtk.Align.CENTER)
+        title_box.append(self.lbl_count)
+        hdr.append(title_box)
+
+        self.btn_dnd = Gtk.Button(label="󰂚 DND")
+        self.btn_dnd.set_css_classes(["hdr-btn"])
+        self.btn_dnd.set_cursor_from_name("pointer")
+        self.btn_dnd.set_tooltip_text("Toggle Do Not Disturb (D)")
+        self.btn_dnd.update_property([Gtk.AccessibleProperty.LABEL], ["Toggle Do Not Disturb"])
+        self.btn_dnd.connect("clicked", self.on_dnd_clicked)
+        hdr.append(self.btn_dnd)
+
+        self.btn_clear = Gtk.Button(label="󰎟 Clear All")
+        self.btn_clear.set_css_classes(["clear-btn"])
+        self.btn_clear.set_cursor_from_name("pointer")
+        self.btn_clear.set_tooltip_text("Clear all notifications (C)")
+        self.btn_clear.update_property([Gtk.AccessibleProperty.LABEL], ["Clear all notifications"])
+        self.btn_clear.connect("clicked", self.on_clear_all_clicked)
+        hdr.append(self.btn_clear)
+
+        self.btn_close = Gtk.Button(label="✕")
+        self.btn_close.set_css_classes(["hdr-close-btn"])
+        self.btn_close.set_cursor_from_name("pointer")
+        self.btn_close.set_tooltip_text("Close Notification Center (Esc)")
+        self.btn_close.update_property([Gtk.AccessibleProperty.LABEL], ["Close Notification Center"])
+        self.btn_close.connect("clicked", lambda *_: self.hide_panel())
+        hdr.append(self.btn_close)
+
+        self.dnd_banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.dnd_banner.set_css_classes(["dnd-banner"])
+        lbl_dnd_icon = Gtk.Label(label="󰂛")
+        lbl_dnd_text = Gtk.Label(
+            label="Do Not Disturb is active. Popups are paused.",
+            xalign=0,
+        )
+        lbl_dnd_text.set_css_classes(["dnd-text"])
+        lbl_dnd_text.set_hexpand(True)
+        btn_resume = Gtk.Button(label="Resume")
+        btn_resume.set_css_classes(["banner-btn"])
+        btn_resume.set_cursor_from_name("pointer")
+        btn_resume.update_property([Gtk.AccessibleProperty.LABEL], ["Disable Do Not Disturb"])
+        btn_resume.connect("clicked", self.on_dnd_clicked)
+        self.dnd_banner.append(lbl_dnd_icon)
+        self.dnd_banner.append(lbl_dnd_text)
+        self.dnd_banner.append(btn_resume)
+        self.dnd_banner.set_visible(False)
+        root.append(self.dnd_banner)
+
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_vexpand(True)
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.list_box.set_margin_end(4)
+        self.scroller.set_child(self.list_box)
+        root.append(self.scroller)
+
+        self.footer_hint = Gtk.Label(
+            label="Click / Enter: Open   ·   Del / Mid-Click: Delete   ·   ←→: Action",
+            xalign=0.5,
+        )
+        self.footer_hint.set_css_classes(["footer-hint"])
+        root.append(self.footer_hint)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key_ctrl.connect("key-pressed", self.on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self._items: list[dict] = []
+        self._card_widgets: list[dict] = []
+        self.selected_idx: int = -1
+        self.selected_action: str = "open"
+        self._last_motion_xy: tuple[int, int] = (-1, -1)
+
+        self._shown_at = 0.0
+        self._refresh_gen = 0
+
+    def on_close_request(self, _win) -> bool:
+        self.hide_panel()
+        return True
+
+    def hide_panel(self) -> None:
+        self.set_visible(False)
+
+    def show_panel(self) -> None:
+        self._shown_at = time.monotonic()
+        self._last_motion_xy = (-1, -1)
+        self.selected_action = "open"
+        self.set_visible(True)
+        self.present()
+        GLib.idle_add(lambda: self.set_focus(None) or False)
+        close_other_modals()
+        if not self._items and not self._card_widgets:
+            self._render_loading_state()
+        self.refresh_async(close_popups=True, preserve_index=False)
+
+    def refresh_async(self, close_popups: bool = False, preserve_index: bool = True) -> None:
+        self._refresh_gen += 1
+        gen = self._refresh_gen
+
+        def worker() -> None:
+            if close_popups:
+                run_cmd(["dunstctl", "close-all"])
+            paused = get_dunst_paused()
+            items, err = fetch_notifications()
+            GLib.idle_add(self._apply_ui_data, gen, paused, items, err, preserve_index)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_ui_data(
+        self, gen: int, paused: bool, items: list[dict], err: str, preserve_index: bool
+    ) -> bool:
+        if gen != self._refresh_gen:
+            return False
+        self._render_ui_data(paused, items, err, preserve_index=preserve_index)
+        return False
+
+    def select_card(
+        self,
+        idx: int,
+        action: str | None = None,
+        source: str = "keyboard",
+        scroll: bool = False,
+    ) -> None:
+        if not self._card_widgets:
+            self.selected_idx = -1
+            return
+        idx = max(0, min(len(self._card_widgets) - 1, idx))
+        if action in ("open", "delete"):
+            self.selected_action = action
+        elif idx != self.selected_idx and source == "pointer":
+            self.selected_action = "open"
+        self.selected_idx = idx
+
+        # Clear focused header widget when selection moves into the card list.
+        focused = self.get_focus()
+        if focused in (self.btn_dnd, self.btn_clear, self.btn_close):
+            self.set_focus(None)
+
+        for i, entry in enumerate(self._card_widgets):
+            card = entry["card"]
+            btn_open = entry["btn_open"]
+            btn_del = entry["btn_del"]
+            if i == self.selected_idx:
+                card.add_css_class("selected")
+                if source == "keyboard":
+                    if self.selected_action == "delete":
+                        btn_del.add_css_class("kbd-target")
+                        btn_open.remove_css_class("kbd-target")
+                    else:
+                        btn_open.add_css_class("kbd-target")
+                        btn_del.remove_css_class("kbd-target")
+                else:
+                    btn_open.remove_css_class("kbd-target")
+                    btn_del.remove_css_class("kbd-target")
+            else:
+                card.remove_css_class("selected")
+                btn_open.remove_css_class("kbd-target")
+                btn_del.remove_css_class("kbd-target")
+
+        if scroll:
+            GLib.idle_add(self._scroll_selected_into_view)
+
+    def _scroll_selected_into_view(self) -> bool:
+        if not (0 <= self.selected_idx < len(self._card_widgets)):
+            return False
+        vadj = self.scroller.get_vadjustment()
+        if not vadj:
+            return False
+        card = self._card_widgets[self.selected_idx]["card"]
+        ok, bounds = card.compute_bounds(self.list_box)
+        if not ok:
+            return False
+        top = bounds.get_y()
+        bottom = top + bounds.get_height()
+        view_top = vadj.get_value()
+        view_h = vadj.get_page_size()
+        if view_h <= 0:
+            return False
+        if top < view_top + 6:
+            vadj.set_value(max(0.0, top - 6))
+        elif bottom > (view_top + view_h - 6):
+            vadj.set_value(min(vadj.get_upper() - view_h, bottom - view_h + 6))
+        return False
+
+    def on_key_pressed(self, _ctrl, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.hide_panel()
+            return True
+
+        if keyval in (Gdk.KEY_c, Gdk.KEY_C):
+            if self._items:
+                self.on_clear_all_clicked(None)
+            return True
+
+        if keyval in (Gdk.KEY_d, Gdk.KEY_D):
+            self.on_dnd_clicked(None)
+            return True
+
+        if keyval in (Gdk.KEY_Down, Gdk.KEY_j):
+            if self._card_widgets:
+                nxt = 0 if self.selected_idx < 0 else min(len(self._card_widgets) - 1, self.selected_idx + 1)
+                self.select_card(nxt, action="open", source="keyboard", scroll=True)
+            return True
+
+        if keyval in (Gdk.KEY_Up, Gdk.KEY_k):
+            if self._card_widgets:
+                prv = 0 if self.selected_idx <= 0 else self.selected_idx - 1
+                self.select_card(prv, action="open", source="keyboard", scroll=True)
+            return True
+
+        if keyval in (Gdk.KEY_Right, Gdk.KEY_l):
+            if 0 <= self.selected_idx < len(self._card_widgets):
+                self.select_card(self.selected_idx, action="delete", source="keyboard")
+                return True
+
+        if keyval in (Gdk.KEY_Left, Gdk.KEY_h):
+            if 0 <= self.selected_idx < len(self._card_widgets):
+                self.select_card(self.selected_idx, action="open", source="keyboard")
+                return True
+
+        if keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace, Gdk.KEY_x, Gdk.KEY_X):
+            if 0 <= self.selected_idx < len(self._items):
+                self.on_dismiss_one(self._items[self.selected_idx].get("id", 0))
+                return True
+
+        if keyval in (Gdk.KEY_o, Gdk.KEY_O):
+            if 0 <= self.selected_idx < len(self._items):
+                self.on_card_clicked(self._items[self.selected_idx])
+                return True
+
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+            focused = self.get_focus()
+            if isinstance(focused, Gtk.Button) and focused in (self.btn_dnd, self.btn_clear, self.btn_close):
+                focused.emit("clicked")
+                return True
+            if 0 <= self.selected_idx < len(self._items):
+                item = self._items[self.selected_idx]
+                if self.selected_action == "delete":
+                    self.on_dismiss_one(item.get("id", 0))
+                else:
+                    self.on_card_clicked(item)
+                return True
+        return False
+
+    def on_dnd_clicked(self, _btn) -> None:
+        new_state = not get_dunst_paused()
+        set_dunst_paused(new_state)
+        self.update_dnd_ui(new_state)
+
+    def update_dnd_ui(self, paused: bool) -> None:
+        self.dnd_banner.set_visible(paused)
+        if paused:
+            self.btn_dnd.set_label("󰂛 DND On")
+            self.btn_dnd.add_css_class("hdr-btn-active")
+        else:
+            self.btn_dnd.set_label("󰂚 DND")
+            self.btn_dnd.remove_css_class("hdr-btn-active")
+
+    def on_clear_all_clicked(self, _btn) -> None:
+        run_cmd(["dunstctl", "close-all"])
+        run_cmd(["dunstctl", "history-clear"])
+        self.selected_idx = -1
+        self.refresh_ui(preserve_index=False)
+
+    def on_dismiss_one(self, nid: int) -> None:
+        if nid:
+            run_cmd(["dunstctl", "history-rm", str(nid)])
+        self.refresh_ui(preserve_index=True)
+
+    def on_card_clicked(self, item: dict) -> None:
+        nid = item.get("id")
+        if nid:
+            run_cmd(["dunstctl", "history-rm", str(nid)])
+        self.hide_panel()
+        threading.Thread(target=execute_notification_target, args=(item,), daemon=True).start()
+
+    def refresh_ui(self, preserve_index: bool = True) -> None:
+        paused = get_dunst_paused()
+        items, err = fetch_notifications()
+        self._render_ui_data(paused, items, err, preserve_index=preserve_index)
+
+    def _clear_list_box(self) -> None:
+        while child := self.list_box.get_first_child():
+            self.list_box.remove(child)
+        self._card_widgets = []
+
+    def _render_loading_state(self) -> None:
+        self._clear_list_box()
+        self.footer_hint.set_visible(False)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_css_classes(["state-card"])
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_vexpand(True)
+        lbl = Gtk.Label(label="Loading notifications...", xalign=0.5)
+        lbl.set_css_classes(["state-sub"])
+        lbl.set_margin_top(28)
+        lbl.set_margin_bottom(28)
+        box.append(lbl)
+        self.list_box.append(box)
+
+    def _render_ui_data(
+        self, paused: bool, items: list[dict], err: str = "", preserve_index: bool = True
+    ) -> None:
+        prev_idx = self.selected_idx if preserve_index else 0
+        self._items = items
+        self.update_dnd_ui(paused)
+        self.lbl_count.set_text(str(len(items)))
+
+        has_items = len(items) > 0
+        self.btn_clear.set_sensitive(has_items)
+        self.btn_clear.set_cursor_from_name("pointer" if has_items else "not-allowed")
+        self.footer_hint.set_visible(has_items)
+
+        self._clear_list_box()
+
+        if err and not items:
+            err_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            err_box.set_css_classes(["state-card"])
+            err_box.set_valign(Gtk.Align.CENTER)
+            err_box.set_vexpand(True)
+
+            lbl_t = Gtk.Label(label="Notification Service Unavailable", xalign=0.5)
+            lbl_t.set_css_classes(["card-title"])
+            lbl_t.set_margin_top(20)
+            err_box.append(lbl_t)
+
+            lbl_sub = Gtk.Label(label=err, xalign=0.5, wrap=True)
+            lbl_sub.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl_sub.set_max_width_chars(34)
+            lbl_sub.set_justify(Gtk.Justification.CENTER)
+            lbl_sub.set_css_classes(["state-sub"])
+            err_box.append(lbl_sub)
+
+            btn_retry = Gtk.Button(label="Retry")
+            btn_retry.set_css_classes(["hdr-btn"])
+            btn_retry.set_halign(Gtk.Align.CENTER)
+            btn_retry.set_cursor_from_name("pointer")
+            btn_retry.set_margin_bottom(20)
+            btn_retry.connect("clicked", lambda *_: self.refresh_async(close_popups=False))
+            err_box.append(btn_retry)
+
+            self.list_box.append(err_box)
+            self.selected_idx = -1
+            return
+
+        if not items:
+            empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            empty.set_css_classes(["state-card"])
+            empty.set_valign(Gtk.Align.CENTER)
+            empty.set_vexpand(True)
+
+            lbl_ic = Gtk.Label(label="󰂚")
+            lbl_ic.set_css_classes(["empty-icon"])
+            lbl_ic.set_margin_top(24)
+            empty.append(lbl_ic)
+
+            lbl_t = Gtk.Label(label="No Notifications", xalign=0.5)
+            lbl_t.set_css_classes(["card-title"])
+            empty.append(lbl_t)
+
+            sub_msg = (
+                "Do Not Disturb is active. New alerts will be saved silently here."
+                if paused
+                else "Incoming alerts from apps, Codex, and Antigravity appear here."
+            )
+            lbl_sub = Gtk.Label(label=sub_msg, xalign=0.5, wrap=True)
+            lbl_sub.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl_sub.set_max_width_chars(34)
+            lbl_sub.set_justify(Gtk.Justification.CENTER)
+            lbl_sub.set_css_classes(["state-sub"])
+            lbl_sub.set_margin_bottom(24)
+            empty.append(lbl_sub)
+
+            self.list_box.append(empty)
+            self.selected_idx = -1
+            return
+
+        for idx, item in enumerate(items):
+            target_info = extract_target_info(item)
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            cls = ["notif-card"]
+            if item.get("urgency") == "CRITICAL":
+                cls.append("notif-critical")
+            card.set_css_classes(cls)
+            card.set_cursor_from_name("pointer")
+
+            # CAPTURE-phase motion controller tracks pointer entry & movement across all child buttons.
+            motion = Gtk.EventControllerMotion()
+            motion.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            motion.connect("enter", self._make_card_enter_cb(idx))
+            motion.connect("motion", self._make_card_motion_cb(idx))
+            card.add_controller(motion)
+
+            # Middle-click anywhere on the card dismisses it immediately.
+            mid_click = Gtk.GestureClick()
+            mid_click.set_button(2)
+            mid_click.connect(
+                "released",
+                lambda g, _n, _x, _y, nid=item["id"]: self.on_dismiss_one(nid),
+            )
+            card.add_controller(mid_click)
+
+            # Clickable content button (top metadata + title + description).
+            btn_body = Gtk.Button()
+            btn_body.set_css_classes(["notif-body-btn"])
+            btn_body.set_hexpand(True)
+            btn_body.set_focusable(False)
+            btn_body.set_cursor_from_name("pointer")
+            btn_body.set_tooltip_text(f"{target_info['label']} (Click or Enter)")
+            btn_body.update_property(
+                [Gtk.AccessibleProperty.LABEL],
+                [f"{item['appname']}: {item['summary']}. {target_info['label']}"],
+            )
+            btn_body.connect("clicked", lambda _b, it=item: self.on_card_clicked(it))
+
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+
+            if item.get("brand_svg"):
+                img = Gtk.Image.new_from_file(item["brand_svg"])
+                img.set_pixel_size(24)
+                img.set_valign(Gtk.Align.START)
+                img.set_margin_top(1)
+                inner.append(img)
+            else:
+                lbl_icon = Gtk.Label(label=item["icon"])
+                lbl_icon.set_css_classes(["notif-icon"])
+                lbl_icon.set_valign(Gtk.Align.START)
+                lbl_icon.set_margin_top(1)
+                inner.append(lbl_icon)
+
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            vbox.set_hexpand(True)
+
+            meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            lbl_app = Gtk.Label(label=item["appname"], xalign=0)
+            lbl_app.set_css_classes(["notif-app"])
+            lbl_app.set_hexpand(True)
+            lbl_app.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl_app.set_max_width_chars(22)
+
+            lbl_time = Gtk.Label(label=item["time_label"], xalign=1)
+            lbl_time.set_css_classes(["notif-time"])
+            meta_row.append(lbl_app)
+            meta_row.append(lbl_time)
+            vbox.append(meta_row)
+
+            if item["summary"] and item["summary"].lower() != item["appname"].lower():
+                lbl_sum = Gtk.Label(label=item["summary"], xalign=0, wrap=True)
+                lbl_sum.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                lbl_sum.set_max_width_chars(34)
+                lbl_sum.set_lines(2)
+                lbl_sum.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl_sum.set_css_classes(["notif-summary"])
+                vbox.append(lbl_sum)
+
+            if item["body"]:
+                lbl_body = Gtk.Label(label=item["body"], xalign=0, wrap=True)
+                lbl_body.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                lbl_body.set_max_width_chars(36)
+                lbl_body.set_lines(3)
+                lbl_body.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl_body.set_css_classes(["notif-body"])
+                vbox.append(lbl_body)
+
+            inner.append(vbox)
+            btn_body.set_child(inner)
+            card.append(btn_body)
+
+            # Flush integrated action footer: zero nested button borders inside the card's single 1px frame.
+            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            actions.set_css_classes(["card-actions"])
+
+            btn_open = Gtk.Button(label=target_info["label"])
+            btn_open.set_css_classes(["card-btn-open"])
+            btn_open.set_hexpand(True)
+            btn_open.set_focusable(False)
+            btn_open.set_cursor_from_name("pointer")
+            btn_open.set_tooltip_text(f"{target_info['label']} (Enter)")
+            btn_open.update_property([Gtk.AccessibleProperty.LABEL], [target_info["label"]])
+            btn_open.connect("clicked", lambda _b, it=item: self.on_card_clicked(it))
+
+            btn_del = Gtk.Button(label="✕ Delete")
+            btn_del.set_css_classes(["card-btn-del"])
+            btn_del.set_focusable(False)
+            btn_del.set_cursor_from_name("pointer")
+            btn_del.set_tooltip_text("Dismiss notification (Del or Middle-Click)")
+            btn_del.update_property(
+                [Gtk.AccessibleProperty.LABEL],
+                [f"Delete notification from {item['appname']}"],
+            )
+            btn_del.connect("clicked", lambda _b, nid=item["id"]: self.on_dismiss_one(nid))
+
+            actions.append(btn_open)
+            actions.append(btn_del)
+            card.append(actions)
+
+            self.list_box.append(card)
+            self._card_widgets.append({
+                "card": card,
+                "btn_open": btn_open,
+                "btn_del": btn_del,
+            })
+
+        target_idx = 0 if prev_idx < 0 else min(len(items) - 1, prev_idx)
+        self.select_card(target_idx, action="open", source="initial", scroll=False)
+
+    def _make_card_enter_cb(self, idx: int):
+        def _on_enter(_ctrl, x: float, y: float) -> None:
+            if (time.monotonic() - self._shown_at) < 0.14:
+                return
+            self._last_motion_xy = (int(x), int(y))
+            if self.selected_idx != idx:
+                self.select_card(idx, source="pointer", scroll=False)
+
+        return _on_enter
+
+    def _make_card_motion_cb(self, idx: int):
+        def _on_motion(_ctrl, x: float, y: float) -> None:
+            if (time.monotonic() - self._shown_at) < 0.14:
+                return
+            pt = (int(x), int(y))
+            if pt == self._last_motion_xy and self.selected_idx == idx:
+                return
+            self._last_motion_xy = pt
+            if self.selected_idx != idx:
+                self.select_card(idx, source="pointer", scroll=False)
+
+        return _on_motion
+
+
+class NotificationCenterApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="org.cachyos.notificationcenter",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.window: NotificationCenterWindow | None = None
+        self.css_provider: Gtk.CssProvider | None = None
+
+    def build_css(self) -> str:
+        c = get_theme_colors()
+        return f"""
+* {{
+    font-family: 'JetBrainsMono Nerd Font', 'Cantarell', sans-serif;
+    border-radius: 0px;
+}}
+
+window, window.csd, window.background, .background {{
+    background-color: #000000;
+    background: #000000;
+    color: {c['fg']};
+    border: none;
+    outline: none;
+    box-shadow: none;
+}}
+
+window.hypr-panel {{
+    border: 1px solid #242424;
+}}
+
+window:focus, window:focus-visible, window:focus-within,
+box, box:focus, box:focus-visible, box:focus-within,
+button, button:focus, button:focus-visible {{
+    outline: none;
+    box-shadow: none;
+}}
+
+scrolledwindow, viewport {{
+    background: transparent;
+    border: none;
+    outline: none;
+}}
+
+.header-title {{
+    font-size: 14px;
+    font-weight: 700;
+    color: #ffffff;
+}}
+
+.count-badge {{
+    font-size: 10px;
+    font-weight: 700;
+    background-color: #121212;
+    color: #e6e6ee;
+    border: 1px solid #262626;
+    padding: 1px 6px;
+}}
+
+.hdr-btn, .clear-btn, .banner-btn, .hdr-close-btn {{
+    background-color: #090909;
+    border: 1px solid #222222;
+    color: {c['fg']};
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+}}
+.hdr-close-btn {{
+    padding: 4px 8px;
+}}
+.hdr-btn:hover, .clear-btn:hover, .banner-btn:hover, .hdr-close-btn:hover,
+.hdr-btn:focus-visible, .clear-btn:focus-visible, .banner-btn:focus-visible, .hdr-close-btn:focus-visible {{
+    background-color: #161616;
+    border-color: #c8c8d2;
+    color: #ffffff;
+}}
+.hdr-btn:active, .clear-btn:active, .banner-btn:active, .hdr-close-btn:active {{
+    background-color: #ffffff;
+    border-color: #ffffff;
+    color: #000000;
+}}
+.clear-btn:disabled {{
+    background-color: #050505;
+    border-color: #161616;
+    color: #6f6f7a;
+}}
+
+.hdr-btn.hdr-btn-active {{
+    background-color: #ffffff;
+    border-color: #ffffff;
+    color: #000000;
+    font-weight: 700;
+}}
+
+.dnd-banner {{
+    background-color: #0a0a0a;
+    border: 1px solid #383838;
+    padding: 6px 10px;
+}}
+.dnd-text {{
+    font-size: 11px;
+    color: #ffffff;
+    font-weight: 600;
+}}
+
+.state-card {{
+    background-color: #070707;
+    border: 1px solid #1c1c1c;
+    padding: 16px;
+}}
+.empty-icon {{
+    font-size: 28px;
+    color: #a6a6a6;
+}}
+.card-title {{
+    font-size: 13px;
+    font-weight: 700;
+    color: #ffffff;
+}}
+.state-sub {{
+    font-size: 11px;
+    color: #a6a6a6;
+    opacity: 1;
+}}
+
+.notif-card {{
+    background-color: #070707;
+    border: 1px solid #1e1e1e;
+}}
+.notif-card.selected {{
+    background-color: #101012;
+    border: 1px solid #c8c8d2;
+}}
+.notif-card.notif-critical {{
+    border: 1px solid #ef4444;
+}}
+
+.notif-body-btn {{
+    background: transparent;
+    border: none;
+    padding: 10px 12px 9px 12px;
+    outline: none;
+}}
+.notif-body-btn:hover {{
+    background-color: rgba(255, 255, 255, 0.02);
+}}
+.notif-body-btn:active {{
+    background-color: rgba(255, 255, 255, 0.08);
+}}
+
+.notif-icon {{
+    font-size: 16px;
+    color: #ffffff;
+    min-width: 22px;
+}}
+.notif-app {{
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #a6a6a6;
+}}
+.notif-card.selected .notif-app {{
+    color: #e6e6ee;
+}}
+.notif-time {{
+    font-size: 10px;
+    color: #9a9aac;
+}}
+.notif-summary {{
+    font-size: 12px;
+    font-weight: 700;
+    color: #ffffff;
+}}
+.notif-body {{
+    font-size: 11px;
+    color: #d4d4dc;
+}}
+
+.card-actions {{
+    padding: 0px;
+    border-top: 1px solid #181818;
+}}
+.notif-card.selected .card-actions {{
+    border-top-color: #28282c;
+}}
+
+.card-btn-open {{
+    background: transparent;
+    border: none;
+    color: #c8c8d2;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 6px 12px;
+    min-height: 26px;
+}}
+.notif-card.selected .card-btn-open {{
+    color: #ffffff;
+}}
+.notif-card .card-btn-open:hover,
+.notif-card.selected .card-btn-open:hover,
+.notif-card.selected .card-btn-open.kbd-target {{
+    background-color: #202026;
+    color: #ffffff;
+    font-weight: 700;
+}}
+.notif-card .card-btn-open:active,
+.notif-card.selected .card-btn-open:active {{
+    background-color: #ffffff;
+    color: #000000;
+}}
+
+.card-btn-del {{
+    background: transparent;
+    border: none;
+    border-left: 1px solid #181818;
+    color: #9a9aac;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 6px 14px;
+    min-height: 26px;
+}}
+.notif-card.selected .card-btn-del {{
+    border-left-color: #28282c;
+    color: #c8c8d2;
+}}
+.notif-card .card-btn-del:hover,
+.notif-card.selected .card-btn-del:hover,
+.notif-card.selected .card-btn-del.kbd-target {{
+    background-color: #2b1114;
+    color: #fca5a5;
+    font-weight: 700;
+}}
+.notif-card .card-btn-del:active,
+.notif-card.selected .card-btn-del:active {{
+    background-color: #ef4444;
+    color: #000000;
+}}
+
+.footer-hint {{
+    font-size: 9.5px;
+    color: #9a9aac;
+    padding-top: 2px;
+}}
+
+scrollbar {{
+    background-color: transparent;
+    padding: 0px;
+}}
+scrollbar.vertical {{
+    min-width: 4px;
+}}
+scrollbar slider {{
+    min-width: 4px;
+    background-color: #2c2c2c;
+    border-radius: 0px;
+}}
+"""
+
+    def apply_theme(self) -> None:
+        if not self.css_provider:
+            self.css_provider = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                self.css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_USER + 100,
+            )
+        self.css_provider.load_from_data(self.build_css().encode("utf-8"))
+
+    def do_activate(self) -> None:
+        self.apply_theme()
+        self.window = NotificationCenterWindow(self)
+        self.window.refresh_async(close_popups=False, preserve_index=False)
+        self.start_socket_server()
+        self.hold()
+
+    def start_socket_server(self) -> None:
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except OSError:
+                pass
+
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(SOCK_PATH)
+        self.server.listen(16)
+        self.server.setblocking(False)
+        self._last_toggle_ts = 0.0
+
+        def on_sock_readable(_source, _condition) -> bool:
+            while True:
+                try:
+                    conn, _ = self.server.accept()
+                except BlockingIOError:
+                    break
+                except Exception:
+                    break
+                try:
+                    conn.settimeout(0.1)
+                    chunks = []
+                    while True:
+                        data = conn.recv(1024)
+                        if not data:
+                            break
+                        chunks.append(data)
+                        if b"\n" in data:
+                            break
+                    msg = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+                    if msg in ("is_visible", "status"):
+                        try:
+                            state_str = b"true\n" if (self.window and self.window.get_visible()) else b"false\n"
+                            conn.sendall(state_str)
+                        except Exception:
+                            pass
+                except Exception:
+                    msg = ""
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+                if not msg or not self.window:
+                    continue
+
+                if msg == "toggle":
+                    now = time.monotonic()
+                    if (now - self._last_toggle_ts) < 0.12:
+                        continue
+                    self._last_toggle_ts = now
+                    if self.window.get_visible():
+                        self.window.hide_panel()
+                    else:
+                        self.window.show_panel()
+                elif msg == "show":
+                    self.window.show_panel()
+                elif msg in ("hide", "close"):
+                    self.window.hide_panel()
+                elif msg == "clear":
+                    self.window.on_clear_all_clicked(None)
+                elif msg == "reload-theme":
+                    self.apply_theme()
+                elif msg == "debug-state":
+                    pass
+            return True
+
+        GLib.io_add_watch(self.server.fileno(), GLib.IOCondition.IN, on_sock_readable)
+
+
+def main() -> int:
+    app = NotificationCenterApp()
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

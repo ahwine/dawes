@@ -1,0 +1,26 @@
+#!/bin/bash
+# Screenshot script using grim, slurp, wl-copy, and notify-send
+
+TARGET="area"
+if [[ "$1" == "screen" ]]; then
+	TARGET="screen"
+fi
+
+DIR="$HOME/Pictures/Screenshots"
+mkdir -p "$DIR"
+FNAME="$DIR/screenshot-$(date +'%Y-%m-%d_%H-%M-%S').png"
+
+if [[ "$TARGET" == "screen" ]]; then
+	grim "$FNAME"
+else
+	GEOM=$(slurp)
+	if [ -z "$GEOM" ]; then
+		exit 0
+	fi
+	grim -g "$GEOM" "$FNAME"
+fi
+
+if [ -f "$FNAME" ]; then
+	wl-copy < "$FNAME"
+	notify-send -i "$FNAME" "Screenshot Captured" "Saved to $(basename "$FNAME") and copied to clipboard."
+fi

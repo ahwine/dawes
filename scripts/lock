@@ -1,0 +1,26 @@
+#!/bin/bash
+# Lock script (from coffebar/dotfiles adapted for Hyprland)
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+exec 9>"$RUNTIME_DIR/hypr-lock-mode.lock"
+flock -n 9 || exit 0
+pgrep -x hyprlock >/dev/null && exit 0
+
+switch_xkb_hypr_default() {
+	local blacklist_mask='^(video-|power-|sleep-|yubico-|integrated-camera|intel-hid-event)'
+	hyprctl devices -j 2>/dev/null | jq -r '.keyboards[]?.name // empty' \
+		| rg -vP "$blacklist_mask" \
+		| xargs -r -I {} hyprctl switchxkblayout "{}" 0 2>/dev/null
+}
+
+cleanup_lock_mode() {
+	~/.local/bin/lock-throttle exit >/dev/null 2>&1 || true
+}
+
+switch_xkb_hypr_default
+playerctl pause > /dev/null 2>&1 &
+
+trap cleanup_lock_mode EXIT INT TERM HUP
+~/.local/bin/lock-throttle enter >/dev/null 2>&1 || true
+
+systemd-run --user --scope --slice=session.slice -p CPUWeight=200 --quiet hyprlock "$@" || hyprlock "$@"

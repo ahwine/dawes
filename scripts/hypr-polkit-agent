@@ -1,0 +1,1074 @@
+#!/usr/bin/env python3
+"""
+Custom Zunder-themed GTK4 Polkit Authentication Agent for Hyprland.
+Matches the sharp monochrome card aesthetic, shows dynamic Polkit context
+(command, folder/disk, proxy/network, systemd unit, or policy action),
+tracks retry attempts, and syncs live with ~/.config/waybar/colors.css.
+"""
+
+import os
+import sys
+import socket
+import signal
+import getpass
+import threading
+from collections import deque
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("Polkit", "1.0")
+gi.require_version("PolkitAgent", "1.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, Pango, Gio, GLib, Polkit, PolkitAgent
+
+SOCK_PATH = "/tmp/hypr-polkit-agent.sock"
+COLORS_FILE = Path.home() / ".config/waybar/colors.css"
+MAX_ATTEMPTS = 3
+AGENT_OBJECT_PATH = "/org/freedesktop/PolicyKit1/AuthenticationAgent"
+AGENT_DBUS_XML = """<node>
+  <interface name='org.freedesktop.PolicyKit1.AuthenticationAgent'>
+    <method name='BeginAuthentication'>
+      <arg type='s' name='action_id' direction='in'/>
+      <arg type='s' name='message' direction='in'/>
+      <arg type='s' name='icon_name' direction='in'/>
+      <arg type='a{ss}' name='details' direction='in'/>
+      <arg type='s' name='cookie' direction='in'/>
+      <arg type='a(sa{sv})' name='identities' direction='in'/>
+    </method>
+    <method name='CancelAuthentication'>
+      <arg type='s' name='cookie' direction='in'/>
+    </method>
+  </interface>
+</node>"""
+
+
+def get_theme_colors() -> dict:
+    colors = {
+        "bg": "#000000",
+        "fg": "#ffffff",
+        "accent": "#ffffff",
+        "muted": "#a0a0a0",
+        "hover": "#0d0d0d",
+        "sel": "#181818",
+        "ghost": "#242424",
+    }
+    if COLORS_FILE.exists():
+        try:
+            for line in COLORS_FILE.read_text(encoding="utf-8").splitlines():
+                if "@define-color" in line:
+                    parts = line.replace("@define-color", "").replace(";", "").split()
+                    if len(parts) >= 2:
+                        colors[parts[0].strip()] = parts[1].strip()
+        except OSError:
+            pass
+    return colors
+
+
+def render_svg_pixbuf(svg_str: str) -> GdkPixbuf.Pixbuf:
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg_str.encode("utf-8"))
+    loader.close()
+    return loader.get_pixbuf()
+
+
+def build_lock_svg(color: str) -> str:
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 20 20">
+      <rect x="4" y="9" width="12" height="8" fill="none" stroke="{color}" stroke-width="1.6" stroke-linejoin="miter"/>
+      <path d="M 6.5 9 V 6 A 3.5 3.5 0 0 1 13.5 6 V 9" fill="none" stroke="{color}" stroke-width="1.6"/>
+      <line x1="10" y1="12" x2="10" y2="14.5" stroke="{color}" stroke-width="1.6"/>
+    </svg>"""
+
+
+def build_user_svg(color: str) -> str:
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 20 20">
+      <rect x="7" y="3.5" width="6" height="6" fill="none" stroke="{color}" stroke-width="1.5" stroke-linejoin="miter"/>
+      <path d="M 4 16.5 V 13.5 L 6.5 11.5 H 13.5 L 16 13.5 V 16.5" fill="none" stroke="{color}" stroke-width="1.5" stroke-linejoin="miter"/>
+    </svg>"""
+
+
+def build_eye_svg(color: str, hidden: bool) -> str:
+    slash = f'<line x1="3.5" y1="16.5" x2="16.5" y2="3.5" stroke="{color}" stroke-width="1.6"/>' if hidden else ""
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 20 20">
+      <path d="M 2.5 10 Q 10 4 17.5 10 Q 10 16 2.5 10 Z" fill="none" stroke="{color}" stroke-width="1.5" stroke-linejoin="miter"/>
+      <circle cx="10" cy="10" r="2.2" fill="none" stroke="{color}" stroke-width="1.5"/>
+      {slash}
+    </svg>"""
+
+
+def build_close_svg(color: str) -> str:
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 20 20">
+      <line x1="4.5" y1="4.5" x2="15.5" y2="15.5" stroke="{color}" stroke-width="1.8"/>
+      <line x1="15.5" y1="4.5" x2="4.5" y2="15.5" stroke="{color}" stroke-width="1.8"/>
+    </svg>"""
+
+
+def extract_auth_context(action_id: str, details) -> tuple[str, str]:
+    """
+    Build a concise (prefix_symbol, target_text) pair describing what is being authenticated
+    from Polkit.Details and action_id (commands, folder permissions, proxy/network, units, etc.).
+    """
+    kv = {}
+    if isinstance(details, dict):
+        for key, val in details.items():
+            if val:
+                kv[str(key)] = str(val).strip()
+    elif details is not None:
+        try:
+            for key in details.get_keys():
+                val = details.lookup(key)
+                if val:
+                    kv[key] = val.strip()
+        except Exception:
+            pass
+
+    aid_lower = (action_id or "").lower()
+
+    # 1. Command execution (pkexec / GUI admin runners)
+    cmd = kv.get("command_line") or kv.get("program")
+    if cmd:
+        if any(p in cmd.lower() for p in ("gparted", "partitionmanager", "timeshift", "grub")):
+            return "󰋊", cmd
+        return "$", cmd
+
+    # 2. Disk / partition / encrypted volume / mount details
+    for k in ("device", "drive", "mount_point"):
+        if k in kv:
+            return "󰋊", kv[k]
+
+    # 3. Folder / file permissions
+    for k in ("path", "file", "filename", "directory", "target"):
+        if k in kv:
+            return "󰉋", kv[k]
+
+    # 4. Systemd service / unit actions
+    if "unit" in kv:
+        return "⚙", f"systemd unit: {kv['unit']}"
+
+    # 5. Proxy / network / system settings details
+    for k in ("proxy", "host", "url", "connection", "setting", "profile"):
+        if k in kv:
+            return "󰒍", kv[k]
+
+    # 6. Any other meaningful detail key (excluding gettext internal metadata)
+    for k, v in kv.items():
+        if not k.startswith("polkit."):
+            return "›", f"{k}: {v}"
+
+    # 7. Fallback inference from action_id across common Linux Polkit actions
+    tail = action_id.rsplit(".", 1)[-1].replace("-", " ").replace("_", " ").strip() if action_id else ""
+    if any(tok in aid_lower for tok in ("udisks", "partition", "gparted", "mount", "luks", "filesystem")):
+        return "󰋊", f"Disk & Partition ({tail})" if tail else "Disk & Partition Action"
+    if any(tok in aid_lower for tok in ("kio", "vfs", "admin.file", "gvfs")):
+        return "󰉋", f"Folder / File Permission ({tail})" if tail else "Folder / File Permission"
+    if any(tok in aid_lower for tok in ("proxy", "networkmanager", "firewall", "ufw", "resolved", "vpn")):
+        return "󰒍", f"Network / Proxy / Firewall ({tail})" if tail else "Network / Proxy Preference"
+    if any(tok in aid_lower for tok in ("flatpak", "pacman", "pamac", "discover", "packagekit")):
+        return "󰏖", f"Software & Packages ({tail})" if tail else "Software Installation"
+    if any(tok in aid_lower for tok in ("cups", "printer")):
+        return "󰐪", f"Printer Administration ({tail})" if tail else "Printer Administration"
+    if any(tok in aid_lower for tok in ("kcontrol", "plasma", "powerdevil", "sddm", "kde", "accounts", "timedate", "hostname", "locale", "systemd", "login1")):
+        return "⚙", f"System Preference / Service ({tail})" if tail else "System Preference"
+    if "exec" in aid_lower:
+        return "$", f"Privileged App ({tail})" if tail else "Privileged Application"
+
+    if action_id:
+        return "›", tail or action_id
+    return "›", "System Policy Authorization"
+
+
+def resolve_polkit_subject():
+    """Resolve current graphical Polkit subject even when running under systemd --user."""
+    sid = os.environ.get("XDG_SESSION_ID", "").strip()
+    if sid:
+        try:
+            return Polkit.UnixSession.new(sid)
+        except Exception:
+            pass
+
+    try:
+        return Polkit.UnixSession.new_for_process_sync(os.getpid(), None)
+    except Exception:
+        pass
+
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        res = bus.call_sync(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1/user/self",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            GLib.Variant("(ss)", ("org.freedesktop.login1.User", "Display")),
+            GLib.VariantType("(v)"),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        disp_sid, _disp_path = res.unpack()[0]
+        if disp_sid:
+            return Polkit.UnixSession.new(disp_sid)
+    except Exception:
+        pass
+
+    return None
+
+
+class AuthDialog(Gtk.ApplicationWindow):
+    def __init__(self, app, message: str, action_id: str, username: str, ctx_prefix: str, ctx_text: str):
+        super().__init__(application=app)
+        self.add_css_class("hypr-panel")
+        self.set_title("Authentication Required")
+        self.set_default_size(450, -1)
+        self.set_size_request(450, -1)
+        self.set_resizable(False)
+
+        self.on_submit_cb = None
+        self.on_cancel_cb = None
+        self._busy = False
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(root)
+
+        # Header bar
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        header.set_css_classes(["auth-header"])
+
+        self.lock_img = Gtk.Image()
+        self.lock_img.set_pixel_size(16)
+        header.append(self.lock_img)
+
+        title_lbl = Gtk.Label(label="AUTHENTICATION REQUIRED")
+        title_lbl.set_css_classes(["auth-title"])
+        title_lbl.set_halign(Gtk.Align.START)
+        title_lbl.set_hexpand(True)
+        header.append(title_lbl)
+
+        user_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        user_box.set_css_classes(["user-badge"])
+        user_box.set_halign(Gtk.Align.END)
+
+        self.user_img = Gtk.Image()
+        self.user_img.set_pixel_size(12)
+        user_box.append(self.user_img)
+
+        self.user_lbl = Gtk.Label(label=username)
+        self.user_lbl.set_css_classes(["user-badge-text"])
+        user_box.append(self.user_lbl)
+
+        header.append(user_box)
+        root.append(header)
+
+        # Main body
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13)
+        body.set_css_classes(["auth-body"])
+
+        msg_lbl = Gtk.Label(label=message or "Authentication is required to continue.")
+        msg_lbl.set_css_classes(["auth-message"])
+        msg_lbl.set_wrap(True)
+        msg_lbl.set_xalign(0.0)
+        msg_lbl.set_max_width_chars(50)
+        body.append(msg_lbl)
+
+        # Dynamic context callout bar (command / folder / proxy / service)
+        ctx_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ctx_box.set_css_classes(["context-box"])
+
+        ctx_pfx = Gtk.Label(label=ctx_prefix)
+        ctx_pfx.set_css_classes(["context-prefix"])
+        ctx_pfx.set_valign(Gtk.Align.CENTER)
+        ctx_box.append(ctx_pfx)
+
+        ctx_lbl = Gtk.Label(label=ctx_text)
+        ctx_lbl.set_css_classes(["context-text"])
+        ctx_lbl.set_xalign(0.0)
+        ctx_lbl.set_hexpand(True)
+        ctx_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        ctx_lbl.set_tooltip_text(ctx_text)
+        ctx_box.append(ctx_lbl)
+        body.append(ctx_box)
+
+        if action_id:
+            act_lbl = Gtk.Label(label=action_id)
+            act_lbl.set_css_classes(["auth-action"])
+            act_lbl.set_xalign(0.0)
+            act_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            body.append(act_lbl)
+
+        # Input section
+        input_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        input_section.set_margin_top(2)
+
+        self.prompt_lbl = Gtk.Label(label="PASSWORD")
+        self.prompt_lbl.set_css_classes(["prompt-label"])
+        self.prompt_lbl.set_xalign(0.0)
+        input_section.append(self.prompt_lbl)
+
+        entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        entry_row.set_css_classes(["entry-shell"])
+
+        self.entry = Gtk.Entry()
+        self.entry.set_css_classes(["auth-entry"])
+        self.entry.set_visibility(False)
+        self.entry.set_invisible_char("▪")
+        self.entry.set_hexpand(True)
+        self.entry.set_placeholder_text("Enter password...")
+        self.entry.connect("activate", self._handle_submit)
+        entry_row.append(self.entry)
+
+        self.peek_btn = Gtk.ToggleButton()
+        self.peek_btn.set_css_classes(["peek-btn"])
+        self.peek_btn.set_can_focus(False)
+        self.peek_btn.set_tooltip_text("Show / hide password")
+        self.peek_img = Gtk.Image()
+        self.peek_img.set_pixel_size(16)
+        self.peek_btn.set_child(self.peek_img)
+        self.peek_btn.connect("toggled", self._on_peek_toggled)
+        entry_row.append(self.peek_btn)
+
+        input_section.append(entry_row)
+        body.append(input_section)
+
+        # Status / error feedback row + attempts badge
+        self.status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.status_row.set_visible(False)
+
+        self.status_icon = Gtk.Image()
+        self.status_icon.set_pixel_size(12)
+        self.status_row.append(self.status_icon)
+
+        self.status_lbl = Gtk.Label(label="")
+        self.status_lbl.set_css_classes(["status-info"])
+        self.status_lbl.set_xalign(0.0)
+        self.status_lbl.set_wrap(True)
+        self.status_row.append(self.status_lbl)
+
+        self.attempts_badge = Gtk.Label(label="")
+        self.attempts_badge.set_css_classes(["attempts-badge"])
+        self.attempts_badge.set_visible(False)
+        self.attempts_badge.set_valign(Gtk.Align.CENTER)
+        self.status_row.append(self.attempts_badge)
+
+        body.append(self.status_row)
+
+        # Footer keycap hints + Cancel / Authenticate buttons
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        footer.set_margin_top(6)
+
+        hints = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hints.set_halign(Gtk.Align.START)
+        hints.set_hexpand(True)
+        hints.set_valign(Gtk.Align.CENTER)
+
+        for cap, desc in (("ENTER", "Submit"), ("ESC", "Cancel")):
+            cap_lbl = Gtk.Label(label=cap)
+            cap_lbl.set_css_classes(["keycap-badge"])
+            hints.append(cap_lbl)
+
+            desc_lbl = Gtk.Label(label=desc)
+            desc_lbl.set_css_classes(["footer-hint"])
+            if cap == "ENTER":
+                desc_lbl.set_margin_end(6)
+            hints.append(desc_lbl)
+
+        footer.append(hints)
+
+        self.cancel_btn = Gtk.Button(label="Cancel")
+        self.cancel_btn.set_css_classes(["btn-secondary"])
+        self.cancel_btn.connect("clicked", self._handle_cancel)
+        footer.append(self.cancel_btn)
+
+        self.auth_btn = Gtk.Button(label="Authenticate")
+        self.auth_btn.set_css_classes(["btn-primary"])
+        self.auth_btn.connect("clicked", self._handle_submit)
+        footer.append(self.auth_btn)
+
+        body.append(footer)
+        root.append(body)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self.connect("close-request", self._on_close_request)
+        self.refresh_icons()
+
+    def refresh_icons(self):
+        c = get_theme_colors()
+        self.lock_img.set_from_pixbuf(render_svg_pixbuf(build_lock_svg(c["accent"])))
+        self.user_img.set_from_pixbuf(render_svg_pixbuf(build_user_svg(c["muted"])))
+        self.status_icon.set_from_pixbuf(render_svg_pixbuf(build_close_svg(c["fg"])))
+        self._sync_eye_icon(c)
+
+    def _sync_eye_icon(self, colors=None):
+        c = colors or get_theme_colors()
+        hidden = not self.peek_btn.get_active()
+        col = c["fg"] if self.peek_btn.get_active() else c["muted"]
+        self.peek_img.set_from_pixbuf(render_svg_pixbuf(build_eye_svg(col, hidden=hidden)))
+
+    def _on_peek_toggled(self, btn):
+        self.entry.set_visibility(btn.get_active())
+        self._sync_eye_icon()
+
+    def set_prompt(self, text: str, echo_on: bool):
+        clean = (text or "Password").rstrip(": ").strip().upper() or "PASSWORD"
+        self.prompt_lbl.set_text(clean)
+        if echo_on:
+            self.peek_btn.set_active(True)
+            self.peek_btn.set_visible(False)
+            self.entry.set_visibility(True)
+            self.entry.set_placeholder_text("Enter response...")
+        else:
+            self.peek_btn.set_visible(True)
+            self.peek_btn.set_active(False)
+            self.entry.set_visibility(False)
+            self.entry.set_placeholder_text("Enter password...")
+        self.set_busy(False)
+        self.entry.grab_focus()
+        GLib.idle_add(lambda: (self.entry.grab_focus(), False)[1])
+
+    def set_status(self, text: str, is_error: bool = False, remaining: int | None = None):
+        if not text:
+            self.status_row.set_visible(False)
+            self.status_lbl.set_text("")
+            self.attempts_badge.set_visible(False)
+            return
+        self.status_lbl.set_text(text)
+        self.status_lbl.set_css_classes(["status-error" if is_error else "status-info"])
+        self.status_icon.set_visible(is_error)
+        if is_error and remaining is not None and remaining > 0:
+            self.attempts_badge.set_text(f"{remaining} LEFT")
+            self.attempts_badge.set_visible(True)
+        else:
+            self.attempts_badge.set_visible(False)
+        self.status_row.set_visible(True)
+
+    def set_busy(self, busy: bool):
+        self._busy = busy
+        self.entry.set_sensitive(not busy)
+        self.auth_btn.set_sensitive(not busy)
+        self.peek_btn.set_sensitive(not busy)
+        self.auth_btn.set_label("Verifying..." if busy else "Authenticate")
+
+    def _handle_submit(self, *_args):
+        if self._busy:
+            return
+        secret = self.entry.get_text()
+        self.entry.set_text("")
+        if self.on_submit_cb:
+            self.on_submit_cb(secret)
+
+    def _handle_cancel(self, *_args):
+        self.entry.set_text("")
+        if self.on_cancel_cb:
+            self.on_cancel_cb()
+
+    def _on_close_request(self, *_args):
+        self._handle_cancel()
+        return True
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            self._handle_cancel()
+            return True
+        return False
+
+
+class HyprPolkitListener:
+    """Pure GIO D-Bus AuthenticationAgent avoiding PyGObject GAsyncReadyCallback vfunc crashes."""
+
+    def __init__(self, app):
+        self.app = app
+        self.queue = deque()
+        self.active = None
+        self.bus = None
+        self.dbus_reg_id = 0
+        self.authority = None
+        self.subject = None
+        self._registered = False
+
+    def register(self, subject):
+        self.subject = subject
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        node_info = Gio.DBusNodeInfo.new_for_xml(AGENT_DBUS_XML)
+        self.dbus_reg_id = self.bus.register_object(
+            AGENT_OBJECT_PATH,
+            node_info.interfaces[0],
+            self._on_dbus_method_call,
+            None,
+            None,
+        )
+        self.authority = Polkit.Authority.get_sync(None)
+        locale_str = os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "en_US.UTF-8"
+        self.authority.register_authentication_agent_sync(
+            self.subject,
+            locale_str,
+            AGENT_OBJECT_PATH,
+            None,
+        )
+        self._registered = True
+
+    def unregister(self):
+        if self._registered and self.authority is not None and self.subject is not None:
+            try:
+                self.authority.unregister_authentication_agent_sync(
+                    self.subject,
+                    AGENT_OBJECT_PATH,
+                    None,
+                )
+            except Exception:
+                pass
+            self._registered = False
+        if self.bus is not None and self.dbus_reg_id:
+            try:
+                self.bus.unregister_object(self.dbus_reg_id)
+            except Exception:
+                pass
+            self.dbus_reg_id = 0
+
+    def _parse_identities(self, identities_raw):
+        parsed = []
+        for kind, props in identities_raw or ():
+            try:
+                if kind == "unix-user" and "uid" in props:
+                    parsed.append(Polkit.UnixUser.new(int(props["uid"])))
+                elif kind == "unix-group" and "gid" in props:
+                    parsed.append(Polkit.UnixGroup.new(int(props["gid"])))
+            except Exception:
+                pass
+        if not parsed:
+            parsed.append(Polkit.UnixUser.new_for_name(getpass.getuser()))
+        return parsed
+
+    def _on_dbus_method_call(self, _conn, _sender, _obj_path, _iface, method_name, parameters, invocation):
+        if method_name == "BeginAuthentication":
+            action_id, message, _icon_name, details, cookie, identities_raw = parameters.unpack()
+            req = {
+                "action_id": action_id or "",
+                "message": message or "",
+                "details": details or {},
+                "cookie": cookie or "",
+                "identities": self._parse_identities(identities_raw),
+                "invocation": invocation,
+                "session": None,
+                "dialog": None,
+                "finished": False,
+                "attempts_left": MAX_ATTEMPTS,
+                "pam_error": "",
+            }
+            self.queue.append(req)
+            if self.active is None:
+                self._start_next()
+        elif method_name == "CancelAuthentication":
+            (cookie,) = parameters.unpack()
+            self._cancel_by_cookie(cookie)
+            invocation.return_value(None)
+        else:
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                f"Unknown method: {method_name}",
+            )
+
+    def _cancel_by_cookie(self, cookie: str):
+        if self.active is not None and self.active["cookie"] == cookie:
+            self._on_external_cancel(self.active)
+            return
+        remaining = deque()
+        while self.queue:
+            req = self.queue.popleft()
+            if req["cookie"] == cookie and not req["finished"]:
+                self._finish_cancelled(req)
+            else:
+                remaining.append(req)
+        self.queue = remaining
+
+    def _pick_identity(self, identities):
+        current_user = getpass.getuser()
+        for ident in identities:
+            try:
+                if ident.to_string() == f"unix-user:{current_user}":
+                    return ident, current_user
+            except Exception:
+                pass
+        first = identities[0]
+        label = current_user
+        try:
+            s = first.to_string()
+            label = s.split(":", 1)[1] if ":" in s else s
+        except Exception:
+            pass
+        return first, label
+
+    def _start_next(self):
+        if self.active is not None or not self.queue:
+            return
+        req = self.queue.popleft()
+        self.active = req
+
+        identity, username = self._pick_identity(req["identities"])
+        req["identity"] = identity
+        ctx_prefix, ctx_text = extract_auth_context(req["action_id"], req["details"])
+
+        self.app.apply_theme()
+        dialog = AuthDialog(self.app, req["message"], req["action_id"], username, ctx_prefix, ctx_text)
+        dialog.on_submit_cb = lambda secret: self._submit_secret(req, secret)
+        dialog.on_cancel_cb = lambda: self._cancel_from_ui(req)
+        req["dialog"] = dialog
+
+        self._spawn_session(req)
+        dialog.present()
+        dialog.entry.grab_focus()
+
+    def _spawn_session(self, req):
+        session = PolkitAgent.Session.new(req["identity"], req["cookie"])
+        req["session"] = session
+        req["pam_error"] = ""
+        session.connect("request", lambda _s, prompt, echo_on: self._on_session_request(req, prompt, echo_on))
+        session.connect("show-error", lambda _s, text: self._on_session_error(req, text))
+        session.connect("show-info", lambda _s, text: self._on_session_info(req, text))
+        session.connect("completed", lambda _s, gained: self._on_session_completed(req, gained))
+        session.initiate()
+
+    def _on_session_request(self, req, prompt, echo_on):
+        if req["finished"] or req["dialog"] is None:
+            return
+        req["dialog"].set_prompt(prompt, bool(echo_on))
+
+    def _on_session_error(self, req, text):
+        if req["finished"] or req["dialog"] is None:
+            return
+        req["pam_error"] = (text or "").strip()
+
+    def _on_session_info(self, req, text):
+        if req["finished"] or req["dialog"] is None:
+            return
+        req["dialog"].set_status((text or "").strip(), is_error=False)
+
+    def _submit_secret(self, req, secret):
+        if req["finished"] or req["session"] is None:
+            return
+        if req["dialog"] is not None:
+            req["dialog"].set_busy(True)
+            req["dialog"].set_status("Verifying credentials...", is_error=False)
+        req["session"].response(secret)
+
+    def _on_session_completed(self, req, gained_authorization):
+        if req["finished"]:
+            return
+        req["session"] = None
+        if gained_authorization:
+            self._finish_success(req)
+            return
+
+        req["attempts_left"] -= 1
+        if req["attempts_left"] <= 0:
+            self._finish_cancelled(req)
+            return
+
+        if req["dialog"] is not None:
+            err_msg = "Wrong password. Try again."
+            if req["pam_error"] and "authentication failure" not in req["pam_error"].lower():
+                err_msg = req["pam_error"]
+            req["dialog"].set_status(err_msg, is_error=True, remaining=req["attempts_left"])
+            req["dialog"].set_busy(False)
+            self._spawn_session(req)
+        else:
+            self._finish_cancelled(req)
+
+    def _cancel_from_ui(self, req):
+        if req["finished"]:
+            return
+        if req["session"] is not None:
+            try:
+                req["session"].cancel()
+            except Exception:
+                pass
+            req["session"] = None
+        self._finish_cancelled(req)
+
+    def _on_external_cancel(self, req):
+        if not req["finished"]:
+            if req["session"] is not None:
+                try:
+                    req["session"].cancel()
+                except Exception:
+                    pass
+                req["session"] = None
+            self._finish_cancelled(req)
+        return False
+
+    def _cleanup_req(self, req):
+        req["finished"] = True
+        if req["dialog"] is not None:
+            try:
+                req["dialog"].close()
+                req["dialog"].destroy()
+            except Exception:
+                pass
+            req["dialog"] = None
+        if self.active is req:
+            self.active = None
+
+    def _finish_success(self, req):
+        self._cleanup_req(req)
+        req["invocation"].return_value(None)
+        GLib.idle_add(self._start_next)
+
+    def _finish_cancelled(self, req):
+        self._cleanup_req(req)
+        req["invocation"].return_dbus_error(
+            "org.freedesktop.PolicyKit1.Error.Cancelled",
+            "Authentication cancelled",
+        )
+        GLib.idle_add(self._start_next)
+
+
+class HyprPolkitApp(Gtk.Application):
+    def __init__(self, preview_mode: str | None = None):
+        super().__init__(
+            application_id="org.hyprland.hyprpolkitagent",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.preview_mode = preview_mode
+        self.css_provider = None
+        self.listener = None
+        self.reg_handle = None
+
+    def build_css(self) -> str:
+        c = get_theme_colors()
+        return f"""
+* {{
+    font-family: 'JetBrainsMono Nerd Font', monospace;
+    border-radius: 0px;
+}}
+
+window, window.csd, window.background, .background {{
+    background-color: {c['bg']};
+    background: {c['bg']};
+    color: {c['fg']};
+    border: 1px solid {c['sel']};
+    outline: none;
+    box-shadow: none;
+}}
+
+window:focus, window:focus-visible, window:focus-within,
+box, box:focus, box:focus-visible, box:focus-within {{
+    outline: none;
+}}
+
+.auth-header {{
+    background-color: {c['hover']};
+    border-bottom: 1px solid {c['sel']};
+    padding: 12px 18px;
+}}
+
+.auth-title {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {c['fg']};
+    letter-spacing: 2px;
+}}
+
+.user-badge {{
+    background-color: {c['bg']};
+    border: 1px solid {c['ghost']};
+    padding: 3px 9px;
+}}
+
+.user-badge-text {{
+    font-size: 10px;
+    font-weight: 600;
+    color: {c['muted']};
+}}
+
+.auth-body {{
+    padding: 18px 20px 18px 20px;
+}}
+
+.auth-message {{
+    font-size: 12px;
+    font-weight: 500;
+    color: {c['fg']};
+    line-height: 1.4;
+}}
+
+.context-box {{
+    background-color: rgba(0, 0, 0, 0.35);
+    border-left: 3px solid {c['accent']};
+    padding: 9px 12px;
+}}
+
+.context-prefix {{
+    font-size: 12px;
+    font-weight: 700;
+    color: {c['muted']};
+}}
+
+.context-text {{
+    font-size: 12px;
+    font-weight: 500;
+    color: {c['fg']};
+}}
+
+.auth-action {{
+    font-size: 10px;
+    color: {c['muted']};
+}}
+
+.prompt-label {{
+    font-size: 10px;
+    font-weight: 700;
+    color: {c['muted']};
+    letter-spacing: 1.5px;
+}}
+
+.entry-shell {{
+    background-color: {c['bg']};
+    border: 1px solid {c['ghost']};
+}}
+
+.entry-shell:focus-within {{
+    border: 1px solid {c['accent']};
+}}
+
+entry.auth-entry {{
+    background-color: transparent;
+    background: transparent;
+    color: {c['fg']};
+    border: none;
+    outline: none;
+    box-shadow: none;
+    padding: 9px 12px;
+    font-size: 12px;
+    caret-color: {c['accent']};
+}}
+
+entry.auth-entry text {{
+    color: {c['fg']};
+    letter-spacing: 2px;
+}}
+
+entry.auth-entry placeholder {{
+    color: {c['muted']};
+    letter-spacing: 0px;
+}}
+
+button.peek-btn {{
+    background-color: transparent;
+    background: transparent;
+    border: none;
+    border-left: 1px solid {c['sel']};
+    box-shadow: none;
+    padding: 0px 11px;
+    min-width: 38px;
+}}
+
+button.peek-btn:hover {{
+    background-color: {c['hover']};
+}}
+
+.status-error {{
+    font-size: 11px;
+    font-weight: 500;
+    color: {c['fg']};
+}}
+
+.status-info {{
+    font-size: 11px;
+    color: {c['muted']};
+}}
+
+.attempts-badge {{
+    background-color: {c['accent']};
+    color: {c['bg']};
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+    padding: 2px 6px;
+}}
+
+.keycap-badge {{
+    font-size: 9px;
+    font-weight: 700;
+    color: {c['muted']};
+    border: 1px solid {c['ghost']};
+    background-color: {c['hover']};
+    padding: 2px 5px;
+}}
+
+.footer-hint {{
+    font-size: 10px;
+    color: {c['muted']};
+}}
+
+button.btn-secondary {{
+    background-color: {c['hover']};
+    border: 1px solid {c['ghost']};
+    color: {c['fg']};
+    font-size: 11px;
+    font-weight: 600;
+    padding: 8px 16px;
+    box-shadow: none;
+}}
+
+button.btn-secondary:hover,
+button.btn-secondary:focus {{
+    background-color: {c['sel']};
+    border-color: {c['muted']};
+}}
+
+button.btn-primary {{
+    background-color: {c['accent']};
+    border: 1px solid {c['accent']};
+    color: {c['bg']};
+    font-size: 11px;
+    font-weight: 700;
+    padding: 8px 18px;
+    box-shadow: none;
+}}
+
+button.btn-primary:hover,
+button.btn-primary:focus {{
+    opacity: 0.9;
+}}
+
+button.btn-primary:disabled,
+button.btn-secondary:disabled {{
+    opacity: 0.5;
+}}
+"""
+
+    def apply_theme(self):
+        if not self.css_provider:
+            self.css_provider = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                self.css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_USER + 100,
+            )
+        self.css_provider.load_from_data(self.build_css().encode("utf-8"))
+        if self.listener and self.listener.active and self.listener.active.get("dialog"):
+            self.listener.active["dialog"].refresh_icons()
+
+    def do_activate(self):
+        self.apply_theme()
+
+        if self.preview_mode is not None:
+            presets = {
+                "default": (
+                    "Authentication is required to mount /dev/nvme0n1p3.",
+                    "org.freedesktop.udisks2.filesystem-mount-system",
+                    "󰋊",
+                    "/dev/nvme0n1p3",
+                ),
+                "folder": (
+                    "Authentication is required to modify protected folder permissions.",
+                    "org.kde.kio.admin.file",
+                    "󰉋",
+                    "/etc/systemd/system",
+                ),
+                "proxy": (
+                    "Authentication is required to modify system proxy preferences.",
+                    "org.kde.kcontrol.kcmproxy.save",
+                    "󰒍",
+                    "Network / Proxy / Firewall (save)",
+                ),
+            }
+            msg, act, pfx, ctx = presets.get(self.preview_mode, presets["default"])
+            dlg = AuthDialog(self, msg, act, getpass.getuser(), pfx, ctx)
+            attempts = [MAX_ATTEMPTS]
+
+            def _preview_submit(_secret):
+                attempts[0] -= 1
+                if attempts[0] <= 0:
+                    self.quit()
+                    return
+                dlg.set_status("Wrong password. Try again.", is_error=True, remaining=attempts[0])
+                dlg.entry.grab_focus()
+
+            dlg.on_cancel_cb = lambda: self.quit()
+            dlg.on_submit_cb = _preview_submit
+            if self.preview_mode == "wrong":
+                dlg.set_status("Wrong password. Try again.", is_error=True, remaining=2)
+            dlg.present()
+            dlg.entry.grab_focus()
+            return
+
+        subject = resolve_polkit_subject()
+        if subject is None:
+            print("[hypr-polkit-agent] Could not resolve logind UnixSession.", file=sys.stderr)
+            sys.exit(1)
+
+        self.listener = HyprPolkitListener(self)
+        self.listener.register(subject)
+        self._start_socket_server()
+        self.hold()
+
+    def do_shutdown(self):
+        if self.listener is not None:
+            self.listener.unregister()
+        Gtk.Application.do_shutdown(self)
+
+    def _start_socket_server(self):
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except OSError:
+                pass
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(SOCK_PATH)
+        server.listen(5)
+
+        def _loop():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                    data = conn.recv(64).decode("utf-8", errors="ignore").strip()
+                    conn.close()
+                    if data == "reload-theme":
+                        GLib.idle_add(self.apply_theme)
+                except OSError:
+                    break
+
+        threading.Thread(target=_loop, daemon=True).start()
+
+
+def send_socket_cmd(cmd: str) -> int:
+    if not os.path.exists(SOCK_PATH):
+        return 0
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect(SOCK_PATH)
+            s.sendall((cmd + "\n").encode("utf-8"))
+        return 0
+    except OSError:
+        return 0
+
+
+def main() -> int:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    preview_mode = None
+    if len(sys.argv) > 1:
+        arg = sys.argv[1]
+        if arg == "reload-theme":
+            return send_socket_cmd("reload-theme")
+        if arg == "--preview":
+            preview_mode = "default"
+        elif arg == "--preview-folder":
+            preview_mode = "folder"
+        elif arg == "--preview-proxy":
+            preview_mode = "proxy"
+        elif arg == "--preview-wrong":
+            preview_mode = "wrong"
+
+    app = HyprPolkitApp(preview_mode=preview_mode)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

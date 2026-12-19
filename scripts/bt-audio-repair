@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Re-pair a Bluetooth headset/TWS over CLASSIC (BR/EDR) so A2DP audio works.
+# Usage: bt-audio-repair [MAC]   (default: TOZO AeroSound)
+MAC="${1:-94:4B:F8:AA:A1:55}"
+A2DP_SINK="0000110b-0000-1000-8000-00805f9b34fb"
+SINK_PREFIX="bluez_output.${MAC//:/_}"
+
+OTHERS=$(ps -eo user=,comm= | awk -v me="$USER" '$1!=me && ($2 ~ /blueman|kded6|wireplumber/) {print $1": "$2}' | sort -u)
+if [ -n "$OTHERS" ]; then
+    echo "!!  WARNING: another user session is also controlling Bluetooth/audio:"
+    echo "$OTHERS" | sed 's/^/      /'
+    echo "    Log out that session first (loginctl terminate-user <user>) to avoid conflicts."
+    read -rp "    Continue anyway? [y/N] " a; [[ "$a" =~ ^[yY]$ ]] || exit 1
+fi
+
+systemctl --user is-active --quiet bt-agent.service || systemctl --user start bt-agent.service
+bluetoothctl pairable on >/dev/null 2>&1
+
+echo "==> 1. Removing old pairing ($MAC)"
+bluetoothctl disconnect "$MAC" >/dev/null 2>&1
+bluetoothctl remove "$MAC" >/dev/null 2>&1
+sleep 1
+
+echo
+echo "!!  Action required:"
+echo "    - Turn OFF Bluetooth on your phone (so earbuds do not auto-connect to it)"
+echo "    - Put the earbuds into PAIRING MODE (take out of case / hold button until LED blinks)"
+read -rp "    Press ENTER when ready... "
+
+echo "==> 2. Scanning Classic BR/EDR (20s)"
+bluetoothctl --timeout 20 scan bredr >/dev/null 2>&1 &
+SCAN_PID=$!
+for i in $(seq 1 20); do
+    if bluetoothctl devices | grep -q "$MAC"; then echo "    Device found!"; break; fi
+    sleep 1
+done
+wait $SCAN_PID 2>/dev/null
+
+if ! bluetoothctl devices | grep -q "$MAC"; then
+    echo "XX  Device not found over BR/EDR. Make sure the earbuds are in pairing mode."
+    exit 1
+fi
+
+echo "==> 3. Pair + Trust + Connect"
+bluetoothctl --timeout 20 pair "$MAC"
+bluetoothctl trust "$MAC"
+bluetoothctl --timeout 15 connect "$MAC"
+sleep 3
+
+if ! pactl list sinks short | grep -q "$SINK_PREFIX"; then
+    echo "==> 4. Forcing A2DP Audio Sink profile"
+    bluetoothctl --timeout 15 connect "$MAC" "$A2DP_SINK"
+    sleep 3
+fi
+
+SINK=$(pactl list sinks short | awk -v p="$SINK_PREFIX" '$2 ~ "^"p {print $2; exit}')
+if [ -n "$SINK" ]; then
+    pactl set-default-sink "$SINK"
+    echo
+    echo "OK  Audio output is now routed to: $SINK"
+else
+    echo
+    echo "XX  Bluetooth audio sink not ready yet. Run 'wpctl status' & 'bluetoothctl info $MAC'."
+    exit 1
+fi

@@ -1,0 +1,5 @@
+#!/bin/bash
+# Ultra-fast client for hypr-osd-daemon via UNIX socket
+if [ -S /tmp/hypr-osd.sock ]; then
+    echo "$@" | socat - UNIX-CONNECT:/tmp/hypr-osd.sock 2>/dev/null || true
+fi

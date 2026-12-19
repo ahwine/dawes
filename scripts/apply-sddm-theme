@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STAGE_DIR="$HOME/.local/share/sddm-themes/silent"
+TARGET_DIR="/usr/share/sddm/themes/silent"
+
+if [[ "${EUID}" -ne 0 ]]; then
+    exec sudo "$0" "$@"
+fi
+
+if [[ ! -d "${STAGE_DIR}" ]]; then
+    echo "Staging directory not found: ${STAGE_DIR}" >&2
+    exit 1
+fi
+
+install -m 0644 -o root -g root "${STAGE_DIR}/Main.qml" "${TARGET_DIR}/Main.qml"
+install -m 0644 -o root -g root "${STAGE_DIR}/configs/default.conf" "${TARGET_DIR}/configs/default.conf"
+install -m 0644 -o root -g root "${STAGE_DIR}/backgrounds/1340526.jpeg" "${TARGET_DIR}/backgrounds/1340526.jpeg"
+cp -rf "${STAGE_DIR}/components/." "${TARGET_DIR}/components/"
+chown -R root:root "${TARGET_DIR}/components"
+
+echo "Silent-SDDM updated successfully."

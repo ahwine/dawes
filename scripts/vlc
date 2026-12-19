@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# VLC 3.x uses Qt5 embedded video subsurfaces which freeze/crash on Wayland compositors.
+# Force XWayland (xcb) + Qt5 GTK3 dark theme + Intel iHD VA-API cleanly.
+export QT_QPA_PLATFORM="xcb;wayland"
+export QT_QPA_PLATFORMTHEME=gtk3
+export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-iHD}"
+exec /usr/bin/vlc "$@"

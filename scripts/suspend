@@ -1,0 +1,4 @@
+#!/bin/bash
+~/.local/bin/lock &
+sleep 1
+systemctl suspend

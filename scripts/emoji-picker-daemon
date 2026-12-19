@@ -1,0 +1,956 @@
+#!/usr/bin/env python3
+"""
+Pre-warmed Resident Windows-style Emoji Picker Daemon for Hyprland (Super + .)
+Instantaneous popup toggling via /tmp/hypr-emoji-picker.sock.
+Loads full Unicode Emoji database from GTK4's built-in resource + Kaomoji tab,
+supports live search, category tabs, skin tone selector, recently used history,
+and automatic copy + paste into the previously focused window.
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk
+
+SOCK_PATH = "/tmp/hypr-emoji-picker.sock"
+COLORS_FILE = Path.home() / ".config/waybar/colors.css"
+STATE_DIR = Path.home() / ".local/state/hypr-emoji"
+RECENT_FILE = STATE_DIR / "recent.json"
+PREFS_FILE = STATE_DIR / "prefs.json"
+
+TERMINAL_CLASSES = {
+    "kitty",
+    "alacritty",
+    "foot",
+    "footclient",
+    "org.wezfurlong.wezterm",
+    "wezterm",
+    "com.mitchellh.ghostty",
+    "ghostty",
+    "xterm",
+    "urxvt",
+}
+
+SKIN_TONES = [
+    (0, "🟡", "Default (Yellow)"),
+    (0x1F3FB, "🏻", "Light Skin Tone"),
+    (0x1F3FC, "🏼", "Medium-Light Skin Tone"),
+    (0x1F3FD, "🏽", "Medium Skin Tone"),
+    (0x1F3FE, "🏾", "Medium-Dark Skin Tone"),
+    (0x1F3FF, "🏿", "Dark Skin Tone"),
+]
+
+CATEGORIES = [
+    ("recent", "🕒", "Recently Used"),
+    ("all", "⊞", "All Emojis"),
+    ("smileys", "😀", "Smileys & Emotion"),
+    ("people", "👋", "People & Body"),
+    ("animals", "🐻", "Animals & Nature"),
+    ("food", "🍔", "Food & Drink"),
+    ("travel", "✈", "Travel & Places"),
+    ("activities", "⚽", "Activities"),
+    ("objects", "💡", "Objects"),
+    ("symbols", "🔣", "Symbols"),
+    ("flags", "🏁", "Flags"),
+    ("kaomoji", "ツ", "Kaomoji"),
+]
+
+GROUP_TO_CAT = {
+    0: "smileys",
+    1: "people",
+    2: "people",
+    3: "animals",
+    4: "food",
+    5: "travel",
+    6: "activities",
+    7: "objects",
+    8: "symbols",
+    9: "flags",
+}
+
+KAOMOJI_LIST = [
+    ("¯\\_(ツ)_/¯", "shrug dunno idk whatever"),
+    ("(╯°□°)╯︵ ┻━┻", "table flip angry rage mad"),
+    ("┬─┬ノ( º _ ºノ)", "put table back calm sorry"),
+    ("(づ｡◕‿‿◕｡)づ", "hug love cute cuddle"),
+    ("(•‿•)", "smile happy cute"),
+    ("(｡♥‿♥｡)", "love heart eyes crush"),
+    ("(ಥ﹏ಥ)", "cry sad tears"),
+    ("(¬‿¬)", "smirk sus suspicious"),
+    ("(ง'̀-'́)ง", "fight determined ready"),
+    ("ʕ•ᴥ•ʔ", "bear cute animal"),
+    ("(ノಠ益ಠ)ノ彡┻━┻", "rage furious table flip"),
+    ("(☞ﾟヮﾟ)☞", "point finger ayy you"),
+    ("☜(ﾟヮﾟ☜)", "point left finger"),
+    ("ಠ_ಠ", "disapprove stare serious"),
+    ("ಥ_ಥ", "crying sad"),
+    ("(づ￣ ³￣)づ", "kiss hug muah"),
+    ("(^▽^)", "happy grin cheerful"),
+    ("(≧▽≦)", "excited yay happy"),
+    ("(>_<)", "oops cringe pain"),
+    ("(T_T)", "cry sad tears"),
+    ("(*^▽^*)", "blush happy smile"),
+    ("(o_o)", "surprised shocked"),
+    ("(¬_¬)", "annoyed unimpressed"),
+    ("(^_-)db(-_^)", "pinky promise deal"),
+    ("ヾ(⌐■_■)ノ♪", "cool sunglasses music dance"),
+    ("( •_•)>⌐■-■", "deal with it cool"),
+    ("(⌐■_■)", "sunglasses cool"),
+    ("(✿◠‿◠)", "flower cute happy smile"),
+    ("uwu", "cute anime uwu"),
+    ("owo", "curious cute owo"),
+    ("( •̀ ω •́ )✧", "sparkle confident yes"),
+    ("(*/ω＼*)", "shy embarrassed blush"),
+    ("(*￣3￣)╭", "kiss love"),
+    ("(っ˘ω˘ς )", "sleepy cozy rest"),
+    ("(⊙_⊙;)", "nervous sweat shocked"),
+    ("ᕙ(⇀‸↼‶)ᕗ", "strong flex workout"),
+]
+
+
+def get_theme_colors():
+    colors = {
+        "bg": "#000000",
+        "fg": "#ffffff",
+        "accent": "#ffffff",
+        "muted": "#a0a0a0",
+        "faint": "#666666",
+        "hover": "#0d0d0d",
+        "sel": "#181818",
+        "ghost": "#242424",
+    }
+    if COLORS_FILE.exists():
+        try:
+            for line in COLORS_FILE.read_text(encoding="utf-8").splitlines():
+                if "@define-color" in line:
+                    parts = line.replace("@define-color", "").replace(";", "").split()
+                    if len(parts) >= 2:
+                        colors[parts[0].strip()] = parts[1].strip()
+        except Exception:
+            pass
+    return colors
+
+
+def close_other_modals():
+    def _worker():
+        for sp in (
+            "/tmp/hypr-control-center.sock",
+            "/tmp/hypr-power-menu.sock",
+            "/tmp/hypr-notification-center.sock",
+            "/tmp/hypr-waypaper.sock",
+            "/tmp/hypr-display-osd.sock",
+            "/tmp/hypr-media-player.sock",
+        ):
+            sock = Path(sp)
+            if sock.exists():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.05)
+                        s.connect(str(sock))
+                        s.sendall(b"hide\n")
+                except Exception:
+                    pass
+        try:
+            subprocess.Popen(
+                ["/usr/bin/zunder", "hide"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def render_emoji(codepoints, tone_cp: int) -> str:
+    if tone_cp == 0:
+        out = [0xFE0F if c == 0 else c for c in codepoints if not (0x1F3FB <= c <= 0x1F3FF)]
+    else:
+        out = [tone_cp if (c == 0 or 0x1F3FB <= c <= 0x1F3FF) else c for c in codepoints]
+    return "".join(chr(c) for c in out)
+
+
+def load_emoji_db():
+    entries = []
+    seen_neutral = set()
+    try:
+        raw = Gio.resources_lookup_data("/org/gtk/libgtk/emoji/en.data", 0)
+        variant = GLib.Variant.new_from_bytes(GLib.VariantType.new("a(aussasasu)"), raw, True)
+        for i in range(variant.n_children()):
+            cps, name, kw_name, kws, kws2, grp = variant.get_child_value(i).unpack()
+            neutral = render_emoji(cps, 0)
+            if not neutral or neutral in seen_neutral:
+                continue
+            seen_neutral.add(neutral)
+            cat = GROUP_TO_CAT.get(grp, "symbols")
+            has_skin = (0 in cps) or any(0x1F3FB <= c <= 0x1F3FF for c in cps)
+            kw_terms = []
+            for term in [name, kw_name, *kws, *kws2]:
+                if term and term not in kw_terms:
+                    kw_terms.append(term.lower())
+            entries.append({
+                "cps": tuple(cps),
+                "neutral": neutral,
+                "name": name,
+                "cat": cat,
+                "has_skin": has_skin,
+                "search": " ".join(kw_terms),
+                "is_kaomoji": False,
+            })
+    except Exception as e:
+        print(f"[emoji-picker] Failed to load GTK emoji data: {e}", file=sys.stderr)
+
+    for text, keywords in KAOMOJI_LIST:
+        entries.append({
+            "cps": (),
+            "neutral": text,
+            "name": f"Kaomoji: {keywords.split()[0]}",
+            "cat": "kaomoji",
+            "has_skin": False,
+            "search": f"kaomoji {keywords}".lower(),
+            "is_kaomoji": True,
+        })
+    return entries
+
+
+class EmojiItem(GObject.Object):
+    def __init__(self, text: str, name: str, neutral: str, is_kaomoji: bool):
+        super().__init__()
+        self.text = text
+        self.name = name
+        self.neutral = neutral
+        self.is_kaomoji = is_kaomoji
+
+
+class EmojiPickerWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.add_css_class("hypr-panel")
+        self.set_title("Emoji Picker")
+        self.set_default_size(430, 490)
+        self.set_size_request(430, 490)
+        self.set_resizable(False)
+        self.connect("close-request", self.on_close_request)
+
+        self.db = load_emoji_db()
+        self.by_neutral = {e["neutral"]: e for e in self.db}
+        self.recent_neutrals = self._load_recent()
+        self.skin_tone = self._load_skin_tone()
+        self.active_cat = "all"
+        self.prev_window_class = ""
+        self._shift_held = False
+        self._shown_at = 0.0
+        self._became_active_at = 0.0
+        self._was_active = False
+        self._status_clear_id = 0
+        self._is_kaomoji_mode = False
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_margin_top(12)
+        root.set_margin_bottom(10)
+        root.set_margin_start(12)
+        root.set_margin_end(12)
+        self.set_child(root)
+
+        # Header row: Title + Skin Tone selector
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        title_lbl = Gtk.Label(label="EMOJI PICKER", xalign=0)
+        title_lbl.set_css_classes(["header-title"])
+        title_lbl.set_hexpand(True)
+        header.append(title_lbl)
+
+        self.tone_buttons = {}
+        tone_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        for tone_cp, glyph, tip in SKIN_TONES:
+            btn = Gtk.Button(label=glyph)
+            btn.set_tooltip_text(tip)
+            btn.set_css_classes(["tone-btn"])
+            btn.set_focusable(False)
+            btn.connect("clicked", lambda b, t=tone_cp: self.set_skin_tone(t))
+            self.tone_buttons[tone_cp] = btn
+            tone_box.append(btn)
+        header.append(tone_box)
+        root.append(header)
+
+        # Search input
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text("Search emoji (e.g. fire, heart, laugh, check)...")
+        self.search_entry.set_css_classes(["emoji-search"])
+        self.search_entry.connect("search-changed", self.on_search_changed)
+        self.search_entry.connect("activate", self.on_search_activate)
+        search_key = Gtk.EventControllerKey()
+        search_key.connect("key-pressed", self.on_search_key_pressed)
+        self.search_entry.add_controller(search_key)
+        root.append(self.search_entry)
+
+        # Category tab strip
+        cat_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        cat_box.set_homogeneous(True)
+        self.cat_buttons = {}
+        for cat_id, glyph, tip in CATEGORIES:
+            btn = Gtk.Button(label=glyph)
+            btn.set_tooltip_text(tip)
+            btn.set_css_classes(["cat-btn"])
+            btn.set_focusable(False)
+            btn.connect("clicked", lambda b, c=cat_id: self.set_category(c))
+            self.cat_buttons[cat_id] = btn
+            cat_box.append(btn)
+        root.append(cat_box)
+
+        # Virtualized GridView inside ScrolledWindow
+        self.store = Gio.ListStore.new(EmojiItem)
+        self.selection = Gtk.SingleSelection.new(self.store)
+        self.selection.set_autoselect(True)
+        self.selection.connect("notify::selected", self.on_selection_changed)
+
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.on_factory_setup)
+        factory.connect("bind", self.on_factory_bind)
+
+        self.grid_view = Gtk.GridView.new(self.selection, factory)
+        self.grid_view.set_min_columns(8)
+        self.grid_view.set_max_columns(8)
+        self.grid_view.set_single_click_activate(True)
+        self.grid_view.set_css_classes(["emoji-grid"])
+        self.grid_view.connect("activate", self.on_grid_activate)
+
+        # Track Shift state for Shift+Click copy-without-closing
+        grid_click = Gtk.GestureClick()
+        grid_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        grid_click.connect("pressed", self.on_grid_pointer_pressed)
+        self.grid_view.add_controller(grid_click)
+
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_vexpand(True)
+        self.scroller.set_child(self.grid_view)
+        root.append(self.scroller)
+
+        # Footer: hovered/selected emoji name + keyboard hint
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        footer.set_css_classes(["footer-bar"])
+        self.preview_emoji = Gtk.Label(label="😀")
+        self.preview_emoji.set_css_classes(["preview-emoji"])
+        footer.append(self.preview_emoji)
+
+        self.preview_name = Gtk.Label(label="grinning face", xalign=0)
+        self.preview_name.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+        self.preview_name.set_hexpand(True)
+        self.preview_name.set_css_classes(["preview-name"])
+        footer.append(self.preview_name)
+
+        self.hint_lbl = Gtk.Label(label="↵ PASTE  •  SHIFT COPY  •  ESC", xalign=1)
+        self.hint_lbl.set_css_classes(["footer-hint"])
+        footer.append(self.hint_lbl)
+        root.append(footer)
+
+        # Window-level keyboard controller
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key_ctrl.connect("key-pressed", self.on_window_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self.connect("notify::is-active", self.on_active_notify)
+
+        self._sync_tone_buttons()
+        self._sync_cat_buttons()
+        self.rebuild_list()
+
+    def _load_recent(self):
+        try:
+            if RECENT_FILE.exists():
+                data = json.loads(RECENT_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return [x for x in data if isinstance(x, str) and x in self.by_neutral][:40]
+        except Exception:
+            pass
+        return []
+
+    def _save_recent(self):
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = RECENT_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.recent_neutrals[:40]), encoding="utf-8")
+            tmp.replace(RECENT_FILE)
+        except Exception:
+            pass
+
+    def _load_skin_tone(self):
+        try:
+            if PREFS_FILE.exists():
+                data = json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+                t = int(data.get("skin_tone", 0))
+                if any(st[0] == t for st in SKIN_TONES):
+                    return t
+        except Exception:
+            pass
+        return 0
+
+    def _save_skin_tone(self):
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = PREFS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"skin_tone": self.skin_tone}), encoding="utf-8")
+            tmp.replace(PREFS_FILE)
+        except Exception:
+            pass
+
+    def _sync_tone_buttons(self):
+        for t, btn in self.tone_buttons.items():
+            if t == self.skin_tone:
+                btn.add_css_class("tone-btn-active")
+            else:
+                btn.remove_css_class("tone-btn-active")
+
+    def _sync_cat_buttons(self):
+        for c, btn in self.cat_buttons.items():
+            if c == self.active_cat:
+                btn.add_css_class("cat-btn-active")
+            else:
+                btn.remove_css_class("cat-btn-active")
+
+    def set_skin_tone(self, tone_cp: int):
+        self.skin_tone = tone_cp
+        self._save_skin_tone()
+        self._sync_tone_buttons()
+        self.rebuild_list(keep_scroll=True)
+
+    def set_category(self, cat_id: str):
+        self.active_cat = cat_id
+        self._sync_cat_buttons()
+        self.rebuild_list()
+        self.search_entry.grab_focus()
+
+    def _entry_display_text(self, entry: dict) -> str:
+        if entry["is_kaomoji"] or not entry["has_skin"]:
+            return entry["neutral"]
+        return render_emoji(entry["cps"], self.skin_tone)
+
+    def rebuild_list(self, keep_scroll: bool = False):
+        q = self.search_entry.get_text().strip().lower()
+        items = []
+
+        if q:
+            tokens = q.split()
+            exact = []
+            prefix = []
+            rest = []
+            for e in self.db:
+                if all(tok in e["search"] for tok in tokens):
+                    n_low = e["name"].lower()
+                    if n_low == q:
+                        exact.append(e)
+                    elif n_low.startswith(q):
+                        prefix.append(e)
+                    else:
+                        rest.append(e)
+            matched = exact + prefix + rest
+            kaomoji_only = bool(matched) and all(e["is_kaomoji"] for e in matched)
+        else:
+            matched = []
+            if self.active_cat == "recent":
+                for neu in self.recent_neutrals:
+                    if neu in self.by_neutral:
+                        matched.append(self.by_neutral[neu])
+            elif self.active_cat == "all":
+                seen = set()
+                for neu in self.recent_neutrals[:16]:
+                    e = self.by_neutral.get(neu)
+                    if e and not e["is_kaomoji"]:
+                        matched.append(e)
+                        seen.add(neu)
+                for e in self.db:
+                    if not e["is_kaomoji"] and e["neutral"] not in seen:
+                        matched.append(e)
+            else:
+                matched = [e for e in self.db if e["cat"] == self.active_cat]
+            kaomoji_only = (self.active_cat == "kaomoji")
+
+        cols = 2 if kaomoji_only else 8
+        if self._is_kaomoji_mode != kaomoji_only:
+            self._is_kaomoji_mode = kaomoji_only
+            self.grid_view.set_min_columns(cols)
+            self.grid_view.set_max_columns(cols)
+
+        for e in matched:
+            items.append(EmojiItem(self._entry_display_text(e), e["name"], e["neutral"], e["is_kaomoji"]))
+
+        self.store.splice(0, self.store.get_n_items(), items)
+        if items:
+            self.selection.set_selected(0)
+            self._update_preview(items[0])
+        else:
+            self.preview_emoji.set_text("—")
+            self.preview_name.set_text("No matching emoji found")
+
+        if not keep_scroll:
+            vadj = self.scroller.get_vadjustment()
+            if vadj:
+                vadj.set_value(0)
+
+    def _update_preview(self, item: EmojiItem):
+        if self._status_clear_id:
+            return
+        self.preview_emoji.set_text("ツ" if item.is_kaomoji else item.text)
+        self.preview_name.set_text(item.name)
+
+    def on_factory_setup(self, factory, list_item):
+        lbl = Gtk.Label()
+        lbl.set_halign(Gtk.Align.CENTER)
+        lbl.set_valign(Gtk.Align.CENTER)
+        lbl.set_css_classes(["emoji-cell-lbl"])
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self.on_cell_hover, list_item)
+        lbl.add_controller(motion)
+        list_item.set_child(lbl)
+
+    def on_factory_bind(self, factory, list_item):
+        item = list_item.get_item()
+        lbl = list_item.get_child()
+        lbl.set_text(item.text)
+        if item.is_kaomoji:
+            lbl.remove_css_class("emoji-cell-lbl")
+            lbl.add_css_class("kaomoji-cell-lbl")
+        else:
+            lbl.remove_css_class("kaomoji-cell-lbl")
+            lbl.add_css_class("emoji-cell-lbl")
+
+    def on_cell_hover(self, ctrl, x, y, list_item):
+        item = list_item.get_item()
+        if item:
+            self.preview_emoji.set_text("ツ" if item.is_kaomoji else item.text)
+            self.preview_name.set_text(item.name)
+
+    def on_selection_changed(self, selection, pspec):
+        item = selection.get_selected_item()
+        if item:
+            self._update_preview(item)
+
+    def on_grid_pointer_pressed(self, gesture, n_press, x, y):
+        state = gesture.get_current_event_state()
+        self._shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
+
+    def on_search_changed(self, entry):
+        self.rebuild_list()
+
+    def on_search_activate(self, entry):
+        if self.store.get_n_items() > 0:
+            item = self.store.get_item(0)
+            self.pick_item(item, copy_only=self._shift_held)
+
+    def on_search_key_pressed(self, ctrl, keyval, keycode, state):
+        self._shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if keyval == Gdk.KEY_Down and self.store.get_n_items() > 0:
+            self.selection.set_selected(0)
+            self.grid_view.grab_focus()
+            return True
+        return False
+
+    def on_grid_activate(self, grid, position):
+        item = self.store.get_item(position)
+        if item:
+            self.pick_item(item, copy_only=self._shift_held)
+
+    def on_window_key_pressed(self, ctrl, keyval, keycode, state):
+        self._shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if keyval == Gdk.KEY_Escape:
+            self.hide_panel()
+            return True
+        # Typing letters/digits while grid has focus immediately routes back to search box
+        if not self.search_entry.has_focus() and not (
+            state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)
+        ):
+            uni = Gdk.keyval_to_unicode(keyval)
+            if uni and chr(uni).isprintable() and keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+                self.search_entry.grab_focus()
+                cur = self.search_entry.get_text()
+                self.search_entry.set_text(cur + chr(uni))
+                self.search_entry.set_position(-1)
+                return True
+            if keyval == Gdk.KEY_BackSpace:
+                self.search_entry.grab_focus()
+                cur = self.search_entry.get_text()
+                if cur:
+                    self.search_entry.set_text(cur[:-1])
+                    self.search_entry.set_position(-1)
+                return True
+        return False
+
+    def _capture_prev_window(self):
+        try:
+            res = subprocess.run(
+                ["hyprctl", "activewindow", "-j"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.15,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                info = json.loads(res.stdout)
+                cls = (info.get("class") or "").strip().lower()
+                if cls:
+                    self.prev_window_class = cls
+        except Exception:
+            pass
+
+    def pick_item(self, item: EmojiItem, copy_only: bool = False):
+        text = item.text
+        # Record in recent MRU
+        if item.neutral in self.recent_neutrals:
+            self.recent_neutrals.remove(item.neutral)
+        self.recent_neutrals.insert(0, item.neutral)
+        self.recent_neutrals = self.recent_neutrals[:40]
+        threading.Thread(target=self._save_recent, daemon=True).start()
+
+        # Copy to clipboard
+        try:
+            subprocess.Popen(
+                ["wl-copy", "--", text],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+        if copy_only:
+            self._show_copied_feedback(text, item.name)
+            return
+
+        target_cls = self.prev_window_class
+        self.hide_panel()
+
+        def _paste_worker():
+            time.sleep(0.09)
+            try:
+                if target_cls in TERMINAL_CLASSES:
+                    cmd = ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+                else:
+                    cmd = ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            except Exception:
+                pass
+
+        threading.Thread(target=_paste_worker, daemon=True).start()
+
+    def _show_copied_feedback(self, text: str, name: str):
+        if self._status_clear_id:
+            GLib.source_remove(self._status_clear_id)
+            self._status_clear_id = 0
+        self.preview_emoji.set_text("✓")
+        self.preview_name.set_text(f"Copied {text} ({name})")
+
+        def _reset():
+            self._status_clear_id = 0
+            item = self.selection.get_selected_item()
+            if item:
+                self._update_preview(item)
+            return False
+
+        self._status_clear_id = GLib.timeout_add(1400, _reset)
+
+    def show_menu(self):
+        self._capture_prev_window()
+        self._shown_at = time.monotonic()
+        self._became_active_at = 0.0
+        self._was_active = False
+        self._shift_held = False
+        self.search_entry.set_text("")
+        if self.active_cat == "recent" and not self.recent_neutrals:
+            self.active_cat = "all"
+            self._sync_cat_buttons()
+        self.rebuild_list()
+        self.set_visible(True)
+        self.present()
+        close_other_modals()
+        self.search_entry.grab_focus()
+        GLib.idle_add(lambda: (self.search_entry.grab_focus(), False)[1])
+
+    def hide_panel(self):
+        self._was_active = False
+        self.set_visible(False)
+
+    def on_close_request(self, win):
+        self.hide_panel()
+        return True
+
+    def on_active_notify(self, win, pspec):
+        if not self.get_visible():
+            return
+        now = time.monotonic()
+        if self.is_active():
+            if not self._was_active:
+                self._became_active_at = now
+            self._was_active = True
+        elif (
+            self._was_active
+            and (now - self._shown_at) > 0.45
+            and (now - self._became_active_at) > 0.45
+        ):
+            self.hide_panel()
+
+
+class EmojiPickerApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.cachyos.emojipicker.daemon", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.window = None
+        self.css_provider = None
+
+    def build_css(self):
+        c = get_theme_colors()
+        return f"""
+* {{
+    font-family: 'JetBrainsMono Nerd Font', 'Noto Color Emoji', sans-serif;
+    border-radius: 0px;
+}}
+
+window, window.csd, window.background, .background {{
+    background-color: {c['bg']};
+    background: {c['bg']};
+    color: {c['fg']};
+    border: 1px solid {c['sel']};
+    outline: none;
+    box-shadow: none;
+}}
+
+window:focus, window:focus-visible, window:focus-within,
+box, box:focus, box:focus-visible, box:focus-within {{
+    outline: none;
+}}
+
+.header-title {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {c['fg']};
+    letter-spacing: 2px;
+}}
+
+.tone-btn {{
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    padding: 2px 4px;
+    min-width: 24px;
+    min-height: 24px;
+    font-size: 13px;
+    box-shadow: none;
+}}
+
+.tone-btn:hover {{
+    background-color: {c['hover']};
+    border-color: {c['ghost']};
+}}
+
+.tone-btn-active {{
+    background-color: {c['sel']};
+    border-color: {c['accent']};
+}}
+
+.emoji-search {{
+    background-color: {c['hover']};
+    color: {c['fg']};
+    border: 1px solid {c['ghost']};
+    padding: 6px 8px;
+    font-size: 12px;
+    box-shadow: none;
+}}
+
+.emoji-search:focus-within {{
+    border-color: {c['accent']};
+}}
+
+.cat-btn {{
+    background-color: {c['hover']};
+    background-image: none;
+    color: {c['muted']};
+    border: 1px solid {c['ghost']};
+    padding: 4px 2px;
+    min-height: 26px;
+    font-size: 13px;
+    box-shadow: none;
+}}
+
+.cat-btn:hover {{
+    background-color: {c['sel']};
+    color: {c['fg']};
+    border-color: {c['muted']};
+}}
+
+.cat-btn-active {{
+    background-color: {c['accent']};
+    color: {c['bg']};
+    border-color: {c['accent']};
+    font-weight: 700;
+}}
+
+.emoji-grid {{
+    background-color: {c['bg']};
+    padding: 2px;
+}}
+
+.emoji-grid > child {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    padding: 3px;
+    margin: 1px;
+}}
+
+.emoji-grid > child:hover {{
+    background-color: {c['hover']};
+    border-color: {c['ghost']};
+}}
+
+.emoji-grid > child:selected {{
+    background-color: {c['sel']};
+    border-color: {c['accent']};
+}}
+
+.emoji-cell-lbl {{
+    font-family: 'Noto Color Emoji', sans-serif;
+    font-size: 22px;
+    min-width: 36px;
+    min-height: 36px;
+}}
+
+.kaomoji-cell-lbl {{
+    font-family: 'JetBrainsMono Nerd Font', monospace;
+    font-size: 12px;
+    color: {c['fg']};
+    min-height: 34px;
+    padding: 2px 6px;
+}}
+
+.footer-bar {{
+    border-top: 1px solid {c['ghost']};
+    padding-top: 6px;
+}}
+
+.preview-emoji {{
+    font-family: 'Noto Color Emoji', 'JetBrainsMono Nerd Font', sans-serif;
+    font-size: 18px;
+    min-width: 24px;
+}}
+
+.preview-name {{
+    font-size: 11px;
+    color: {c['fg']};
+}}
+
+.footer-hint {{
+    font-size: 9px;
+    font-weight: 600;
+    color: {c['muted']};
+    letter-spacing: 0.6px;
+}}
+
+scrollbar {{
+    background-color: transparent;
+}}
+
+scrollbar slider {{
+    background-color: {c['ghost']};
+    min-width: 5px;
+    min-height: 5px;
+}}
+
+scrollbar slider:hover {{
+    background-color: {c['muted']};
+}}
+"""
+
+    def apply_theme(self):
+        if not self.css_provider:
+            self.css_provider = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                self.css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_USER + 100,
+            )
+        self.css_provider.load_from_data(self.build_css().encode("utf-8"))
+
+    def do_activate(self):
+        self.apply_theme()
+        self.window = EmojiPickerWindow(self)
+        self.start_socket_server()
+        self.hold()
+
+    def start_socket_server(self):
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except OSError:
+                pass
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(SOCK_PATH)
+        server.listen(16)
+        server.setblocking(False)
+        self._last_toggle_ts = 0.0
+
+        def on_sock_readable(source, condition):
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except BlockingIOError:
+                    break
+                except Exception:
+                    break
+                msg = ""
+                try:
+                    conn.settimeout(0.1)
+                    chunks = []
+                    while True:
+                        data = conn.recv(1024)
+                        if not data:
+                            break
+                        chunks.append(data)
+                        if b"\n" in data:
+                            break
+                    msg = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+                    if msg in ("is_visible", "status"):
+                        try:
+                            conn.sendall(b"true\n" if self.window.get_visible() else b"false\n")
+                        except Exception:
+                            pass
+                except Exception:
+                    msg = ""
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+                if msg == "toggle":
+                    now = time.monotonic()
+                    if (now - self._last_toggle_ts) < 0.12:
+                        continue
+                    self._last_toggle_ts = now
+                    if self.window.get_visible():
+                        self.window.hide_panel()
+                    else:
+                        self.window.show_menu()
+                elif msg == "show":
+                    self.window.show_menu()
+                elif msg in ("hide", "close"):
+                    self.window.hide_panel()
+                elif msg == "reload-theme":
+                    self.apply_theme()
+            return True
+
+        GLib.io_add_watch(server.fileno(), GLib.IOCondition.IN, on_sock_readable)
+
+
+def main():
+    app = EmojiPickerApp()
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

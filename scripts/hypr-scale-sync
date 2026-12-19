@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Event-driven Hyprland (Hyprlua) monitor scale sync (0% idle CPU).
+
+Watches both Hyprland socket2 IPC events and inotify on ~/.config/hypr/modules/monitors.lua
+to dynamically update floating popover geometry (Control Center, Notification Center,
+Zunder Settings), Xft.dpi, and xsettingsd UnscaledDPI whenever monitor scale changes
+(e.g., 100% <-> 125%). Never alters excluded apps (Firefox, Spotify, Sober, Chromium,
+DAMX, VSCodium, XAMPP).
+"""
+import ctypes
+import json
+import os
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import time
+from pathlib import Path
+
+HOME = Path.home()
+XRES = HOME / ".Xresources"
+XSET = HOME / ".config" / "xsettingsd" / "xsettingsd.conf"
+MON_DIR = HOME / ".config" / "hypr" / "modules"
+MON_FILE = "monitors.lua"
+
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_TO = 0x00000080
+
+
+def get_active_monitor():
+    r = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    mons = json.loads(r.stdout)
+    for m in mons:
+        if m.get("focused"):
+            return m
+    return mons[0] if mons else None
+
+
+def sync_scale():
+    mon = get_active_monitor()
+    if not mon:
+        return None
+    scale = float(mon.get("scale") or 1.0)
+    if scale <= 0.0:
+        scale = 1.0
+    pw = int(mon.get("width") or 1920)
+    ph = int(mon.get("height") or 1080)
+    lw = max(640, round(pw / scale))
+    lh = max(480, round(ph / scale))
+
+    dpi = max(72, round(96 * scale))
+    lines = []
+    if XRES.exists():
+        lines = [ln for ln in XRES.read_text(errors="replace").splitlines() if not ln.startswith("Xft.dpi:")]
+    lines.append(f"Xft.dpi: {dpi}")
+    XRES.write_text("\n".join(lines) + "\n")
+    if shutil.which("xrdb"):
+        subprocess.run(["xrdb", "-merge", str(XRES)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    if XSET.exists():
+        unscaled_dpi = round(98304 * scale)
+        xlines = []
+        found = False
+        for ln in XSET.read_text(errors="replace").splitlines():
+            if ln.startswith("Gdk/UnscaledDPI"):
+                xlines.append(f"Gdk/UnscaledDPI {unscaled_dpi}")
+                found = True
+            else:
+                xlines.append(ln)
+        if not found:
+            xlines.append(f"Gdk/UnscaledDPI {unscaled_dpi}")
+        XSET.write_text("\n".join(xlines) + "\n")
+
+    pop_x = max(10, lw - 414)
+    pop_y = 38 if lw <= 1600 else 42
+    z_w = min(980, lw - 40)
+    z_h = min(660, lh - 60)
+
+    lua = (
+        f'hl.window_rule({{ name = "control-center-rule", match = {{ title = "^(Hyprland Control Center)$" }}, '
+        f'float = true, pin = true, size = "404 524", move = "{pop_x} {pop_y}", opaque = true }}); '
+        f'hl.window_rule({{ name = "notification-center-rule", match = {{ title = "^(Notification Center)$" }}, '
+        f'float = true, pin = true, size = "400 480", move = "{max(10, lw - 410)} {pop_y}", opaque = true }}); '
+        f'hl.window_rule({{ name = "zunder-settings", match = {{ title = "^zunder settings$" }}, '
+        f'float = true, size = "{z_w} {z_h}", center = true }})'
+    )
+    subprocess.run(["hyprctl", "eval", lua], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return (lw, lh, scale, dpi)
+
+
+def main():
+    last = sync_scale()
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sock_path = Path(rt) / "hypr" / sig / ".socket2.sock"
+
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    ifd = libc.inotify_init1(0o0004000)  # IN_NONBLOCK
+    wd = -1
+    if ifd >= 0 and MON_DIR.exists():
+        wd = libc.inotify_add_watch(ifd, str(MON_DIR).encode(), IN_CLOSE_WRITE | IN_MOVED_TO)
+
+    s = None
+    if sig and sock_path.exists():
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(str(sock_path))
+        s.setblocking(False)
+
+    fds = []
+    if s is not None:
+        fds.append(s.fileno())
+    if ifd >= 0:
+        fds.append(ifd)
+    if not fds:
+        return
+
+    buf = b""
+    try:
+        while True:
+            readable, _, _ = select.select(fds, [], [])
+            need_sync = False
+
+            if s is not None and s.fileno() in readable:
+                try:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        ev = line.decode("utf-8", "ignore")
+                        if ev.startswith(("monitoradded", "monitorremoved", "configreloaded", "focusedmon")):
+                            need_sync = True
+                except BlockingIOError:
+                    pass
+
+            if ifd >= 0 and ifd in readable:
+                try:
+                    raw = os.read(ifd, 4096)
+                    off = 0
+                    while off + 16 <= len(raw):
+                        _wd, _mask, _cookie, name_len = struct.unpack_from("iIII", raw, off)
+                        off += 16
+                        nm = raw[off:off + name_len].split(b"\x00", 1)[0].decode("utf-8", "ignore")
+                        off += name_len
+                        if nm == MON_FILE:
+                            need_sync = True
+                except BlockingIOError:
+                    pass
+
+            if need_sync:
+                time.sleep(0.15)
+                cur = sync_scale()
+                if cur != last:
+                    last = cur
+    finally:
+        if wd >= 0 and ifd >= 0:
+            libc.inotify_rm_watch(ifd, wd)
+        if ifd >= 0:
+            os.close(ifd)
+        if s is not None:
+            s.close()
+
+
+if __name__ == "__main__":
+    main()

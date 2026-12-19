@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+export GSK_RENDERER=cairo
+export LOUPE_WARM_HOLD=1
+export LD_PRELOAD="$HOME/.local/lib/loupe-rice/libloupe-rice.so"
+exec /usr/bin/loupe --gapplication-service "$@"

@@ -1,0 +1,16 @@
+[Unit]
+ConditionEnvironment=XDG_CURRENT_DESKTOP=Hyprland
+Description=Hyprland Display Switcher OSD Daemon (Fn+F7 / Super+P)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=GSK_RENDERER=cairo
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=/usr/bin/python3 %h/.local/bin/display-osd-daemon
+Restart=on-failure
+RestartSec=1s
+
+[Install]
+WantedBy=graphical-session.target

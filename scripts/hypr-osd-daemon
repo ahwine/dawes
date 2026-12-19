@@ -1,0 +1,834 @@
+#!/usr/bin/env python3
+"""
+Dedicated On-Screen Display (OSD) Daemon for Hyprland
+Multi-channel vertical stacking with zero overlap.
+Segmented 20-block progress bar & geometric vector icons.
+Supports:
+  - Volume (slider)
+  - Brightness (slider)
+  - Speaker Mute (toggle)
+  - Microphone Mute (toggle)
+  - Caps Lock (toggle)
+  - Num Lock (toggle)
+Full theme synchronization with Zunder palettes.
+"""
+
+import os
+import sys
+import glob
+import signal
+import socket
+import subprocess
+import json
+from pathlib import Path
+
+import cairo
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('GtkLayerShell', '0.1')
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import Gtk, GtkLayerShell, Gdk, GdkPixbuf, GLib
+
+SOCK_PATH = "/tmp/hypr-osd.sock"
+COLORS_FILE = Path.home() / ".config/waybar/colors.css"
+NUM_SEGMENTS = 20
+
+
+def get_theme_colors():
+    colors = {
+        "bg": "#000000",
+        "fg": "#ffffff",
+        "accent": "#ffffff",
+        "muted": "#a0a0a0",
+        "hover": "#0d0d0d",
+        "sel": "#181818",
+        "ghost": "#242424"
+    }
+    if COLORS_FILE.exists():
+        try:
+            for line in COLORS_FILE.read_text().splitlines():
+                if "@define-color" in line:
+                    parts = line.replace("@define-color", "").replace(";", "").split()
+                    if len(parts) >= 2:
+                        colors[parts[0].strip()] = parts[1].strip()
+        except Exception:
+            pass
+    return colors
+
+
+def compute_inactive_segment_color(bg_hex: str, ghost_hex: str) -> str:
+    """Ensure inactive squares have crisp contrast against the panel background."""
+    try:
+        b = bg_hex.lstrip("#")
+        g = ghost_hex.lstrip("#")
+        br, bg_c, bb = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
+        gr, gg, gb = int(g[0:2], 16), int(g[2:4], 16), int(g[4:6], 16)
+        b_lum = (br + bg_c + bb) / 3.0
+        g_lum = (gr + gg + gb) / 3.0
+        if b_lum < 128 and (g_lum - b_lum) < 38:
+            boost = int(min(255, b_lum + 42))
+            return f"#{boost:02x}{boost:02x}{boost:02x}"
+    except Exception:
+        pass
+    return ghost_hex
+
+
+def render_svg_pixbuf(svg_str: str) -> GdkPixbuf.Pixbuf:
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg_str.encode("utf-8"))
+    loader.close()
+    return loader.get_pixbuf()
+
+
+def build_icon_pixbufs(stroke_color: str, muted_color: str) -> dict:
+    vol_on_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <polygon points="1.5,5.5 4.5,5.5 8,2 8,14 4.5,10.5 1.5,10.5" fill="none" stroke="{stroke_color}" stroke-width="1.5" stroke-linejoin="miter"/>
+      <polyline points="10.5,5.2 13,8 10.5,10.8" fill="none" stroke="{stroke_color}" stroke-width="1.5" stroke-linecap="butt" stroke-linejoin="miter"/>
+    </svg>"""
+
+    vol_mute_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <polygon points="1.5,5.5 4.5,5.5 8,2 8,14 4.5,10.5 1.5,10.5" fill="none" stroke="{stroke_color}" stroke-width="1.5" stroke-linejoin="miter"/>
+      <line x1="10.5" y1="5.5" x2="14.5" y2="10.5" stroke="{stroke_color}" stroke-width="1.5"/>
+      <line x1="14.5" y1="5.5" x2="10.5" y2="10.5" stroke="{stroke_color}" stroke-width="1.5"/>
+    </svg>"""
+
+    bright_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <rect x="5" y="5" width="6" height="6" fill="none" stroke="{stroke_color}" stroke-width="1.5"/>
+      <line x1="8" y1="1" x2="8" y2="3.2" stroke="{stroke_color}" stroke-width="1.5"/>
+      <line x1="8" y1="12.8" x2="8" y2="15" stroke="{stroke_color}" stroke-width="1.5"/>
+      <line x1="1" y1="8" x2="3.2" y2="8" stroke="{stroke_color}" stroke-width="1.5"/>
+      <line x1="12.8" y1="8" x2="15" y2="8" stroke="{stroke_color}" stroke-width="1.5"/>
+    </svg>"""
+
+    mic_on_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <rect x="5.5" y="2" width="5" height="7.5" rx="2.5" fill="none" stroke="{stroke_color}" stroke-width="1.4"/>
+      <path d="M3.5,6.5 C3.5,10.2 12.5,10.2 12.5,6.5" fill="none" stroke="{stroke_color}" stroke-width="1.4" stroke-linecap="square"/>
+      <line x1="8" y1="10.8" x2="8" y2="13.5" stroke="{stroke_color}" stroke-width="1.4"/>
+      <line x1="5.5" y1="13.5" x2="10.5" y2="13.5" stroke="{stroke_color}" stroke-width="1.4" stroke-linecap="square"/>
+    </svg>"""
+
+    mic_mute_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <rect x="5.5" y="2" width="5" height="7.5" rx="2.5" fill="none" stroke="{stroke_color}" stroke-width="1.4"/>
+      <path d="M3.5,6.5 C3.5,10.2 12.5,10.2 12.5,6.5" fill="none" stroke="{stroke_color}" stroke-width="1.4" stroke-linecap="square"/>
+      <line x1="8" y1="10.8" x2="8" y2="13.5" stroke="{stroke_color}" stroke-width="1.4"/>
+      <line x1="5.5" y1="13.5" x2="10.5" y2="13.5" stroke="{stroke_color}" stroke-width="1.4" stroke-linecap="square"/>
+      <line x1="2.5" y1="2.5" x2="13.5" y2="13.5" stroke="{stroke_color}" stroke-width="1.5" stroke-linecap="square"/>
+    </svg>"""
+
+    caps_on_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <polygon points="8,2 3,7.5 6,7.5 6,11 10,11 10,7.5 13,7.5" fill="{stroke_color}" stroke="{stroke_color}" stroke-width="1.2" stroke-linejoin="miter"/>
+      <line x1="4" y1="13.5" x2="12" y2="13.5" stroke="{stroke_color}" stroke-width="1.5" stroke-linecap="square"/>
+    </svg>"""
+
+    caps_off_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <polygon points="8,2 3,7.5 6,7.5 6,11 10,11 10,7.5 13,7.5" fill="none" stroke="{muted_color}" stroke-width="1.4" stroke-linejoin="miter"/>
+      <line x1="4" y1="13.5" x2="12" y2="13.5" stroke="{muted_color}" stroke-width="1.5" stroke-linecap="square"/>
+    </svg>"""
+
+    num_on_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <rect x="2" y="2" width="12" height="12" fill="{stroke_color}" stroke="{stroke_color}" stroke-width="1"/>
+      <text x="8" y="11.5" font-family="monospace" font-size="10" font-weight="900" text-anchor="middle" fill="#000000">1</text>
+    </svg>"""
+
+    num_off_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <rect x="2" y="2" width="12" height="12" fill="none" stroke="{muted_color}" stroke-width="1.4"/>
+      <text x="8" y="11.5" font-family="monospace" font-size="10" font-weight="bold" text-anchor="middle" fill="{muted_color}">1</text>
+    </svg>"""
+
+    touchpad_on_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <rect x="1.5" y="2.5" width="13" height="11" fill="none" stroke="{stroke_color}" stroke-width="1.4"/>
+      <line x1="1.5" y1="10" x2="14.5" y2="10" stroke="{stroke_color}" stroke-width="1.2"/>
+      <line x1="8" y1="10" x2="8" y2="13.5" stroke="{stroke_color}" stroke-width="1.2"/>
+    </svg>"""
+
+    touchpad_off_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <rect x="1.5" y="2.5" width="13" height="11" fill="none" stroke="{muted_color}" stroke-width="1.4"/>
+      <line x1="1.5" y1="10" x2="14.5" y2="10" stroke="{muted_color}" stroke-width="1.2"/>
+      <line x1="8" y1="10" x2="8" y2="13.5" stroke="{muted_color}" stroke-width="1.2"/>
+      <line x1="2" y1="2" x2="14" y2="14" stroke="{muted_color}" stroke-width="1.6" stroke-linecap="square"/>
+    </svg>"""
+
+    airplane_on_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <polygon points="14,2 2,7.5 6.8,9.2 8.5,14" fill="none" stroke="{stroke_color}" stroke-width="1.35" stroke-linejoin="miter"/>
+      <line x1="6.8" y1="9.2" x2="14" y2="2" stroke="{stroke_color}" stroke-width="1.2"/>
+    </svg>"""
+
+    airplane_off_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <polygon points="14,2 2,7.5 6.8,9.2 8.5,14" fill="none" stroke="{muted_color}" stroke-width="1.35" stroke-linejoin="miter"/>
+      <line x1="6.8" y1="9.2" x2="14" y2="2" stroke="{muted_color}" stroke-width="1.2"/>
+      <line x1="2.5" y1="2.5" x2="13.5" y2="13.5" stroke="{muted_color}" stroke-width="1.6" stroke-linecap="square"/>
+    </svg>"""
+
+    power_auto_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <polygon points="8,1.5 14,5 14,11 8,14.5 2,11 2,5" fill="none" stroke="{stroke_color}" stroke-width="1.4" stroke-linejoin="miter"/>
+      <rect x="6.5" y="6.5" width="3" height="3" fill="{stroke_color}"/>
+    </svg>"""
+
+    power_saver_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <polygon points="13.5,2.5 5.5,3.5 2.5,10.5 6.5,13.5 12.5,10.5" fill="none" stroke="{stroke_color}" stroke-width="1.4" stroke-linejoin="miter"/>
+      <line x1="3.5" y1="12.5" x2="10.5" y2="5.5" stroke="{stroke_color}" stroke-width="1.3"/>
+    </svg>"""
+
+    power_balanced_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <line x1="2" y1="8" x2="14" y2="8" stroke="{stroke_color}" stroke-width="1.5"/>
+      <line x1="8" y1="3" x2="8" y2="13" stroke="{stroke_color}" stroke-width="1.4"/>
+      <rect x="2.5" y="4" width="3" height="2" fill="{stroke_color}"/>
+      <rect x="10.5" y="10" width="3" height="2" fill="{stroke_color}"/>
+    </svg>"""
+
+    power_perf_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+      <polygon points="9.5,1.5 3.5,8.8 7.8,8.8 6.5,14.5 12.5,7.2 8.2,7.2" fill="{stroke_color}" stroke="{stroke_color}" stroke-width="0.8" stroke-linejoin="miter"/>
+    </svg>"""
+
+    return {
+        "vol_on": render_svg_pixbuf(vol_on_svg),
+        "vol_mute": render_svg_pixbuf(vol_mute_svg),
+        "brightness": render_svg_pixbuf(bright_svg),
+        "mic_on": render_svg_pixbuf(mic_on_svg),
+        "mic_mute": render_svg_pixbuf(mic_mute_svg),
+        "caps_on": render_svg_pixbuf(caps_on_svg),
+        "caps_off": render_svg_pixbuf(caps_off_svg),
+        "num_on": render_svg_pixbuf(num_on_svg),
+        "num_off": render_svg_pixbuf(num_off_svg),
+        "touchpad_on": render_svg_pixbuf(touchpad_on_svg),
+        "touchpad_off": render_svg_pixbuf(touchpad_off_svg),
+        "airplane_on": render_svg_pixbuf(airplane_on_svg),
+        "airplane_off": render_svg_pixbuf(airplane_off_svg),
+        "power_auto": render_svg_pixbuf(power_auto_svg),
+        "power_saver": render_svg_pixbuf(power_saver_svg),
+        "power_balanced": render_svg_pixbuf(power_balanced_svg),
+        "power_performance": render_svg_pixbuf(power_perf_svg),
+    }
+
+
+def query_sysfs_led(kind: str):
+    """Check sysfs brightness for LED devices (capslock, numlock, micmute)."""
+    for p in glob.glob(f"/sys/class/leds/*{kind}*/brightness"):
+        try:
+            with open(p, "r") as f:
+                val = f.read().strip()
+                if val == "1":
+                    return True
+                elif val == "0":
+                    return False
+        except Exception:
+            pass
+    return None
+
+
+def read_keyboard_locks():
+    try:
+        devices = json.loads(subprocess.check_output(["hyprctl", "-j", "devices"], timeout=0.15))
+        keyboard = next(k for k in devices["keyboards"] if k["main"])
+        return {"capslock": keyboard.get("capsLock"), "numlock": keyboard.get("numLock")}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, StopIteration):
+        return {"capslock": None, "numlock": None}
+
+
+class OSDDaemon:
+    def __init__(self):
+        self.colors = get_theme_colors()
+        self.icons = {}
+        self.css_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            self.css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        # Window setup with GtkLayerShell
+        self.win = Gtk.Window()
+        self.win.set_title("HyprOSD")
+        self.win.set_resizable(False)
+        visual = self.win.get_screen().get_rgba_visual()
+        if visual is not None:
+            self.win.set_visual(visual)
+        # The desktop GTK theme paints all window.background widgets black.
+        # Override only this surface; individual cards still own their fill.
+        surface_css = Gtk.CssProvider()
+        surface_css.load_from_data(b"window { background: transparent; box-shadow: none; border: none; }")
+        self.win.get_style_context().add_provider(surface_css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        self.win.connect("realize", lambda win: win.input_shape_combine_region(cairo.Region()))
+        GtkLayerShell.init_for_window(self.win)
+        GtkLayerShell.set_namespace(self.win, "hypr-system-osd")
+        GtkLayerShell.set_layer(self.win, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_anchor(self.win, GtkLayerShell.Edge.TOP, False)
+        GtkLayerShell.set_anchor(self.win, GtkLayerShell.Edge.BOTTOM, True)
+        GtkLayerShell.set_anchor(self.win, GtkLayerShell.Edge.LEFT, False)
+        GtkLayerShell.set_anchor(self.win, GtkLayerShell.Edge.RIGHT, False)
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.BOTTOM, 50)
+        GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.NONE)
+
+        # SizeGroups to guarantee pixel-identical alignment across all rows
+        self.row_size_group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.BOTH)
+        self.icon_size_group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        self.bar_size_group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        self.label_size_group = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+
+        # Main vertical box for stacking
+        self.main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.main_box.set_valign(Gtk.Align.END)
+        self.win.add(self.main_box)
+
+        # --- Row 1: Volume Slider ---
+        self.vol_row, self.vol_icon, self.vol_segs, self.vol_label = self._create_slider_row()
+
+        # --- Row 2: Brightness Slider ---
+        self.bright_row, self.bright_icon, self.bright_segs, self.bright_label = self._create_slider_row()
+
+        # --- Row 3: Speaker Mute Toggle ---
+        self.speaker_row, self.speaker_icon, self.speaker_title, self.speaker_status = self._create_toggle_row("Speaker")
+
+        # --- Row 4: Microphone Mute Toggle ---
+        self.mic_row, self.mic_icon, self.mic_title, self.mic_status = self._create_toggle_row("Microphone")
+
+        # --- Row 5: Caps Lock Toggle ---
+        self.caps_row, self.caps_icon, self.caps_title, self.caps_status = self._create_toggle_row("Caps Lock")
+
+        # --- Row 6: Num Lock Toggle ---
+        self.num_row, self.num_icon, self.num_title, self.num_status = self._create_toggle_row("Num Lock")
+
+        # --- Row 7: Touchpad Toggle ---
+        self.touchpad_row, self.touchpad_icon, self.touchpad_title, self.touchpad_status = self._create_toggle_row("Touchpad")
+
+        # --- Row 8: Airplane Mode Toggle ---
+        self.airplane_row, self.airplane_icon, self.airplane_title, self.airplane_status = self._create_toggle_row("Airplane Mode")
+
+        # --- Row 9: Power Mode Indicator ---
+        self.power_row, self.power_icon, self.power_title, self.power_status = self._create_toggle_row("Power Mode")
+
+        # State & timers
+        self.vol_percent = 0
+        self.vol_muted = False
+        self.bright_percent = 0
+
+        self.revealers = {}
+        self.timers = {}
+        for row in (self.vol_row, self.bright_row, self.speaker_row, self.mic_row,
+                    self.caps_row, self.num_row, self.touchpad_row, self.airplane_row,
+                    self.power_row):
+            slide = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP)
+            fade = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.CROSSFADE)
+            # Keep the gap inside the slide so neighbours move continuously.
+            row.set_margin_top(6)
+            fade.add(row)
+            slide.add(fade)
+            self.main_box.pack_start(slide, False, False, 0)
+            fade.show_all()
+            slide.connect("notify::child-revealed", self._after_slide)
+            self.revealers[row] = slide
+
+        self.main_box.show()
+        self.apply_theme()
+
+        # Start listeners
+        self.start_socket_server()
+        self.start_led_monitor()
+
+    def _create_slider_row(self):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.get_style_context().add_class("osd-box")
+        self.row_size_group.add_widget(row)
+
+        icon_img = Gtk.Image()
+        icon_img.set_valign(Gtk.Align.CENTER)
+        row.pack_start(icon_img, False, False, 0)
+        self.icon_size_group.add_widget(icon_img)
+
+        seg_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        seg_box.set_valign(Gtk.Align.CENTER)
+        seg_box.set_size_request(178, -1)
+        segs = []
+        for _ in range(NUM_SEGMENTS):
+            seg = Gtk.Box()
+            seg.get_style_context().add_class("osd-seg")
+            seg.set_valign(Gtk.Align.CENTER)
+            seg_box.pack_start(seg, False, False, 0)
+            segs.append(seg)
+        row.pack_start(seg_box, False, False, 0)
+        self.bar_size_group.add_widget(seg_box)
+
+        lbl = Gtk.Label(label="0")
+        lbl.set_xalign(1.0)
+        lbl.set_valign(Gtk.Align.CENTER)
+        lbl.set_size_request(38, -1)
+        lbl.get_style_context().add_class("osd-label")
+        row.pack_start(lbl, False, False, 0)
+        self.label_size_group.add_widget(lbl)
+
+        return row, icon_img, segs, lbl
+
+    def _create_toggle_row(self, default_title: str):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.get_style_context().add_class("osd-box")
+        self.row_size_group.add_widget(row)
+
+        icon_img = Gtk.Image()
+        icon_img.set_valign(Gtk.Align.CENTER)
+        row.pack_start(icon_img, False, False, 0)
+        self.icon_size_group.add_widget(icon_img)
+
+        mid_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        mid_box.set_valign(Gtk.Align.CENTER)
+        mid_box.set_size_request(178, -1)
+        self.bar_size_group.add_widget(mid_box)
+
+        title_lbl = Gtk.Label(label=default_title)
+        title_lbl.set_xalign(0.0)
+        title_lbl.set_hexpand(True)
+        title_lbl.set_valign(Gtk.Align.CENTER)
+        title_lbl.get_style_context().add_class("osd-title")
+        mid_box.pack_start(title_lbl, True, True, 0)
+        row.pack_start(mid_box, True, True, 0)
+
+        status_lbl = Gtk.Label(label="OFF")
+        status_lbl.set_xalign(1.0)
+        status_lbl.set_valign(Gtk.Align.CENTER)
+        status_lbl.set_size_request(38, -1)
+        status_lbl.get_style_context().add_class("osd-status-off")
+        row.pack_start(status_lbl, False, False, 0)
+        self.label_size_group.add_widget(status_lbl)
+
+        return row, icon_img, title_lbl, status_lbl
+
+    def build_css(self):
+        c = self.colors
+        inactive_seg = compute_inactive_segment_color(c["bg"], c["ghost"])
+        return f"""
+* {{
+    border-radius: 0px;
+    font-family: 'JetBrainsMono Nerd Font', monospace;
+}}
+.osd-box {{
+    background-color: {c['bg']};
+    border: none;
+    padding: 6px 12px;
+}}
+.osd-seg {{
+    min-width: 7px;
+    min-height: 7px;
+    background-color: {inactive_seg};
+}}
+.osd-seg-active {{
+    background-color: {c['accent']};
+}}
+.osd-label {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {c['fg']};
+    min-width: 24px;
+}}
+.osd-title {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {c['fg']};
+    letter-spacing: 0.3px;
+}}
+.osd-status-on {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {c['accent']};
+}}
+.osd-status-off {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {c['muted']};
+}}
+.osd-status-muted {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {c['muted']};
+}}
+"""
+
+    def apply_theme(self):
+        self.colors = get_theme_colors()
+        css = self.build_css()
+        self.css_provider.load_from_data(css.encode('utf-8'))
+        self.icons = build_icon_pixbufs(self.colors["fg"], self.colors["muted"])
+
+    def _set_segments(self, segs, active_count: int):
+        for idx, seg in enumerate(segs):
+            ctx = seg.get_style_context()
+            if idx < active_count:
+                ctx.add_class("osd-seg-active")
+            else:
+                ctx.remove_class("osd-seg-active")
+
+    def _show_row(self, row, hold_ms=1500, *, instant=False):
+        slide = self.revealers[row]
+        fade = slide.get_child()
+        if row in self.timers:
+            GLib.source_remove(self.timers.pop(row))
+        if not slide.get_reveal_child():
+            slide.show()
+            # Keep a one-card surface until unmap. A collapsing last revealer
+            # otherwise requests zero height from the Wayland layer surface.
+            size = row.get_preferred_size()[1]
+            self.win.set_size_request(max(1, size.width), max(1, size.height))
+            self.win.show()
+            slide.set_transition_duration(0 if instant else 200)
+            fade.set_transition_duration(0 if instant else 150)
+            fade.set_reveal_child(True)
+            slide.set_reveal_child(True)
+        self.timers[row] = GLib.timeout_add(hold_ms, self._dismiss_row, row)
+
+    def _dismiss_row(self, row):
+        self.timers.pop(row, None)
+        slide = self.revealers[row]
+        fade = slide.get_child()
+        slide.set_transition_duration(170)
+        fade.set_transition_duration(135)
+        fade.set_reveal_child(False)
+        slide.set_reveal_child(False)
+        return GLib.SOURCE_REMOVE
+
+    def _after_slide(self, slide, _property):
+        if not slide.get_reveal_child() and not slide.get_child_revealed():
+            slide.hide()
+            if not any(item.get_visible() for item in self.revealers.values()):
+                self.win.hide()
+
+    # -------------------------------------------------------------
+    # 1. Volume Slider
+    # -------------------------------------------------------------
+    def update_volume(self, percent, is_muted):
+        percent = max(0, min(100, int(percent)))
+        is_muted = bool(int(is_muted))
+        self.vol_percent = percent
+        self.vol_muted = is_muted
+
+        if is_muted or percent == 0:
+            self.vol_icon.set_from_pixbuf(self.icons["vol_mute"])
+            self.vol_label.set_text("0")
+            self._set_segments(self.vol_segs, 0)
+        else:
+            self.vol_icon.set_from_pixbuf(self.icons["vol_on"])
+            self.vol_label.set_text(str(percent))
+            n_active = max(1, min(NUM_SEGMENTS, int(round(percent / 5.0))))
+            self._set_segments(self.vol_segs, n_active)
+
+        self._show_row(self.vol_row)
+
+    # -------------------------------------------------------------
+    # 2. Brightness Slider
+    # -------------------------------------------------------------
+    def update_brightness(self, percent):
+        percent = max(0, min(100, int(percent)))
+        self.bright_percent = percent
+
+        self.bright_icon.set_from_pixbuf(self.icons["brightness"])
+        self.bright_label.set_text(str(percent))
+        n_active = 0 if percent == 0 else max(1, min(NUM_SEGMENTS, int(round(percent / 5.0))))
+        self._set_segments(self.bright_segs, n_active)
+
+        self._show_row(self.bright_row)
+
+    # -------------------------------------------------------------
+    # 3. Speaker Mute Toggle
+    # -------------------------------------------------------------
+    def update_speaker_mute(self, is_muted, percent=None):
+        is_muted = bool(int(is_muted))
+        ctx = self.speaker_status.get_style_context()
+        ctx.remove_class("osd-status-off")
+        if is_muted:
+            self.speaker_icon.set_from_pixbuf(self.icons["vol_mute"])
+            self.speaker_status.set_text("MUTED")
+            ctx.remove_class("osd-status-on")
+            ctx.add_class("osd-status-muted")
+        else:
+            self.speaker_icon.set_from_pixbuf(self.icons["vol_on"])
+            status_text = f"{percent}%" if percent and str(percent).isdigit() and int(percent) > 0 else "ON"
+            self.speaker_status.set_text(status_text)
+            ctx.remove_class("osd-status-muted")
+            ctx.add_class("osd-status-on")
+
+        self._show_row(self.speaker_row, instant=True)
+
+    # -------------------------------------------------------------
+    # 4. Microphone Mute Toggle
+    # -------------------------------------------------------------
+    def update_mic_mute(self, is_muted=None):
+        if is_muted is None:
+            led = query_sysfs_led("micmute")
+            if led is not None:
+                is_muted = led
+            else:
+                try:
+                    out = subprocess.check_output(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"], text=True)
+                    is_muted = "[MUTED]" in out
+                except Exception:
+                    is_muted = False
+        else:
+            is_muted = bool(int(is_muted))
+
+        ctx = self.mic_status.get_style_context()
+        ctx.remove_class("osd-status-off")
+        if is_muted:
+            self.mic_icon.set_from_pixbuf(self.icons["mic_mute"])
+            self.mic_status.set_text("MUTED")
+            ctx.remove_class("osd-status-on")
+            ctx.add_class("osd-status-muted")
+        else:
+            self.mic_icon.set_from_pixbuf(self.icons["mic_on"])
+            self.mic_status.set_text("ON")
+            ctx.remove_class("osd-status-muted")
+            ctx.add_class("osd-status-on")
+
+        self._show_row(self.mic_row, instant=True)
+
+    # -------------------------------------------------------------
+    # 5. Caps Lock Toggle
+    # -------------------------------------------------------------
+    def update_capslock(self, state=None):
+        if state is None:
+            state = read_keyboard_locks()["capslock"]
+            if state is None:
+                return
+        else:
+            state = bool(int(state))
+
+        ctx = self.caps_status.get_style_context()
+        if state:
+            self.caps_icon.set_from_pixbuf(self.icons["caps_on"])
+            self.caps_status.set_text("ON")
+            ctx.remove_class("osd-status-off")
+            ctx.add_class("osd-status-on")
+        else:
+            self.caps_icon.set_from_pixbuf(self.icons["caps_off"])
+            self.caps_status.set_text("OFF")
+            ctx.remove_class("osd-status-on")
+            ctx.add_class("osd-status-off")
+
+        self._show_row(self.caps_row, instant=True)
+
+    # -------------------------------------------------------------
+    # 6. Num Lock Toggle
+    # -------------------------------------------------------------
+    def update_numlock(self, state=None):
+        if state is None:
+            state = read_keyboard_locks()["numlock"]
+            if state is None:
+                return
+        else:
+            state = bool(int(state))
+
+        ctx = self.num_status.get_style_context()
+        if state:
+            self.num_icon.set_from_pixbuf(self.icons["num_on"])
+            self.num_status.set_text("ON")
+            ctx.remove_class("osd-status-off")
+            ctx.add_class("osd-status-on")
+        else:
+            self.num_icon.set_from_pixbuf(self.icons["num_off"])
+            self.num_status.set_text("OFF")
+            ctx.remove_class("osd-status-on")
+            ctx.add_class("osd-status-off")
+
+        self._show_row(self.num_row, instant=True)
+
+    # -------------------------------------------------------------
+    # 7. Touchpad Toggle
+    # -------------------------------------------------------------
+    def update_touchpad(self, state=None):
+        if state is None:
+            try:
+                with open("/tmp/hypr-touchpad.state", "r", encoding="utf-8") as f:
+                    state = f.read().strip() != "0"
+            except Exception:
+                state = True
+        else:
+            state = bool(int(state))
+
+        ctx = self.touchpad_status.get_style_context()
+        if state:
+            self.touchpad_icon.set_from_pixbuf(self.icons["touchpad_on"])
+            self.touchpad_status.set_text("ON")
+            ctx.remove_class("osd-status-off")
+            ctx.add_class("osd-status-on")
+        else:
+            self.touchpad_icon.set_from_pixbuf(self.icons["touchpad_off"])
+            self.touchpad_status.set_text("OFF")
+            ctx.remove_class("osd-status-on")
+            ctx.add_class("osd-status-off")
+
+        self._show_row(self.touchpad_row, instant=True)
+
+    # -------------------------------------------------------------
+    # 8. Airplane Mode Toggle
+    # -------------------------------------------------------------
+    def update_airplane(self, state=None):
+        if state is None:
+            state = False
+            try:
+                state_file = Path.home() / ".config/hypr/control-center-state.json"
+                if state_file.exists():
+                    data = json.loads(state_file.read_text(encoding="utf-8"))
+                    state = bool(data.get("airplane", {}).get("enabled", False))
+            except Exception:
+                pass
+        else:
+            state = bool(int(state))
+
+        ctx = self.airplane_status.get_style_context()
+        if state:
+            self.airplane_icon.set_from_pixbuf(self.icons["airplane_on"])
+            self.airplane_status.set_text("ON")
+            ctx.remove_class("osd-status-off")
+            ctx.add_class("osd-status-on")
+        else:
+            self.airplane_icon.set_from_pixbuf(self.icons["airplane_off"])
+            self.airplane_status.set_text("OFF")
+            ctx.remove_class("osd-status-on")
+            ctx.add_class("osd-status-off")
+
+        self._show_row(self.airplane_row, instant=True)
+
+    # -------------------------------------------------------------
+    # 9. Power Mode Indicator
+    # -------------------------------------------------------------
+    def update_powermode(self, mode=None):
+        mode_key = (mode or "auto").strip().lower()
+        mode_meta = {
+            "auto": ("Auto", "power_auto"),
+            "powersave": ("Power Saver", "power_saver"),
+            "saver": ("Power Saver", "power_saver"),
+            "balanced": ("Balanced", "power_balanced"),
+            "performance": ("Performance", "power_performance"),
+            "perf": ("Performance", "power_performance"),
+        }
+        label, icon_key = mode_meta.get(mode_key, ("Auto", "power_auto"))
+        self.power_icon.set_from_pixbuf(self.icons[icon_key])
+        self.power_title.set_text(label)
+        self.power_status.set_text("POWER")
+        ctx = self.power_status.get_style_context()
+        ctx.remove_class("osd-status-off")
+        ctx.remove_class("osd-status-muted")
+        ctx.add_class("osd-status-on")
+
+        self._show_row(self.power_row, hold_ms=1600, instant=True)
+
+    # -------------------------------------------------------------
+    # Keyboard lock events
+    # -------------------------------------------------------------
+    def start_led_monitor(self):
+        self.lock_states = read_keyboard_locks()
+        self._connect_lock_events()
+
+    def _apply_lock_event(self, line):
+        event, _, state = line.partition(b":")
+        key = {b"custom>>osd-caps_lock": "capslock", b"custom>>osd-num_lock": "numlock"}.get(event)
+        if key is None or state not in (b"0", b"1"):
+            return
+        enabled = state == b"1"
+        if enabled != self.lock_states.get(key):
+            self.lock_states[key] = enabled
+            if key == "capslock":
+                self.update_capslock(enabled)
+            else:
+                self.update_numlock(enabled)
+
+    def _connect_lock_events(self):
+        path = Path(os.environ["XDG_RUNTIME_DIR"]) / "hypr" / os.environ["HYPRLAND_INSTANCE_SIGNATURE"] / ".socket2.sock"
+        events = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            events.connect(str(path))
+        except OSError:
+            events.close()
+            GLib.timeout_add_seconds(1, self._connect_lock_events)
+            return GLib.SOURCE_REMOVE
+
+        pending = b""
+
+        def on_event(_fd, condition):
+            nonlocal pending
+            try:
+                data = events.recv(8192)
+            except OSError:
+                data = b""
+            if not data:
+                events.close()
+                GLib.timeout_add_seconds(1, self._connect_lock_events)
+                return GLib.SOURCE_REMOVE
+            lines = (pending + data).split(b"\n")
+            pending = lines.pop()
+            for line in lines:
+                self._apply_lock_event(line)
+            return GLib.SOURCE_CONTINUE
+
+        GLib.io_add_watch(events.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_event)
+        return GLib.SOURCE_REMOVE
+
+    # -------------------------------------------------------------
+    # UNIX Domain Socket Server
+    # -------------------------------------------------------------
+    def start_socket_server(self):
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except OSError:
+                pass
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(SOCK_PATH)
+        server.listen(10)
+        os.chmod(SOCK_PATH, 0o700)
+
+        def on_readable(source, condition):
+            try:
+                conn, _ = server.accept()
+                raw = conn.recv(1024).decode('utf-8').strip()
+                conn.close()
+
+                if not raw:
+                    return True
+
+                parts = raw.split()
+                cmd = parts[0].lower()
+
+                if cmd == "volume" and len(parts) >= 3:
+                    self.update_volume(parts[1], parts[2])
+                elif cmd == "brightness" and len(parts) >= 2:
+                    self.update_brightness(parts[1])
+                elif cmd in ("speaker-mute", "speakermute", "mute"):
+                    is_muted = parts[1] if len(parts) >= 2 else "1"
+                    pct = parts[2] if len(parts) >= 3 else None
+                    self.update_speaker_mute(is_muted, pct)
+                elif cmd in ("mic-mute", "micmute", "mic"):
+                    is_muted = parts[1] if len(parts) >= 2 else None
+                    self.update_mic_mute(is_muted)
+                elif cmd in ("capslock", "caps"):
+                    st = parts[1] if len(parts) >= 2 else None
+                    self.update_capslock(st)
+                elif cmd in ("numlock", "num"):
+                    st = parts[1] if len(parts) >= 2 else None
+                    self.update_numlock(st)
+                elif cmd in ("touchpad", "touchpad-toggle"):
+                    st = parts[1] if len(parts) >= 2 else None
+                    self.update_touchpad(st)
+                elif cmd in ("airplane", "airplane-mode", "rfkill"):
+                    st = parts[1] if len(parts) >= 2 else None
+                    self.update_airplane(st)
+                elif cmd in ("powermode", "power-mode", "power"):
+                    mode = parts[1] if len(parts) >= 2 else "auto"
+                    self.update_powermode(mode)
+                elif cmd == "reload-theme":
+                    self.apply_theme()
+                elif cmd == "quit":
+                    Gtk.main_quit()
+            except Exception:
+                pass
+            return True
+
+        GLib.io_add_watch(server.fileno(), GLib.IOCondition.IN, on_readable)
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    app = OSDDaemon()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

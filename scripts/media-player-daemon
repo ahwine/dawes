@@ -1,0 +1,1624 @@
+#!/usr/bin/env python3
+"""Pre-warmed GTK4 Media Player widget and animated Layer-Shell top-bar pill."""
+
+import ctypes
+ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+
+import html
+import json
+import math
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import cairo
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk4LayerShell, Pango
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mpris_music as mm
+
+SOCK_PATH = "/tmp/hypr-media-player.sock"
+BAR_SOCK_PATH = "/tmp/hypr-media-bar.sock"
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+
+SLIDE_DURATION = 1.05  # Slow, deliberate slide & spin tempo (seconds)
+BAR_MAX_SURFACE_W = 580
+BAR_HEIGHT = 30
+
+OTHER_MODAL_SOCKS = (
+    "/tmp/hypr-control-center.sock",
+    "/tmp/hypr-notification-center.sock",
+    "/tmp/hypr-power-menu.sock",
+    "/tmp/hypr-waypaper.sock",
+    "/tmp/hypr-emoji-picker.sock",
+    "/tmp/hypr-display-osd.sock",
+)
+
+
+def close_other_modals() -> None:
+    def _worker():
+        for sp in OTHER_MODAL_SOCKS:
+            if not os.path.exists(sp):
+                continue
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.08)
+                    s.connect(sp)
+                    s.sendall(b"hide\n")
+            except OSError:
+                pass
+        try:
+            subprocess.Popen(["/usr/bin/zunder", "hide"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def svg_pixbuf(svg_str: str) -> GdkPixbuf.Pixbuf:
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg_str.encode("utf-8"))
+    loader.close()
+    return loader.get_pixbuf()
+
+
+def svg_texture(svg_str: str) -> Gdk.Texture:
+    return Gdk.Texture.new_for_pixbuf(svg_pixbuf(svg_str))
+
+
+def make_svg_image(texture: Gdk.Texture, size: int) -> Gtk.Image:
+    img = Gtk.Image.new_from_paintable(texture)
+    img.set_pixel_size(size)
+    return img
+
+
+def set_accessible_label(widget: Gtk.Widget, label: str) -> None:
+    widget.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, label)])
+
+
+def compute_bar_anchor_x() -> int:
+    anchor_x = 166
+    try:
+        ws_out = subprocess.check_output(["hyprctl", "-j", "workspaces"], text=True, timeout=0.5)
+        ws_ids = [int(w.get("id", 0)) for w in json.loads(ws_out) if 1 <= int(w.get("id", 0)) <= 9]
+        max_ws = max([5] + ws_ids)
+        anchor_x = 6 + max_ws * 32
+    except Exception:
+        pass
+    return anchor_x
+
+
+def icon_svg(kind: str, color: str, size: int = 16) -> str:
+    if kind == "note":
+        body = '<rect x="14" y="4" width="3" height="13"/><rect x="17" y="4" width="4" height="4"/><rect x="8" y="14" width="6" height="6"/>'
+        extra = f'fill="{color}"'
+    elif kind == "prev":
+        body = '<rect x="5" y="5" width="2" height="14"/><path d="M19 5v14L8 12z"/>'
+        extra = f'fill="{color}"'
+    elif kind == "pause":
+        body = '<rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/>'
+        extra = f'fill="{color}"'
+    elif kind == "play":
+        body = '<path d="M7 5v14l11-7z"/>'
+        extra = f'fill="{color}"'
+    elif kind == "next":
+        body = '<rect x="17" y="5" width="2" height="14"/><path d="M5 5v14l11-7z"/>'
+        extra = f'fill="{color}"'
+    elif kind == "repeat":
+        body = '<path d="M4 11V7h14M15 4l3 3-3 3M20 13v4H6M9 20l-3-3 3-3"/>'
+        extra = f'fill="none" stroke="{color}" stroke-width="2" stroke-linejoin="miter" stroke-linecap="square"'
+    elif kind == "repeat_one":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<path d="M3.5 10V5.5h14.5M15.2 2.8l3.2 2.7-3.2 2.7M20.5 14v4.5H6M8.8 21.2l-3.2-2.7 3.2-2.7" '
+            f'fill="none" stroke="{color}" stroke-width="1.9" stroke-linejoin="miter" stroke-linecap="square"/>'
+            f'<path d="M10.2 10.6L12.0 9.0h1.4v5.7h1.4v1.3h-4.4v-1.3h1.5v-3.8l-1.7 1.1z" fill="{color}"/>'
+            f'</svg>'
+        )
+    else:  # shuffle
+        body = '<path d="M3 7h5l8 10h5M3 17h5l2-3M14 10l2-3h5M18 4l3 3-3 3M18 14l3 3-3 3"/>'
+        extra = f'fill="none" stroke="{color}" stroke-width="2" stroke-linejoin="miter" stroke-linecap="square"'
+    return f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24" {extra}>{body}</svg>'
+
+
+class RotatingLogoCell(Gtk.DrawingArea):
+    """34x29 top-bar platform icon cell with crisp 3x supersampled Cairo rotation and hover/open state."""
+
+    def __init__(self, on_click):
+        super().__init__()
+        self._on_click = on_click
+        self._slug = "generic"
+        self._angle = 0.0
+        self._hovered = False
+        self._pressed = False
+        self._panel_open = False
+        self._surfaces: dict[tuple[str, str], cairo.ImageSurface] = {}
+
+        self.set_size_request(34, 29)
+        self.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(self, "Open media player")
+        self.set_draw_func(self._draw)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_enter)
+        motion.connect("leave", self._on_leave)
+        self.add_controller(motion)
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", self._on_press)
+        click.connect("released", self._on_release)
+        click.connect("cancel", self._on_cancel)
+        self.add_controller(click)
+
+    def set_platform(self, slug: str) -> None:
+        slug = slug or "generic"
+        if slug != self._slug:
+            self._slug = slug
+            self.queue_draw()
+
+    def set_angle(self, radians: float) -> None:
+        if abs(radians - self._angle) > 1e-4:
+            self._angle = radians
+            self.queue_draw()
+
+    def set_panel_open(self, is_open: bool) -> None:
+        if is_open != self._panel_open:
+            self._panel_open = is_open
+            self.queue_draw()
+
+    def _on_enter(self, *_):
+        self._hovered = True
+        self.queue_draw()
+
+    def _on_leave(self, *_):
+        self._hovered = False
+        self._pressed = False
+        self.queue_draw()
+
+    def _on_press(self, *_):
+        self._pressed = True
+        self.queue_draw()
+
+    def _on_release(self, gesture, n_press, x, y):
+        was_pressed = self._pressed
+        self._pressed = False
+        self.queue_draw()
+        if was_pressed and 0 <= x <= self.get_width() and 0 <= y <= self.get_height():
+            self._on_click()
+
+    def _on_cancel(self, *_):
+        self._pressed = False
+        self.queue_draw()
+
+    def _get_surface(self, slug: str, color: str) -> cairo.ImageSurface:
+        key = (slug, color)
+        surf = self._surfaces.get(key)
+        if surf is None:
+            pb = svg_pixbuf(mm.make_platform_svg(slug, color, 42))
+            surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 42, 42)
+            ctx = cairo.Context(surf)
+            Gdk.cairo_set_source_pixbuf(ctx, pb, 0, 0)
+            ctx.paint()
+            self._surfaces[key] = surf
+        return surf
+
+    def _draw(self, area, cr, width, height):
+        lit = self._hovered or self._pressed or self._panel_open
+        if lit:
+            cr.set_source_rgb(242 / 255.0, 242 / 255.0, 242 / 255.0)
+            icon_col = "#000000"
+        else:
+            cr.set_source_rgb(0.0, 0.0, 0.0)
+            icon_col = "#cfcfcf"
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        surf = self._get_surface(self._slug, icon_col)
+        cr.save()
+        cr.translate(width / 2.0, height / 2.0)
+        if abs(self._angle) > 1e-4:
+            cr.rotate(self._angle)
+        cr.scale(14.0 / 42.0, 14.0 / 42.0)
+        cr.set_source_surface(surf, -21.0, -21.0)
+        cr.paint()
+        cr.restore()
+
+
+class BarIconBtn(Gtk.Button):
+    """34x29 bar button switching crisp light/dark SVG icon via native GTK4 state flags."""
+
+    def __init__(self, light_tex: Gdk.Texture, dark_tex: Gdk.Texture, tooltip: str, a11y: str, cb):
+        super().__init__()
+        self._light_tex = light_tex
+        self._dark_tex = dark_tex
+        self.set_size_request(34, 29)
+        self.set_css_classes(["bar-ctrl-btn"])
+        self.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        self.set_tooltip_text(tooltip)
+        set_accessible_label(self, a11y)
+
+        self.img = make_svg_image(light_tex, 14)
+        self.img.set_halign(Gtk.Align.CENTER)
+        self.img.set_valign(Gtk.Align.CENTER)
+        self.set_child(self.img)
+        self.connect("clicked", lambda _b: cb())
+        self.connect("state-flags-changed", self._on_state_flags)
+
+    def set_icons(self, light_tex: Gdk.Texture, dark_tex: Gdk.Texture, tooltip: str, a11y: str) -> None:
+        self._light_tex = light_tex
+        self._dark_tex = dark_tex
+        self.set_tooltip_text(tooltip)
+        set_accessible_label(self, a11y)
+        self._sync_icon()
+
+    def _sync_icon(self) -> None:
+        flags = self.get_state_flags()
+        lit = bool(flags & (Gtk.StateFlags.PRELIGHT | Gtk.StateFlags.ACTIVE))
+        self.img.set_from_paintable(self._dark_tex if lit else self._light_tex)
+
+    def _on_state_flags(self, *_):
+        self._sync_icon()
+
+
+class MediaBarWindow(Gtk.Window):
+    """Layer-Shell top-bar media pill with slow slide-right/slide-left and spinning platform logo."""
+
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.app = app
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_default_size(BAR_MAX_SURFACE_W, BAR_HEIGHT)
+        self.set_size_request(BAR_MAX_SURFACE_W, BAR_HEIGHT)
+        self.set_css_classes(["media-bar-win"])
+
+        Gtk4LayerShell.init_for_window(self)
+        Gtk4LayerShell.set_namespace(self, "hypr-media-bar")
+        Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.TOP)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.LEFT, True)
+        Gtk4LayerShell.set_exclusive_zone(self, -1)
+        Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.NONE)
+        self._anchor_x = compute_bar_anchor_x()
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.TOP, 0)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.LEFT, self._anchor_x)
+
+        self._bar_tex = {
+            "prev_l": svg_texture(icon_svg("prev", "#cfcfcf", 14)),
+            "prev_d": svg_texture(icon_svg("prev", "#000000", 14)),
+            "pause_l": svg_texture(icon_svg("pause", "#cfcfcf", 14)),
+            "pause_d": svg_texture(icon_svg("pause", "#000000", 14)),
+            "play_l": svg_texture(icon_svg("play", "#cfcfcf", 14)),
+            "play_d": svg_texture(icon_svg("play", "#000000", 14)),
+            "next_l": svg_texture(icon_svg("next", "#cfcfcf", 14)),
+            "next_d": svg_texture(icon_svg("next", "#000000", 14)),
+        }
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        outer.set_halign(Gtk.Align.START)
+        outer.set_valign(Gtk.Align.START)
+        self.set_child(outer)
+
+        # Clip 1: [1px left border + 34px rotating platform logo + 1px divider] = 36px x 30px
+        self.icon_clip = Gtk.Fixed()
+        self.icon_clip.set_overflow(Gtk.Overflow.HIDDEN)
+        self.icon_clip.set_halign(Gtk.Align.START)
+        self.icon_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.icon_inner.set_css_classes(["bar-icon-shell"])
+        self.icon_inner.set_size_request(36, 30)
+        self.logo_cell = RotatingLogoCell(self._on_toggle_panel)
+        self.icon_inner.append(self.logo_cell)
+        self.icon_clip.put(self.icon_inner, 0, 0)
+        outer.append(self.icon_clip)
+
+        # Clip 2: Sliding drawer [Info | Prev | Play | Next]
+        self.drawer_clip = Gtk.Fixed()
+        self.drawer_clip.set_overflow(Gtk.Overflow.HIDDEN)
+        self.drawer_clip.set_halign(Gtk.Align.START)
+
+        self.drawer_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.drawer_inner.set_css_classes(["bar-drawer-shell"])
+        self.drawer_inner.set_halign(Gtk.Align.START)
+
+        self.btn_info = Gtk.Button()
+        self.btn_info.set_css_classes(["bar-info-btn"])
+        self.btn_info.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(self.btn_info, "Track details, open media player")
+        self.btn_info.connect("clicked", lambda _b: self._on_toggle_panel())
+        self.lbl_info = Gtk.Label(xalign=0)
+        self.lbl_info.set_use_markup(True)
+        self.lbl_info.set_single_line_mode(True)
+        self.btn_info.set_child(self.lbl_info)
+
+        self.btn_prev = BarIconBtn(
+            self._bar_tex["prev_l"], self._bar_tex["prev_d"], "Previous", "Previous track",
+            lambda: self.app.player_action("Previous")
+        )
+        self.btn_play = BarIconBtn(
+            self._bar_tex["play_l"], self._bar_tex["play_d"], "Play", "Play or pause",
+            lambda: self.app.player_action("PlayPause")
+        )
+        self.btn_next = BarIconBtn(
+            self._bar_tex["next_l"], self._bar_tex["next_d"], "Next", "Next track",
+            lambda: self.app.player_action("Next")
+        )
+
+        self.drawer_inner.append(self.btn_info)
+        self.drawer_inner.append(self.btn_prev)
+        self.drawer_inner.append(self.btn_play)
+        self.drawer_inner.append(self.btn_next)
+        self.drawer_clip.put(self.drawer_inner, 0, 0)
+        outer.append(self.drawer_clip)
+
+        self._progress = 0.0
+        self._target = 0.0
+        self._anim_start_prog = 0.0
+        self._anim_start_ts = 0.0
+        self._anim_dir = 0
+        self._tick_cb_id = 0
+        self._drawer_full_w = 240
+        self._last_visible_w = -1
+        self._last_waybar_pid = self._get_waybar_pid()
+        self._active_platform = ""
+
+        self.connect("realize", lambda *_: self._apply_progress(self._progress, 0.0))
+
+    def _get_waybar_pid(self) -> str:
+        try:
+            return subprocess.check_output(["pgrep", "-xo", "waybar"], text=True, timeout=0.3).strip()
+        except Exception:
+            return ""
+
+    def ensure_above_waybar(self) -> None:
+        pid = self._get_waybar_pid()
+        if pid and pid != self._last_waybar_pid:
+            self._last_waybar_pid = pid
+            if self.get_visible():
+                self.set_visible(False)
+                self.set_visible(True)
+                self._last_visible_w = -1
+                self._apply_progress(self._progress, 0.0)
+
+    def sync_anchor_x(self) -> bool:
+        new_x = compute_bar_anchor_x()
+        if new_x != self._anchor_x:
+            self._anchor_x = new_x
+            Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.LEFT, self._anchor_x)
+        return False
+
+    def _on_toggle_panel(self) -> None:
+        now = time.monotonic()
+        if (now - self.app._last_toggle_ts) < 0.12:
+            return
+        self.app._last_toggle_ts = now
+        if self.app.window.get_visible():
+            self.app.window.hide_panel()
+        elif (now - self.app.window._auto_hidden_at) >= 0.22:
+            self.app.window.show_panel()
+
+    def set_panel_open(self, is_open: bool) -> None:
+        self.logo_cell.set_panel_open(is_open)
+        if is_open:
+            self.btn_info.set_css_classes(["bar-info-btn", "open"])
+        else:
+            self.btn_info.set_css_classes(["bar-info-btn"])
+
+    def _measure_drawer_width(self) -> int:
+        min_d, nat_d, _, _ = self.drawer_inner.measure(Gtk.Orientation.HORIZONTAL, -1)
+        return max(140, int(min_d), int(nat_d))
+
+    def update_from_track(self, info: dict | None, pos_sec: float, markup: str, tooltip: str) -> None:
+        if info is None:
+            if self._target > 0.0 or self._progress > 0.0:
+                self._start_animation(0.0)
+            return
+
+        plat = info.get("platform", "generic")
+        self.logo_cell.set_platform(plat)
+        self.logo_cell.set_tooltip_text(f"{info['source']} - Open Player")
+        self.lbl_info.set_markup(markup)
+        self.btn_info.set_tooltip_markup(tooltip)
+
+        playing = info["status"] == "Playing"
+        if playing:
+            self.btn_play.set_icons(self._bar_tex["pause_l"], self._bar_tex["pause_d"], "Pause", "Pause track")
+        else:
+            self.btn_play.set_icons(self._bar_tex["play_l"], self._bar_tex["play_d"], "Play", "Play track")
+
+        self._drawer_full_w = self._measure_drawer_width()
+        self.ensure_above_waybar()
+
+        if not self.get_visible():
+            self._progress = 0.0
+            self._apply_progress(0.0, 0.0)
+            self.set_visible(True)
+
+        if self._target < 1.0:
+            self._active_platform = plat
+            self._start_animation(1.0)
+        elif self._anim_dir == 0:
+            if plat != self._active_platform:
+                self._active_platform = plat
+            self._apply_progress(1.0, 0.0)
+
+    def _start_animation(self, target: float) -> None:
+        self._target = target
+        self._anim_start_prog = self._progress
+        self._anim_start_ts = time.monotonic()
+        self._anim_dir = 1 if target > self._progress else -1
+        if not self._tick_cb_id:
+            self._tick_cb_id = self.add_tick_callback(self._on_frame_tick)
+
+    def _on_frame_tick(self, widget, frame_clock) -> bool:
+        now = time.monotonic()
+        span = abs(self._target - self._anim_start_prog)
+        dur = max(0.25, SLIDE_DURATION * max(0.35, span))
+        raw_t = min(1.0, max(0.0, (now - self._anim_start_ts) / dur))
+
+        if self._anim_dir > 0:
+            eased = 1.0 - (1.0 - raw_t) ** 3
+            prog = self._anim_start_prog + (self._target - self._anim_start_prog) * eased
+            angle = eased * (2.0 * math.pi) if raw_t < 1.0 else 0.0
+        else:
+            eased = raw_t * raw_t * (3.0 - 2.0 * raw_t)
+            prog = self._anim_start_prog + (self._target - self._anim_start_prog) * eased
+            angle = -eased * (2.0 * math.pi) if raw_t < 1.0 else 0.0
+
+        self._progress = prog
+        self._apply_progress(prog, angle)
+
+        if raw_t >= 1.0:
+            self._progress = self._target
+            self._anim_dir = 0
+            self._tick_cb_id = 0
+            self._apply_progress(self._target, 0.0)
+            if self._target <= 0.0:
+                self.set_visible(False)
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def _apply_progress(self, prog: float, angle: float) -> None:
+        prog = max(0.0, min(1.0, prog))
+        min_d, nat_d, _, _ = self.drawer_inner.measure(Gtk.Orientation.HORIZONTAL, -1)
+        full_dw = max(1, int(min_d), int(nat_d))
+        self._drawer_full_w = full_dw
+
+        if prog <= 0.001:
+            icon_w = 0
+            drawer_w = 0
+        else:
+            icon_frac = min(1.0, prog / 0.16)
+            drawer_frac = max(0.0, min(1.0, (prog - 0.12) / 0.88))
+            icon_w = int(round(36 * icon_frac))
+            drawer_w = int(round(full_dw * drawer_frac))
+
+        self.icon_clip.set_visible(icon_w > 0)
+        if icon_w > 0:
+            self.icon_clip.set_size_request(icon_w, 30)
+            self.icon_clip.move(self.icon_inner, icon_w - 36, 0)
+
+        self.drawer_clip.set_visible(drawer_w > 0)
+        if drawer_w > 0:
+            self.drawer_clip.set_size_request(drawer_w, 30)
+            self.drawer_clip.move(self.drawer_inner, drawer_w - full_dw, 0)
+
+        self.logo_cell.set_angle(angle)
+
+        vis_w = icon_w + drawer_w
+        if vis_w != self._last_visible_w:
+            self._last_visible_w = vis_w
+            surf = self.get_surface()
+            if surf is not None:
+                if vis_w <= 0:
+                    surf.set_input_region(cairo.Region())
+                else:
+                    surf.set_input_region(cairo.Region(cairo.RectangleInt(0, 0, vis_w, BAR_HEIGHT)))
+
+
+class SeekBar(Gtk.DrawingArea):
+    """Sharp monochrome progress slider matching SVG spec (6px track, 6x14px thumb, keyboard focus)."""
+
+    def __init__(self, on_seek):
+        super().__init__()
+        self._on_seek = on_seek
+        self._fraction = 0.0
+        self._seekable = False
+        self._dragging = False
+        self.set_size_request(266, 14)
+        self.set_focusable(True)
+        self.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(self, "Track progress slider")
+        self.set_draw_func(self._draw)
+        self.connect("notify::has-focus", lambda *_: self.queue_draw())
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", self._on_press)
+        self.add_controller(click)
+
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._on_drag_begin)
+        drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
+        self.add_controller(drag)
+
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key)
+
+    def set_progress(self, fraction: float, seekable: bool) -> None:
+        if self._dragging:
+            return
+        self._fraction = max(0.0, min(1.0, fraction))
+        self._seekable = seekable
+        set_accessible_label(self, f"Track progress {int(round(self._fraction * 100))}%")
+        self.queue_draw()
+
+    def _ratio_from_x(self, x: float) -> float:
+        w = max(1.0, float(self.get_width()))
+        return max(0.0, min(1.0, x / w))
+
+    def _on_key_pressed(self, ctrl, keyval, keycode, state):
+        if not self._seekable:
+            return False
+        step = 0.05
+        if keyval == Gdk.KEY_Right:
+            self._fraction = min(1.0, self._fraction + step)
+        elif keyval == Gdk.KEY_Left:
+            self._fraction = max(0.0, self._fraction - step)
+        elif keyval == Gdk.KEY_Home:
+            self._fraction = 0.0
+        elif keyval == Gdk.KEY_End:
+            self._fraction = 1.0
+        else:
+            return False
+        self.queue_draw()
+        self._on_seek(self._fraction)
+        return True
+
+    def _on_press(self, gesture, n_press, x, y):
+        if not self._seekable:
+            return
+        self.grab_focus()
+        self._fraction = self._ratio_from_x(x)
+        self.queue_draw()
+        self._on_seek(self._fraction)
+
+    def _on_drag_begin(self, gesture, start_x, start_y):
+        if not self._seekable:
+            return
+        self._dragging = True
+        self._drag_start_x = start_x
+        self._fraction = self._ratio_from_x(start_x)
+        self.queue_draw()
+
+    def _on_drag_update(self, gesture, offset_x, offset_y):
+        if not self._dragging:
+            return
+        self._fraction = self._ratio_from_x(self._drag_start_x + offset_x)
+        self.queue_draw()
+
+    def _on_drag_end(self, gesture, offset_x, offset_y):
+        if not self._dragging:
+            return
+        self._dragging = False
+        self._fraction = self._ratio_from_x(self._drag_start_x + offset_x)
+        self.queue_draw()
+        self._on_seek(self._fraction)
+
+    def _draw(self, area, cr, width, height):
+        track_y = (height - 6.0) / 2.0
+        cr.set_source_rgb(36 / 255.0, 36 / 255.0, 36 / 255.0)
+        cr.rectangle(0, track_y, width, 6.0)
+        cr.fill()
+
+        fill_w = width * self._fraction
+        cr.set_source_rgb(242 / 255.0, 242 / 255.0, 242 / 255.0)
+        if fill_w > 0:
+            cr.rectangle(0, track_y, fill_w, 6.0)
+            cr.fill()
+
+        thumb_x = max(0.0, min(width - 6.0, fill_w - 3.0))
+        cr.rectangle(thumb_x, 0.0, 6.0, float(height))
+        cr.fill()
+
+        if self.has_focus():
+            cr.set_source_rgb(1.0, 1.0, 1.0)
+            cr.set_line_width(1.5)
+            cr.rectangle(0.75, 0.75, width - 1.5, height - 1.5)
+            cr.stroke()
+
+
+class MediaPlayerWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.app = app
+        self.set_title("Media Player")
+        self.set_default_size(300, 500)
+        self.set_size_request(300, 500)
+        self.set_resizable(False)
+        self.set_css_classes(["media-popup-win"])
+        self.connect("close-request", self._on_close_request)
+
+        self._shown_at = 0.0
+        self._became_active_at = 0.0
+        self._auto_hidden_at = 0.0
+        self._was_active = False
+        self.connect("notify::is-active", self._on_active_notify)
+
+        self._textures = {
+            "note_art": svg_texture(icon_svg("note", "#757575", 48)),
+            "prev": svg_texture(icon_svg("prev", "#cfcfcf", 16)),
+            "next": svg_texture(icon_svg("next", "#cfcfcf", 16)),
+            "pause": svg_texture(icon_svg("pause", "#000000", 16)),
+            "play": svg_texture(icon_svg("play", "#000000", 16)),
+            "repeat_off": svg_texture(icon_svg("repeat", "#8a8a8a", 16)),
+            "repeat_on": svg_texture(icon_svg("repeat", "#f2f2f2", 16)),
+            "repeat_all": svg_texture(icon_svg("repeat", "#ffffff", 16)),
+            "repeat_one": svg_texture(icon_svg("repeat_one", "#ffffff", 16)),
+            "shuffle_off": svg_texture(icon_svg("shuffle", "#cfcfcf", 16)),
+            "shuffle_on": svg_texture(icon_svg("shuffle", "#f2f2f2", 16)),
+        }
+        self._platform_textures: dict[str, Gdk.Texture] = {}
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.set_css_classes(["media-card"])
+        self.set_child(card)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hdr.set_css_classes(["media-header"])
+        hdr.set_size_request(-1, 40)
+        self.hdr_img = make_svg_image(self._get_platform_texture("generic"), 16)
+        self.hdr_img.set_valign(Gtk.Align.CENTER)
+        self.lbl_source = Gtk.Label(label="MEDIA", xalign=0)
+        self.lbl_source.set_css_classes(["media-source"])
+        self.lbl_source.set_valign(Gtk.Align.CENTER)
+        hdr.append(self.hdr_img)
+        hdr.append(self.lbl_source)
+        card.append(hdr)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        body.set_css_classes(["media-body"])
+        body.set_vexpand(True)
+        card.append(body)
+
+        self.art_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.art_frame.set_css_classes(["media-art-box"])
+        self.art_frame.set_size_request(266, 266)
+        self.art_frame.set_focusable(True)
+        self.art_frame.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(self.art_frame, "Album cover, activate to focus music player")
+
+        art_click = Gtk.GestureClick()
+        art_click.connect("pressed", self._on_art_clicked)
+        self.art_frame.add_controller(art_click)
+
+        art_key = Gtk.EventControllerKey()
+        art_key.connect("key-pressed", self._on_art_key_pressed)
+        self.art_frame.add_controller(art_key)
+
+        self.art_stack = Gtk.Stack()
+        self.art_stack.set_size_request(264, 264)
+        self.art_picture = Gtk.Picture()
+        self.art_picture.set_content_fit(Gtk.ContentFit.COVER)
+        self.art_picture.set_can_shrink(True)
+        self.art_picture.set_size_request(264, 264)
+
+        self.art_stack.add_named(self._make_art_state("No cover art"), "fallback")
+        self.art_stack.add_named(self._make_art_state("Loading cover..."), "loading")
+        self.art_stack.add_named(self.art_picture, "image")
+        self.art_frame.append(self.art_stack)
+        body.append(self.art_frame)
+
+        self.lbl_title = Gtk.Label(label="Not Playing", xalign=0)
+        self.lbl_title.set_css_classes(["media-title"])
+        self.lbl_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.lbl_title.set_single_line_mode(True)
+        self.lbl_title.set_margin_top(14)
+        body.append(self.lbl_title)
+
+        self.lbl_artist = Gtk.Label(label="", xalign=0)
+        self.lbl_artist.set_css_classes(["media-artist"])
+        self.lbl_artist.set_ellipsize(Pango.EllipsizeMode.END)
+        self.lbl_artist.set_single_line_mode(True)
+        self.lbl_artist.set_margin_top(3)
+        body.append(self.lbl_artist)
+
+        self.seek_bar = SeekBar(self._on_seek)
+        self.seek_bar.set_margin_top(14)
+        body.append(self.seek_bar)
+
+        tm = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        tm.set_margin_top(8)
+        self.lbl_elapsed = Gtk.Label(label="00:00", xalign=0)
+        self.lbl_elapsed.set_css_classes(["media-time"])
+        self.lbl_elapsed.set_hexpand(True)
+        self.lbl_duration = Gtk.Label(label="00:00", xalign=1)
+        self.lbl_duration.set_css_classes(["media-time"])
+        tm.append(self.lbl_elapsed)
+        tm.append(self.lbl_duration)
+        body.append(tm)
+
+        ct = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        ct.set_margin_top(13)
+        ct.set_size_request(-1, 36)
+
+        self.btn_loop, self.img_loop = self._make_icon_btn("repeat_off", 40, 36, "media-ctrl-btn", self._on_loop, "Repeat")
+        self.btn_prev, self.img_prev = self._make_icon_btn("prev", 40, 36, "media-ctrl-btn", self._on_prev, "Previous track")
+        self.btn_play, self.img_play = self._make_icon_btn("play", 52, 36, "media-play-btn", self._on_play_pause, "Play or pause")
+        self.btn_next, self.img_next = self._make_icon_btn("next", 40, 36, "media-ctrl-btn", self._on_next, "Next track")
+        self.btn_shuf, self.img_shuf = self._make_icon_btn("shuffle_off", 40, 36, "media-ctrl-btn", self._on_shuffle, "Shuffle")
+
+        self.btn_prev.set_tooltip_text("Previous")
+        self.btn_play.set_tooltip_text("Play")
+        self.btn_next.set_tooltip_text("Next")
+        self.btn_loop.set_tooltip_text("Repeat")
+        self.btn_shuf.set_tooltip_text("Shuffle")
+
+        mid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        mid.append(self.btn_prev)
+        mid.append(self.btn_play)
+        mid.append(self.btn_next)
+
+        sp_l = Gtk.Box()
+        sp_l.set_hexpand(True)
+        sp_r = Gtk.Box()
+        sp_r.set_hexpand(True)
+
+        ct.append(self.btn_loop)
+        ct.append(sp_l)
+        ct.append(mid)
+        ct.append(sp_r)
+        ct.append(self.btn_shuf)
+        body.append(ct)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self._loaded_art_url = ""
+        self._art_request_id = 0
+
+    def _get_platform_texture(self, slug: str) -> Gdk.Texture:
+        tex = self._platform_textures.get(slug)
+        if tex is None:
+            tex = svg_texture(mm.make_platform_svg(slug, "#f2f2f2", 16))
+            self._platform_textures[slug] = tex
+        return tex
+
+    def _make_art_state(self, caption: str) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_css_classes(["media-art-fallback"])
+        box.set_size_request(264, 264)
+        box.set_halign(Gtk.Align.FILL)
+        box.set_valign(Gtk.Align.FILL)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        inner.set_halign(Gtk.Align.CENTER)
+        inner.set_valign(Gtk.Align.CENTER)
+        inner.set_vexpand(True)
+        img = make_svg_image(self._textures["note_art"], 48)
+        img.set_halign(Gtk.Align.CENTER)
+        lbl = Gtk.Label(label=caption)
+        lbl.set_css_classes(["media-art-caption"])
+        inner.append(img)
+        inner.append(lbl)
+        box.append(inner)
+        return box
+
+    def _make_icon_btn(self, tex_key: str, w: int, h: int, css_class: str, cb, a11y_label: str):
+        btn = Gtk.Button()
+        btn.set_size_request(w, h)
+        btn.set_css_classes([css_class])
+        btn.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(btn, a11y_label)
+        img = make_svg_image(self._textures[tex_key], 16)
+        img.set_halign(Gtk.Align.CENTER)
+        img.set_valign(Gtk.Align.CENTER)
+        btn.set_child(img)
+        btn.connect("clicked", lambda _b: cb())
+        return btn, img
+
+    def _on_active_notify(self, win, pspec):
+        if not self.get_visible():
+            return
+        now = time.monotonic()
+        if self.is_active():
+            if not self._was_active:
+                self._became_active_at = now
+            self._was_active = True
+        elif (
+            self._was_active
+            and (now - self._shown_at) > 0.45
+            and (now - self._became_active_at) > 0.45
+        ):
+            self._auto_hidden_at = now
+            self.hide_panel()
+
+    def _on_close_request(self, win):
+        self.hide_panel()
+        return True
+
+    def hide_panel(self):
+        self._was_active = False
+        self.set_visible(False)
+        self.app.set_panel_open(False)
+
+    def _position_under_bar(self) -> None:
+        anchor_x = compute_bar_anchor_x()
+        subprocess.run(
+            ["hyprctl", "eval", f'hl.dispatch(hl.dsp.window.move({{ x = {anchor_x}, y = 42, relative = false, window = "title:^(Media Player)$" }}))'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=0.6,
+        )
+
+    def show_panel(self, notify_empty: bool = False):
+        if not self.app.current_track:
+            self.app.sync_state(force_position=True)
+        if not self.app.current_track:
+            if notify_empty:
+                try:
+                    subprocess.Popen(
+                        ["notify-send", "-a", "Media Player", "-t", "2000", "Media Player", "No active music playback"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    pass
+            return
+        self._shown_at = time.monotonic()
+        self._became_active_at = 0.0
+        self._was_active = False
+        self.app.sync_state(force_position=True)
+        self.app.set_panel_open(True)
+        self.set_visible(True)
+        self.present()
+        close_other_modals()
+        GLib.idle_add(lambda: (self._position_under_bar(), self.btn_play.grab_focus(), False)[2])
+
+    def _on_key_pressed(self, ctrl, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            self.hide_panel()
+            return True
+        if keyval == Gdk.KEY_space and not self.art_frame.has_focus():
+            self._on_play_pause()
+            return True
+        if keyval == Gdk.KEY_Right and not self.seek_bar.has_focus():
+            self._seek_relative(5.0)
+            return True
+        if keyval == Gdk.KEY_Left and not self.seek_bar.has_focus():
+            self._seek_relative(-5.0)
+            return True
+        return False
+
+    def _on_art_key_pressed(self, ctrl, keyval, keycode, state):
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+            self._on_art_clicked(None, 1, 0, 0)
+            return True
+        return False
+
+    def _on_art_clicked(self, gesture, n_press, x, y):
+        info = self.app.current_track
+        if info:
+            self.hide_panel()
+            threading.Thread(target=mm.focus_player_window, args=(info,), daemon=True).start()
+
+    def _on_prev(self):
+        self.app.player_action("Previous")
+
+    def _on_play_pause(self):
+        self.app.player_action("PlayPause")
+
+    def _on_next(self):
+        self.app.player_action("Next")
+
+    def _on_loop(self):
+        self.app.cycle_loop()
+
+    def _on_shuffle(self):
+        self.app.toggle_shuffle()
+
+    def _on_seek(self, ratio: float):
+        self.app.seek_ratio(ratio)
+
+    def _seek_relative(self, delta_sec: float):
+        info = self.app.current_track
+        if not info or info["length_sec"] <= 0:
+            return
+        pos = max(0.0, min(info["length_sec"], info["pos_sec"] + delta_sec))
+        self.app.seek_ratio(pos / info["length_sec"])
+
+    def update_view(self, info: dict | None, pos_sec: float) -> None:
+        if not info:
+            if self.get_visible():
+                self.hide_panel()
+            return
+
+        self.hdr_img.set_from_paintable(self._get_platform_texture(info.get("platform", "generic")))
+        self.lbl_source.set_text(info["source"])
+        self.lbl_title.set_text(info["title"])
+        self.lbl_artist.set_text(info["artist"] or "")
+
+        length = info["length_sec"]
+        if length > 0:
+            frac = max(0.0, min(1.0, pos_sec / length))
+            self.lbl_elapsed.set_text(mm.format_mmss(pos_sec))
+            self.lbl_duration.set_text(mm.format_mmss(length))
+            self.seek_bar.set_progress(frac, info["can_seek"])
+        else:
+            self.lbl_elapsed.set_text("00:00")
+            self.lbl_duration.set_text("00:00")
+            self.seek_bar.set_progress(0.0, False)
+
+        playing = info["status"] == "Playing"
+        self.img_play.set_from_paintable(self._textures["pause" if playing else "play"])
+        self.btn_play.set_tooltip_text("Pause" if playing else "Play")
+        set_accessible_label(self.btn_play, "Pause track" if playing else "Play track")
+
+        loop_st = info.get("loop_status")
+        is_spotify_native = info.get("player") == "spotify"
+        if loop_st is None:
+            self.btn_loop.set_sensitive(False)
+            self.btn_loop.set_css_classes(["media-ctrl-btn", "media-ctrl-unsupported"])
+            self.img_loop.set_from_paintable(self._textures["repeat_off"])
+            self.btn_loop.set_tooltip_text("Repeat unavailable")
+            set_accessible_label(self.btn_loop, "Repeat unavailable")
+        elif is_spotify_native:
+            self.btn_loop.set_sensitive(True)
+            if loop_st == "Track":
+                self.btn_loop.set_css_classes(["media-ctrl-btn", "media-ctrl-active"])
+                self.img_loop.set_from_paintable(self._textures["repeat_one"])
+                self.btn_loop.set_tooltip_text("Repeat: One")
+                set_accessible_label(self.btn_loop, "Repeat one")
+            elif loop_st == "Playlist":
+                self.btn_loop.set_css_classes(["media-ctrl-btn", "media-ctrl-active"])
+                self.img_loop.set_from_paintable(self._textures["repeat_all"])
+                self.btn_loop.set_tooltip_text("Repeat: All")
+                set_accessible_label(self.btn_loop, "Repeat all")
+            else:
+                self.btn_loop.set_css_classes(["media-ctrl-btn"])
+                self.img_loop.set_from_paintable(self._textures["repeat_off"])
+                self.btn_loop.set_tooltip_text("Repeat: Off")
+                set_accessible_label(self.btn_loop, "Repeat off")
+        else:
+            self.btn_loop.set_sensitive(True)
+            active = loop_st in ("Track", "Playlist")
+            self.btn_loop.set_css_classes(["media-ctrl-btn", "media-ctrl-active"] if active else ["media-ctrl-btn"])
+            self.img_loop.set_from_paintable(self._textures["repeat_on" if active else "repeat_off"])
+            self.btn_loop.set_tooltip_text(f"Repeat: {loop_st}")
+            set_accessible_label(self.btn_loop, f"Repeat mode {loop_st}")
+
+        shuf = info.get("shuffle")
+        if shuf is None:
+            self.btn_shuf.set_sensitive(False)
+            self.btn_shuf.set_css_classes(["media-ctrl-btn", "media-ctrl-unsupported"])
+            self.img_shuf.set_from_paintable(self._textures["shuffle_off"])
+            self.btn_shuf.set_tooltip_text("Shuffle unavailable")
+            set_accessible_label(self.btn_shuf, "Shuffle unavailable")
+        else:
+            self.btn_shuf.set_sensitive(True)
+            self.btn_shuf.set_css_classes(["media-ctrl-btn", "media-ctrl-active"] if shuf else ["media-ctrl-btn"])
+            self.img_shuf.set_from_paintable(self._textures["shuffle_on" if shuf else "shuffle_off"])
+            self.btn_shuf.set_tooltip_text("Shuffle: On" if shuf else "Shuffle: Off")
+            set_accessible_label(self.btn_shuf, "Shuffle on" if shuf else "Shuffle off")
+
+        art_url = info.get("art_url") or ""
+        art_key = mm.art_cache_key(art_url)
+        if art_key != self._loaded_art_url:
+            self._loaded_art_url = art_key
+            self._art_request_id += 1
+            req_id = self._art_request_id
+            if not art_url:
+                self.art_stack.set_visible_child_name("fallback")
+            else:
+                self.art_stack.set_visible_child_name("loading")
+
+                def _load_art():
+                    path = mm.get_cached_art_path(art_url)
+                    GLib.idle_add(self._apply_art_path, req_id, path)
+
+                threading.Thread(target=_load_art, daemon=True).start()
+
+    def _apply_art_path(self, req_id: int, path: str) -> bool:
+        if req_id != self._art_request_id:
+            return False
+        if path and os.path.isfile(path):
+            try:
+                self.art_picture.set_filename(path)
+                self.art_stack.set_visible_child_name("image")
+                return False
+            except Exception:
+                pass
+        self.art_stack.set_visible_child_name("fallback")
+        return False
+
+
+class MediaPlayerApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="org.cachyos.mediaplayer",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.window = None
+        self.bar_window = None
+        self.css_provider = None
+        self.bus = None
+        self.current_track = None
+        self._panel_open = False
+        self._pos_anchor_val = 0.0
+        self._pos_anchor_time = time.monotonic()
+        self._bar_clients: list[socket.socket] = []
+        self._last_toggle_ts = 0.0
+        self._tick_id = 0
+
+    def _build_css(self) -> str:
+        return """
+* {
+    font-family: 'JetBrainsMono Nerd Font', 'JetBrains Mono', monospace;
+    border-radius: 0px;
+}
+
+window.media-bar-win, window.media-bar-win.background {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}
+
+.bar-icon-shell {
+    background-color: #000000;
+    border-left: 1px solid #242424;
+    border-right: 1px solid #242424;
+    border-bottom: 1px solid #242424;
+}
+
+.bar-drawer-shell {
+    background-color: #000000;
+    border-right: 1px solid #242424;
+    border-bottom: 1px solid #242424;
+}
+
+.bar-info-btn {
+    background-color: #000000;
+    color: #f2f2f2;
+    font-size: 12px;
+    padding: 0 12px;
+    border: none;
+    min-height: 29px;
+    box-shadow: none;
+}
+
+.bar-info-btn:hover,
+.bar-info-btn:active,
+.bar-info-btn.open {
+    background-color: #000000;
+    color: #ffffff;
+    box-shadow: inset 0 -1px 0 #ffffff;
+}
+
+.bar-ctrl-btn {
+    background-color: #000000;
+    border: none;
+    border-left: 1px solid #242424;
+    padding: 0;
+    min-width: 34px;
+    min-height: 29px;
+    box-shadow: none;
+}
+
+.bar-ctrl-btn:hover,
+.bar-ctrl-btn:active {
+    background-color: #f2f2f2;
+}
+
+tooltip, tooltip.background {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #242424;
+    box-shadow: none;
+}
+
+tooltip > box {
+    background-color: #000000;
+    border: none;
+    box-shadow: none;
+}
+
+tooltip label {
+    color: #f2f2f2;
+    padding: 6px 8px;
+}
+
+window.media-popup-win, window.media-popup-win.background {
+    background-color: #000000;
+    color: #bdbdbd;
+    border: 1px solid #2a2a2a;
+    box-shadow: none;
+    outline: none;
+}
+
+window:focus, window:focus-visible, window:focus-within,
+box:focus, box:focus-visible, box:focus-within {
+    outline: none;
+}
+
+.media-card {
+    background-color: #000000;
+}
+
+.media-header {
+    background-color: #000000;
+    padding: 0 16px;
+    border-bottom: 1px solid #1f1f1f;
+}
+
+.media-source {
+    color: #f2f2f2;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 2.2px;
+}
+
+.media-body {
+    background-color: #000000;
+    padding: 16px;
+}
+
+.media-art-box {
+    border: 1px solid #5e5e5e;
+    background-color: #000000;
+}
+
+.media-art-box:focus-visible {
+    outline: 2px solid #ffffff;
+    outline-offset: -2px;
+    border-color: #ffffff;
+}
+
+.media-art-fallback {
+    background-color: #000000;
+}
+
+.media-art-caption {
+    color: #8a8a8a;
+    font-size: 11px;
+}
+
+.media-title {
+    color: #f2f2f2;
+    font-size: 16px;
+    font-weight: 700;
+}
+
+.media-artist {
+    color: #8a8a8a;
+    font-size: 12px;
+    font-weight: 400;
+}
+
+.media-time {
+    color: #8a8a8a;
+    font-size: 11px;
+    font-weight: 400;
+}
+
+.media-ctrl-btn {
+    background-color: #000000;
+    border: 1px solid #5e5e5e;
+    padding: 0;
+    min-width: 40px;
+    min-height: 36px;
+    box-shadow: none;
+}
+
+.media-ctrl-btn:hover,
+.media-ctrl-btn:active {
+    background-color: #000000;
+    border-color: #ffffff;
+}
+
+.media-ctrl-btn:focus-visible {
+    background-color: #000000;
+    border-color: #ffffff;
+    outline: 2px solid #ffffff;
+    outline-offset: -2px;
+}
+
+.media-ctrl-btn.media-ctrl-active {
+    background-color: #141414;
+    border-color: #ffffff;
+    box-shadow: inset 0 -2px 0 #ffffff;
+}
+
+.media-ctrl-btn.media-ctrl-unsupported {
+    opacity: 0.45;
+}
+
+.media-play-btn {
+    background-color: #f2f2f2;
+    border: 1px solid #f2f2f2;
+    padding: 0;
+    min-width: 52px;
+    min-height: 36px;
+    box-shadow: none;
+}
+
+.media-play-btn:hover {
+    background-color: #ffffff;
+    border-color: #ffffff;
+}
+
+.media-play-btn:focus-visible {
+    background-color: #ffffff;
+    border-color: #ffffff;
+    outline: 2px solid #000000;
+    outline-offset: -4px;
+}
+"""
+
+    def do_activate(self):
+        self.css_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            self.css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_USER + 100,
+        )
+        self.css_provider.load_from_data(self._build_css().encode("utf-8"))
+
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.window = MediaPlayerWindow(self)
+        self.bar_window = MediaBarWindow(self)
+        self._subscribe_mpris()
+        self._start_hyprland_ws_watcher()
+        self._start_bar_socket()
+        self._start_control_socket()
+        self.sync_state(force_position=True)
+        self.hold()
+
+    def _start_hyprland_ws_watcher(self) -> None:
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+        if not sig:
+            return
+        sock_file = RUNTIME_DIR / "hypr" / sig / ".socket2.sock"
+        if not sock_file.exists():
+            return
+
+        def _watch():
+            while True:
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.connect(str(sock_file))
+                        buf = ""
+                        while True:
+                            chunk = s.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk.decode("utf-8", errors="ignore")
+                            while "\n" in buf:
+                                line, buf = buf.split("\n", 1)
+                                if line.startswith(("workspace", "createworkspace", "destroyworkspace", "openwindow", "closewindow", "movewindow")):
+                                    if self.bar_window:
+                                        GLib.idle_add(self.bar_window.sync_anchor_x)
+                except OSError:
+                    time.sleep(2.0)
+
+        threading.Thread(target=_watch, daemon=True).start()
+
+    def set_panel_open(self, is_open: bool) -> None:
+        if self._panel_open == is_open:
+            return
+        self._panel_open = is_open
+        if self.bar_window:
+            self.bar_window.set_panel_open(is_open)
+
+    def _subscribe_mpris(self):
+        self.bus.signal_subscribe(
+            None,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            "/org/mpris/MediaPlayer2",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            lambda *args: GLib.idle_add(self._on_dbus_event),
+        )
+        self.bus.signal_subscribe(
+            "org.freedesktop.DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            "/org/freedesktop/DBus",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_name_owner_changed,
+        )
+
+    def _on_name_owner_changed(self, conn, sender, obj, iface, signal_name, params):
+        name = params.unpack()[0]
+        if name.startswith("org.mpris.MediaPlayer2."):
+            GLib.idle_add(self._on_dbus_event)
+
+    def _on_dbus_event(self) -> bool:
+        self.sync_state(force_position=True)
+        return False
+
+    def _live_pos(self, info: dict | None) -> float:
+        if not info:
+            return 0.0
+        elapsed = self._pos_anchor_val
+        if info["status"] == "Playing":
+            elapsed += max(0.0, time.monotonic() - self._pos_anchor_time)
+        if info["length_sec"] > 0:
+            elapsed = min(elapsed, info["length_sec"])
+        return max(0.0, elapsed)
+
+    def _update_ticker(self, active_playing: bool) -> None:
+        if active_playing and not self._tick_id:
+            self._tick_id = GLib.timeout_add_seconds(1, self._on_tick)
+        elif not active_playing and self._tick_id:
+            GLib.source_remove(self._tick_id)
+            self._tick_id = 0
+
+    def _on_tick(self) -> bool:
+        if not self.current_track or self.current_track["status"] != "Playing":
+            self._tick_id = 0
+            return False
+        pos = self._live_pos(self.current_track)
+        if self.window.get_visible():
+            self.window.update_view(self.current_track, pos)
+        self._publish_info_line(self.current_track, pos)
+        return True
+
+    def sync_state(self, force_position: bool = False) -> None:
+        info = mm.get_active_music(self.bus)
+        prev = self.current_track
+        self.current_track = info
+
+        if info:
+            if (
+                force_position
+                or not prev
+                or prev["title"] != info["title"]
+                or prev["status"] != info["status"]
+            ):
+                self._pos_anchor_val = info["pos_sec"]
+                self._pos_anchor_time = time.monotonic()
+
+        pos = self._live_pos(info)
+        self._update_ticker(bool(info and info["status"] == "Playing"))
+
+        if self.window:
+            self.window.update_view(info, pos)
+
+        self._publish_info_line(info, pos)
+
+    def _build_info_payload(self, info: dict | None, pos: float) -> dict:
+        if not info:
+            return {"text": "", "tooltip": "", "class": ["inactive"]}
+
+        title = info["title"]
+        artist = info["artist"]
+        if artist:
+            combined = f"{title} - {artist}"
+            max_total = 33
+            if len(combined) > max_total:
+                if len(title) >= max_total - 6:
+                    t_disp = mm.truncate_text(title, max_total)
+                    bar_markup = f"<b>{html.escape(t_disp)}</b>"
+                else:
+                    rem = max_total - len(title) - 3
+                    a_disp = mm.truncate_text(artist, rem)
+                    bar_markup = f"<b>{html.escape(title)}</b> - <span color='#8a8a8a'><i>{html.escape(a_disp)}</i></span>"
+            else:
+                bar_markup = f"<b>{html.escape(title)}</b> - <span color='#8a8a8a'><i>{html.escape(artist)}</i></span>"
+        else:
+            t_disp = mm.truncate_text(title, 33)
+            bar_markup = f"<b>{html.escape(t_disp)}</b>"
+
+        el_str = mm.format_mmss(pos) if info["length_sec"] > 0 else "00:00"
+        dur_str = mm.format_mmss(info["length_sec"]) if info["length_sec"] > 0 else "00:00"
+        artist_line = f"\n<span color='#8a8a8a'>{html.escape(artist)}</span>" if artist else ""
+        tooltip = (
+            f"<b>{html.escape(title)}</b>"
+            f"{artist_line}\n"
+            f"<span color='#242424'>────────────────────────</span>\n"
+            f"<span color='#8a8a8a'>{el_str}              {dur_str}</span>"
+        )
+        classes = [info["status"].lower(), info["player"], info.get("platform", "generic")]
+        if self._panel_open:
+            classes.append("open")
+        return {
+            "text": bar_markup,
+            "tooltip": tooltip,
+            "class": classes,
+        }
+
+    def _publish_info_line(self, info: dict | None, pos: float) -> None:
+        payload = self._build_info_payload(info, pos)
+        if self.bar_window:
+            self.bar_window.update_from_track(info, pos, payload["text"], payload["tooltip"])
+
+        line = (json.dumps(payload) + "\n").encode("utf-8")
+        self._atomic_write(RUNTIME_DIR / "hypr-media-bar-info.json", line)
+
+        dead = []
+        for client in self._bar_clients:
+            try:
+                client.sendall(line)
+            except OSError:
+                dead.append(client)
+        for client in dead:
+            self._bar_clients.remove(client)
+            try:
+                client.close()
+            except OSError:
+                pass
+
+    def _atomic_write(self, path: Path, data: bytes) -> None:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+
+    def player_action(self, method: str) -> None:
+        info = self.current_track
+        if not info:
+            return
+        mm.dbus_player_call(self.bus, info["bus_name"], method)
+        GLib.timeout_add(80, lambda: (self.sync_state(force_position=True), False)[1])
+        if info.get("player") in mm.BROWSER_PLAYERS:
+            # Web SPAs update navigator.mediaSession asynchronously after track changes
+            GLib.timeout_add(380, lambda: (self.sync_state(force_position=True), False)[1])
+
+    def cycle_loop(self) -> None:
+        info = self.current_track
+        if not info or info.get("loop_status") is None:
+            return
+        order = ("None", "Playlist", "Track")
+        cur = info["loop_status"]
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "Playlist"
+        mm.dbus_player_set_prop(self.bus, info["bus_name"], "LoopStatus", GLib.Variant("s", nxt))
+        if info.get("player") == "spotify":
+            info["loop_status"] = nxt
+            if self.window:
+                self.window.update_view(info, self._live_pos(info))
+        GLib.timeout_add(100, lambda: (self.sync_state(force_position=False), False)[1])
+
+    def toggle_shuffle(self) -> None:
+        info = self.current_track
+        if not info or info.get("shuffle") is None:
+            return
+        mm.dbus_player_set_prop(
+            self.bus, info["bus_name"], "Shuffle", GLib.Variant("b", not info["shuffle"])
+        )
+        GLib.timeout_add(80, lambda: (self.sync_state(force_position=False), False)[1])
+
+    def seek_ratio(self, ratio: float) -> None:
+        info = self.current_track
+        if not info or info["length_sec"] <= 0:
+            return
+        target_us = int(max(0.0, min(1.0, ratio)) * info["length_sec"] * 1_000_000)
+        try:
+            props = mm._get_bus_props(self.bus, info["bus_name"], "org.mpris.MediaPlayer2.Player")
+            trackid = str((props.get("Metadata") or {}).get("mpris:trackid") or "/org/mpris/MediaPlayer2/Track")
+            ok = mm.dbus_player_call(
+                self.bus,
+                info["bus_name"],
+                "SetPosition",
+                GLib.Variant("(ox)", (trackid, target_us)),
+            )
+            if not ok:
+                cur_us = int(self._live_pos(info) * 1_000_000)
+                mm.dbus_player_call(
+                    self.bus,
+                    info["bus_name"],
+                    "Seek",
+                    GLib.Variant("(x)", (target_us - cur_us,)),
+                )
+        except Exception:
+            pass
+        self._pos_anchor_val = target_us / 1_000_000.0
+        self._pos_anchor_time = time.monotonic()
+        self.window.update_view(info, self._pos_anchor_val)
+        self._publish_info_line(info, self._pos_anchor_val)
+
+    def _start_bar_socket(self) -> None:
+        if os.path.exists(BAR_SOCK_PATH):
+            try:
+                os.unlink(BAR_SOCK_PATH)
+            except OSError:
+                pass
+        self._bar_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._bar_srv.bind(BAR_SOCK_PATH)
+        self._bar_srv.listen(8)
+        self._bar_srv.setblocking(False)
+
+        def on_accept(source, cond):
+            while True:
+                try:
+                    conn, _ = self._bar_srv.accept()
+                except (BlockingIOError, OSError):
+                    break
+                conn.setblocking(False)
+                self._bar_clients.append(conn)
+                line = (json.dumps(self._build_info_payload(self.current_track, self._live_pos(self.current_track))) + "\n").encode("utf-8")
+                try:
+                    conn.sendall(line)
+                except OSError:
+                    self._bar_clients.remove(conn)
+                    conn.close()
+            return True
+
+        GLib.io_add_watch(self._bar_srv.fileno(), GLib.IOCondition.IN, on_accept)
+
+    def _start_control_socket(self) -> None:
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except OSError:
+                pass
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(SOCK_PATH)
+        self._srv.listen(16)
+        self._srv.setblocking(False)
+
+        def on_readable(source, cond):
+            while True:
+                try:
+                    conn, _ = self._srv.accept()
+                except (BlockingIOError, OSError):
+                    break
+                msg = ""
+                try:
+                    conn.settimeout(0.1)
+                    data = conn.recv(1024)
+                    msg = data.decode("utf-8", errors="ignore").strip()
+                    if msg in ("is_visible", "status"):
+                        conn.sendall(b"true\n" if self.window.get_visible() else b"false\n")
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+                if msg == "toggle":
+                    now = time.monotonic()
+                    if (now - self._last_toggle_ts) < 0.12:
+                        continue
+                    self._last_toggle_ts = now
+                    if self.window.get_visible():
+                        self.window.hide_panel()
+                    elif (now - self.window._auto_hidden_at) < 0.22:
+                        continue
+                    else:
+                        self.window.show_panel(notify_empty=True)
+                elif msg == "show":
+                    self.window.show_panel(notify_empty=True)
+                elif msg in ("hide", "close"):
+                    self.window.hide_panel()
+                elif msg == "previous":
+                    self.player_action("Previous")
+                elif msg == "play-pause":
+                    self.player_action("PlayPause")
+                elif msg == "next":
+                    self.player_action("Next")
+            return True
+
+        GLib.io_add_watch(self._srv.fileno(), GLib.IOCondition.IN, on_readable)
+
+
+def main() -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    app = MediaPlayerApp()
+    return app.run([])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

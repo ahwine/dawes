@@ -1,0 +1,15 @@
+[Unit]
+ConditionEnvironment=XDG_CURRENT_DESKTOP=Hyprland
+Description=Hyprland Battery Low Notification & Critical SFX Monitor
+PartOf=graphical-session.target
+After=graphical-session.target dunst.service
+
+[Service]
+Type=simple
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=/usr/bin/python3 %h/.local/bin/battery-monitor
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

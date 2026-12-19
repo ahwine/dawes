@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""
+Unconditional Dunst turn-completion notifier for Codex and Antigravity.
+
+Fires across all Hyprland workspaces regardless of window or terminal focus,
+extracting a clean single-line meta title and meta description from the
+completed assistant response.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ICONS_DIR = Path.home() / ".config/dunst/icons"
+STATE_FILE = Path("/tmp/hypr-agent-notify-state.json")
+WINDOWS_FILE = Path("/tmp/hypr-agent-notify-windows.json")
+STAMP_FILE = Path("/tmp/hypr-agent-notify.stamp")
+
+AGENT_META = {
+    "codex": {
+        "appname": "Codex",
+        "icon": str(ICONS_DIR / "codex-ascii.svg"),
+        "fallback_title": "Response Ready",
+        "error_title": "Task Error",
+        "fallback_desc": "Completed the latest turn in your workspace.",
+    },
+    "antigravity": {
+        "appname": "Antigravity",
+        "icon": str(ICONS_DIR / "antigravity-ascii.svg"),
+        "fallback_title": "Task Complete",
+        "error_title": "Task Error",
+        "fallback_desc": "Finished processing your latest request.",
+    },
+}
+
+
+def strip_markdown(text: str) -> str:
+    if not text:
+        return ""
+    text = re.sub(r"```[\s\S]*?```", " ", text)
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"(?m)^\s*antislop active:.*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?m)^\s*#{1,6}\s+", "", text)
+    text = re.sub(r"(?m)^\s*(?:[-*+]\s+|\d+\.\s+|>\s+)", "", text)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    text = text.replace("—", "-").replace("–", "-")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def clip_words(text: str, max_len: int, ellipsis: bool = False) -> str:
+    text = text.strip(" \t\r\n.:;-")
+    if len(text) <= max_len:
+        return text
+    cut = text[:max_len].rsplit(" ", 1)[0].strip(" ,.:;-")
+    if len(cut) < max_len // 2:
+        cut = text[:max_len].strip(" ,.:;-")
+    return f"{cut}..." if ellipsis else cut
+
+
+def first_sentence(text: str) -> str:
+    cleaned = strip_markdown(text)
+    if not cleaned:
+        return ""
+    m = re.match(r"^(.{12,140}?[.!?])(?:\s+|$)", cleaned)
+    return m.group(1).strip() if m else cleaned
+
+
+def extract_meta(agent_key: str, raw_text: str, user_input: str = "", is_error: bool = False) -> tuple[str, str]:
+    meta = AGENT_META[agent_key]
+    if is_error:
+        desc = clip_words(strip_markdown(raw_text) or "The agent stopped due to an execution error.", 64, ellipsis=True)
+        return meta["error_title"], desc
+
+    if not raw_text or not raw_text.strip():
+        fallback = strip_markdown(user_input)
+        desc = clip_words(fallback, 60, ellipsis=True) if fallback else meta["fallback_desc"]
+        return meta["fallback_title"], desc
+
+    # Drop fenced code blocks and antislop status headers before structural inspection.
+    pre = re.sub(r"```[\s\S]*?```", "\n", raw_text)
+    lines = [
+        ln.strip()
+        for ln in pre.splitlines()
+        if ln.strip() and not ln.strip().lower().startswith("antislop active:")
+    ]
+
+    title = ""
+    desc_source = ""
+
+    if lines:
+        first_ln = lines[0]
+        rest_text = "\n".join(lines[1:])
+
+        # Case 1: Markdown heading on the first line.
+        m_hdr = re.match(r"^#{1,6}\s+(.+)$", first_ln)
+        if m_hdr:
+            cand = strip_markdown(m_hdr.group(1)).rstrip(".:;")
+            if 3 <= len(cand) <= 26:
+                title = cand
+                desc_source = rest_text
+
+        # Case 2: Bold lead phrase at the start of the first line (common in Codex and Antigravity).
+        if not title:
+            m_bold = re.match(r"^\*\*([^*]{3,90})\*\*[:.\s-]*(.*)$", first_ln)
+            if m_bold:
+                lead = strip_markdown(m_bold.group(1)).rstrip(".:;")
+                tail = (m_bold.group(2) + " " + rest_text).strip()
+                if 3 <= len(lead) <= 26 and tail:
+                    title = lead
+                    desc_source = tail
+                elif len(lead) > 26 and tail:
+                    title = meta["fallback_title"]
+                    desc_source = f"{lead}. {tail}"
+
+        # Case 3: Short standalone opening line followed by details.
+        if not title and len(lines) > 1:
+            plain_first = strip_markdown(first_ln).rstrip(".:;")
+            if 4 <= len(plain_first) <= 26 and not first_ln.startswith(("-", "*", "1.")):
+                title = plain_first
+                desc_source = rest_text
+
+        # Case 4: Prose opening paragraph; pair the clean English status title with the opening summary sentence.
+        if not title:
+            title = meta["fallback_title"]
+            desc_source = "\n".join(lines)
+
+    sent = first_sentence(desc_source) or first_sentence("\n".join(lines))
+    if sent.lower().rstrip(".:!") == title.lower().rstrip(".:!"):
+        sent = first_sentence("\n".join(lines[1:])) or meta["fallback_desc"]
+
+    # Send full clean sentence (up to 140 chars); Dunst ellipsize=end adds ellipsis in toast,
+    # while Notification Center displays up to 3 full lines in history.
+    desc = clip_words(sent, 140, ellipsis=True) if sent else meta["fallback_desc"]
+    return title, desc
+
+
+def _hypr_clients() -> list[dict]:
+    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    hypr_dir = Path(xdg) / "hypr"
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip()
+    sock_path: Path | None = None
+    if sig and (hypr_dir / sig / ".socket.sock").exists():
+        sock_path = hypr_dir / sig / ".socket.sock"
+    elif hypr_dir.is_dir():
+        cands = sorted(hypr_dir.glob("*/.socket.sock"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if cands:
+            sock_path = cands[0]
+    if not sock_path:
+        return []
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            s.connect(str(sock_path))
+            s.sendall(b"j/clients")
+            chunks = []
+            while True:
+                data = s.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+
+
+def _ancestor_pids(start_pid: int) -> list[int]:
+    pids = []
+    cur = start_pid
+    seen = set()
+    while cur > 1 and cur not in seen:
+        seen.add(cur)
+        pids.append(cur)
+        try:
+            stat_txt = Path(f"/proc/{cur}/stat").read_text()
+            after_comm = stat_txt.rsplit(")", 1)[1].split()
+            cur = int(after_comm[1])
+        except Exception:
+            break
+    return pids
+
+
+def find_owning_window(agent_key: str, cwd: str = "") -> str:
+    clients = _hypr_clients()
+    if not clients:
+        return ""
+
+    by_pid = {int(c["pid"]): c for c in clients if c.get("pid") and c.get("address")}
+    for anc in _ancestor_pids(os.getppid()):
+        if anc in by_pid:
+            return str(by_pid[anc]["address"])
+
+    # Fallback when invoked from a background daemon (e.g. codex app-server):
+    # match terminal or IDE window title/class associated with the agent or project directory.
+    proj_name = Path(cwd).name.lower() if cwd else ""
+    keywords = ("codex",) if agent_key == "codex" else ("agy", "antigravity")
+    best_addr = ""
+    for c in clients:
+        addr = str(c.get("address") or "")
+        if not addr:
+            continue
+        cls = str(c.get("class") or "").lower()
+        title = str(c.get("title") or "").lower()
+        if any(k in title for k in keywords):
+            return addr
+        if cls in ("codium", "vscodium", "code") and (not proj_name or proj_name in title):
+            best_addr = addr
+        elif cls == "kitty" and not best_addr:
+            best_addr = addr
+    return best_addr
+
+
+def should_dedup(dedup_key: str) -> bool:
+    if not dedup_key:
+        return False
+    now = time.time()
+    state: dict[str, float] = {}
+    if STATE_FILE.exists():
+        try:
+            state = json.loads(STATE_FILE.read_text())
+        except Exception:
+            state = {}
+    state = {k: float(v) for k, v in state.items() if (now - float(v)) < 3600}
+    if dedup_key in state:
+        return True
+    state[dedup_key] = now
+    try:
+        STATE_FILE.write_text(json.dumps(state))
+    except OSError:
+        pass
+    return False
+
+
+def record_window_target(appname: str, summary: str, win_addr: str, cwd: str) -> None:
+    entries: list[dict] = []
+    if WINDOWS_FILE.exists():
+        try:
+            entries = json.loads(WINDOWS_FILE.read_text())
+            if not isinstance(entries, list):
+                entries = []
+        except Exception:
+            entries = []
+    now = time.time()
+    entries = [e for e in entries if isinstance(e, dict) and (now - float(e.get("ts", 0))) < 86400]
+    entries.insert(0, {
+        "appname": appname,
+        "summary": summary,
+        "window_address": win_addr,
+        "cwd": cwd,
+        "ts": now,
+    })
+    try:
+        WINDOWS_FILE.write_text(json.dumps(entries[:40]))
+    except OSError:
+        pass
+
+
+def send_dunst_notification(agent_key: str, title: str, desc: str, cwd: str = "") -> None:
+    meta = AGENT_META[agent_key]
+    win_addr = find_owning_window(agent_key, cwd)
+    record_window_target(meta["appname"], title, win_addr, cwd)
+    try:
+        STAMP_FILE.write_text(f"{agent_key}:{time.time():.3f}\n")
+    except OSError:
+        pass
+
+    cmd = [
+        "notify-send",
+        "-a",
+        meta["appname"],
+        "-i",
+        meta["icon"],
+        "-u",
+        "normal",
+        title,
+        desc,
+    ]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def handle_codex(raw_json: str) -> int:
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return 0
+
+    ev_type = str(payload.get("type") or "agent-turn-complete")
+    if ev_type != "agent-turn-complete":
+        return 0
+
+    turn_id = str(payload.get("turn-id") or payload.get("turn_id") or "")
+    thread_id = str(payload.get("thread-id") or payload.get("thread_id") or "")
+    if turn_id and should_dedup(f"codex:{thread_id}:{turn_id}"):
+        return 0
+
+    msg = str(payload.get("last-assistant-message") or payload.get("last_assistant_message") or "")
+    inputs = payload.get("input-messages") or payload.get("input_messages") or []
+    user_in = str(inputs[-1]) if isinstance(inputs, list) and inputs else ""
+    cwd = str(payload.get("cwd") or "")
+
+    title, desc = extract_meta("codex", msg, user_in)
+    send_dunst_notification("codex", title, desc, cwd=cwd)
+    return 0
+
+
+def _read_latest_antigravity_reply(transcript_path: str) -> tuple[str, int]:
+    p = Path(transcript_path)
+    if not p.exists():
+        return "", -1
+    try:
+        with p.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 131072))
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return "", -1
+
+    lines = [ln for ln in chunk.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("type") != "PLANNER_RESPONSE":
+            continue
+        content = str(obj.get("content") or "").strip()
+        step_idx = int(obj.get("step_index", -1))
+        trunc = obj.get("truncated_fields") or []
+        if ("content" in trunc or not content) and step_idx >= 0:
+            full_p = p.with_name("transcript_full.jsonl")
+            if full_p.exists():
+                full_content = _lookup_full_step(full_p, step_idx)
+                if full_content:
+                    content = full_content
+        if content:
+            return content, step_idx
+    return "", -1
+
+
+def _lookup_full_step(full_path: Path, step_idx: int) -> str:
+    needle = f'"step_index":{step_idx},'
+    try:
+        with full_path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 524288))
+            chunk = f.read().decode("utf-8", errors="replace")
+        for ln in reversed(chunk.splitlines()):
+            if needle in ln:
+                obj = json.loads(ln)
+                return str(obj.get("content") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def handle_antigravity_hook() -> int:
+    raw = sys.stdin.read()
+    # Emit valid StopHookResult immediately so the agent loop never blocks or fails parse.
+    sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
+    sys.stdout.flush()
+
+    if not raw.strip():
+        return 0
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return 0
+
+    reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
+    if reason == "USER_CANCELED":
+        return 0
+    if reason == "NO_TOOL_CALL" and payload.get("fullyIdle") is False:
+        return 0
+
+    is_err = reason in ("ERROR", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED")
+    conv_id = str(payload.get("conversationId") or "")
+    tpath = str(payload.get("transcriptPath") or "")
+    user_in = str(payload.get("lastUserInput") or "")
+    cwd = str(payload.get("cwd") or "")
+    err_txt = str(payload.get("error") or "")
+
+    reply_txt, step_idx = _read_latest_antigravity_reply(tpath)
+    dedup_id = f"agy:{conv_id}:{step_idx}:{reason}" if step_idx >= 0 else ""
+    if dedup_id and should_dedup(dedup_id):
+        return 0
+
+    src_text = err_txt if (is_err and err_txt) else reply_txt
+    title, desc = extract_meta("antigravity", src_text, user_in, is_error=is_err)
+    send_dunst_notification("antigravity", title, desc, cwd=cwd)
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        return 0
+    mode = sys.argv[1].lower().strip()
+    if mode == "codex" and len(sys.argv) >= 3:
+        return handle_codex(sys.argv[-1])
+    if mode == "antigravity-hook":
+        return handle_antigravity_hook()
+    if mode == "send" and len(sys.argv) >= 4:
+        agent = "codex" if "codex" in sys.argv[2].lower() else "antigravity"
+        raw_msg = " ".join(sys.argv[3:])
+        title, desc = extract_meta(agent, raw_msg)
+        send_dunst_notification(agent, title, desc, cwd=os.getcwd())
+        return 0
+    if mode == "preview":
+        t1, d1 = extract_meta(
+            "codex",
+            "**Dunst Notification Hook.** Turn notifications now appear across every workspace with clean meta summaries.",
+        )
+        send_dunst_notification("codex", t1, d1, cwd=os.getcwd())
+        time.sleep(0.15)
+        t2, d2 = extract_meta(
+            "antigravity",
+            "**Notification Center Redesign.** Pointer hover selection and Open/Delete actions are now synced with keyboard controls.",
+        )
+        send_dunst_notification("antigravity", t2, d2, cwd=os.getcwd())
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Launch LibreOffice with pure stock GTK3 Adwaita appearance and default Colibre icons,
+# isolated from Hyprland dark/monochrome ricing.
+set -euo pipefail
+
+export SAL_USE_VCLPLUGIN=gtk3
+export GTK_THEME=Adwaita
+export GSETTINGS_BACKEND=memory
+export XDG_CONFIG_HOME="${HOME}/.config/libreoffice-default-env"
+unset GTK_DATA_PREFIX || true
+unset GTK_RC_FILES || true
+unset GTK2_RC_FILES || true
+unset QT_QPA_PLATFORMTHEME || true
+
+# One-time reset of UI toolbar mode back to stock Default once any prior instance is closed
+RESET_MARKER="${XDG_CONFIG_HOME}/.reset-ui-once"
+XCU_FILE="${HOME}/.config/libreoffice/4/user/registrymodifications.xcu"
+if [[ -f "${RESET_MARKER}" ]] && ! pgrep -x soffice.bin >/dev/null 2>&1; then
+    if [[ -f "${XCU_FILE}" ]]; then
+        sed -i 's/<value>notebookbar[^<]*<\/value>/<value>Default<\/value>/g' "${XCU_FILE}"
+    fi
+    rm -f "${RESET_MARKER}"
+fi
+
+LAYERS='xcsxcu:${BRAND_BASE_DIR}/share/registry res:${BRAND_BASE_DIR}/share/registry xcsxcu:file://'"${HOME}"'/.config/libreoffice-default-env/registry bundledext:${${BRAND_BASE_DIR}/program/lounorc:BUNDLED_EXTENSIONS_USER}/registry/com.sun.star.comp.deployment.configuration.PackageRegistryBackend/configmgr.ini sharedext:${${BRAND_BASE_DIR}/program/lounorc:SHARED_EXTENSIONS_USER}/registry/com.sun.star.comp.deployment.configuration.PackageRegistryBackend/configmgr.ini userext:${${BRAND_BASE_DIR}/program/lounorc:UNO_USER_PACKAGES_CACHE}/registry/com.sun.star.comp.deployment.configuration.PackageRegistryBackend/configmgr.ini user:!${$BRAND_BASE_DIR/program/bootstraprc:UserInstallation}/user/registrymodifications.xcu'
+
+prog="${0##*/}"
+extra_arg=()
+case "$prog" in
+    lowriter)  extra_arg=(--writer) ;;
+    localc)    extra_arg=(--calc) ;;
+    loimpress) extra_arg=(--impress) ;;
+    lodraw)    extra_arg=(--draw) ;;
+    lobase)    extra_arg=(--base) ;;
+    lomath)    extra_arg=(--math) ;;
+esac
+
+user_inst_arg=()
+has_custom_inst=0
+for arg in "$@"; do
+    if [[ "$arg" == -env:UserInstallation=* ]]; then
+        has_custom_inst=1
+        break
+    fi
+done
+if [[ "$has_custom_inst" -eq 0 ]]; then
+    user_inst_arg=("-env:UserInstallation=file://${HOME}/.config/libreoffice/4")
+fi
+
+exec /usr/lib/libreoffice/program/soffice \
+    "${user_inst_arg[@]}" \
+    "-env:CONFIGURATION_LAYERS=${LAYERS}" \
+    "${extra_arg[@]}" \
+    "$@"

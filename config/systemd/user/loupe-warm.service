@@ -1,0 +1,13 @@
+[Unit]
+Description=GNOME Image Viewer (Loupe) Warm Preload Service
+After=graphical-session.target dbus.socket
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/loupe-service
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

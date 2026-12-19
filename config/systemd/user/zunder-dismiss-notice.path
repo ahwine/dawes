@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch Zunder launches to dismiss clicked changelog/update notices
+
+[Path]
+PathModified=%h/.local/share/zunder/launches.jsonl
+
+[Install]
+WantedBy=default.target

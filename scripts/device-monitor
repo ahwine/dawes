@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+"""Hyprland hotplug device notification and system sound daemon for USB, Bluetooth, and SD media."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("GUdev", "1.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import GUdev, Gio, GLib
+
+ICON_NAMES = {
+    "gamepad": "input-gamepad.svg",
+    "mouse": "input-mouse.svg",
+    "keyboard": "input-keyboard.svg",
+    "tablet": "input-tablet.svg",
+    "touchpad": "input-touchpad.svg",
+    "tws": "audio-headphones-bluetooth.svg",
+    "headphones_bt": "audio-headphones-bluetooth.svg",
+    "headset_bt": "audio-headset-bluetooth.svg",
+    "headset_usb": "audio-headset.svg",
+    "headphones_usb": "audio-headphones.svg",
+    "audio_card": "audio-card.svg",
+    "mic": "audio-input-microphone.svg",
+    "speaker_bt": "audio-speakers-bluetooth.svg",
+    "speaker": "audio-speakers.svg",
+    "webcam": "camera-web.svg",
+    "camera": "camera-photo.svg",
+    "usb_pendrive": "drive-removable-media-usb-pendrive.svg",
+    "usb_drive": "drive-harddisk.svg",
+    "sd_card": "media-flash-sd-mmc.svg",
+    "phone": "smartphone.svg",
+    "printer": "printer.svg",
+    "network": "network-wired.svg",
+    "bluetooth": "network-bluetooth.svg",
+    "usb": "drive-removable-media-usb.svg",
+}
+
+COLORS_FILE = Path.home() / ".config/waybar/colors.css"
+
+SOUND_ADDED = (
+    "/usr/share/sounds/ocean/stereo/device-added.oga",
+    "/usr/share/sounds/freedesktop/stereo/device-added.oga",
+)
+SOUND_REMOVED = (
+    "/usr/share/sounds/ocean/stereo/device-removed.oga",
+    "/usr/share/sounds/freedesktop/stereo/device-removed.oga",
+)
+
+PHONE_VENDORS = {
+    "18d1", "04e8", "05ac", "2717", "2a70", "22d9", "12d1", "0fce", "0bb4",
+    "0e8d", "2d95", "22b8", "2b4c", "19d2", "1004", "17ef", "0b05", "2916",
+}
+GAMEPAD_VENDORS = {"0810", "0079", "0e8f", "2dc8", "3537", "2f24", "28de", "0f0d", "20d6", "0e6f"}
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def _parse_hex_mask(text: str) -> int:
+    val = 0
+    for chunk in text.strip().split():
+        val = (val << 64) | int(chunk, 16)
+    return val
+
+
+def _mask_has_range(mask: int, lo: int, hi: int) -> bool:
+    span = hi - lo + 1
+    return bool((mask >> lo) & ((1 << span) - 1))
+
+
+def _is_light_theme() -> bool:
+    try:
+        for line in COLORS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r"^\s*@define-color\s+bg\s+#([0-9a-fA-F]{6})\s*;", line)
+            if m:
+                hx = m.group(1)
+                r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+                return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 140.0
+    except OSError:
+        pass
+    return False
+
+
+def _resolve_icon(kind: str) -> str:
+    theme = "breeze" if _is_light_theme() else "breeze-dark"
+    name = ICON_NAMES.get(kind) or ICON_NAMES["usb"]
+    for cand_theme in (theme, "breeze-dark", "breeze"):
+        candidate = Path(f"/usr/share/icons/{cand_theme}/devices/22/{name}")
+        if candidate.is_file():
+            return str(candidate)
+    return "dialog-information"
+
+
+def _pick_sound(added: bool) -> str | None:
+    for p in (SOUND_ADDED if added else SOUND_REMOVED):
+        if Path(p).is_file():
+            return p
+    return None
+
+
+def _is_dnd_active() -> bool:
+    try:
+        res = subprocess.run(
+            ["dunstctl", "is-paused"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1,
+            check=False,
+        )
+        return res.stdout.strip().lower() == "true"
+    except Exception:
+        return False
+
+
+_sound_lock = threading.Lock()
+_last_sound_ts = 0.0
+
+
+def play_device_sfx(added: bool):
+    global _last_sound_ts
+    sound_path = _pick_sound(added)
+    if not sound_path:
+        return
+    player = shutil.which("pw-play") or shutil.which("paplay")
+    if not player:
+        return
+
+    with _sound_lock:
+        now = time.monotonic()
+        if (now - _last_sound_ts) < 0.25:
+            return
+        _last_sound_ts = now
+
+    def _run():
+        if _is_dnd_active():
+            return
+        try:
+            subprocess.run(
+                [player, sound_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except OSError:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def send_device_notification(
+    kind: str,
+    title: str,
+    body: str,
+    stack_tag: str,
+    added: bool,
+    app_name: str = "Devices",
+):
+    icon = _resolve_icon(kind)
+    cmd = [
+        "notify-send",
+        "-a",
+        app_name,
+        "-u",
+        "normal",
+        "-t",
+        "4500",
+        "-i",
+        icon,
+        "-h",
+        f"string:x-dunst-stack-tag:{stack_tag}",
+        title,
+        body,
+    ]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+    play_device_sfx(added=added)
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    units = ("B", "KB", "MB", "GB", "TB")
+    val = float(num_bytes)
+    for unit in units:
+        if val < 1000.0 or unit == units[-1]:
+            return f"{val:.1f} {unit}" if unit in ("GB", "TB") else f"{int(round(val))} {unit}"
+        val /= 1000.0
+    return ""
+
+
+def _scan_usb_children(usb_root: Path) -> dict:
+    """Inspect sysfs child nodes under a usb_device directory for accurate classification."""
+    info = {
+        "joy_count": 0,
+        "has_mouse": False,
+        "has_kbd": False,
+        "has_tablet": False,
+        "has_touchpad": False,
+        "has_playback": False,
+        "has_capture": False,
+        "has_video": False,
+        "has_printer": False,
+        "has_net": False,
+        "block_bytes": 0,
+        "block_removable": False,
+        "input_names": [],
+        "sound_names": [],
+        "protocols": [],
+    }
+    if not usb_root.is_dir():
+        return info
+
+    skip_dirs = {
+        "power", "driver", "subsystem", "physical_location",
+        "firmware_node", "statistics", "queues", "hwmon", "leds", "hidraw",
+    }
+    root_depth = len(usb_root.parts)
+    for cur_str, dirs, _files in os.walk(usb_root):
+        cur = Path(cur_str)
+        depth = len(cur.parts) - root_depth
+        if depth > 8:
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith("ep_")]
+
+        bproto = _read_text(cur / "bInterfaceProtocol")
+        bclass = _read_text(cur / "bInterfaceClass")
+        if bclass:
+            info["protocols"].append((bclass.lower(), bproto.lower()))
+
+        name = cur.name
+        if name.startswith("event"):
+            dev_dir = cur / "device"
+            in_name = _read_text(dev_dir / "name")
+            if in_name:
+                info["input_names"].append(in_name)
+            try:
+                kmask = _parse_hex_mask(_read_text(dev_dir / "capabilities/key"))
+                amask = _parse_hex_mask(_read_text(dev_dir / "capabilities/abs"))
+                rmask = _parse_hex_mask(_read_text(dev_dir / "capabilities/rel"))
+            except ValueError:
+                kmask = amask = rmask = 0
+            has_js = any(True for _ in dev_dir.glob("js*"))
+            has_pad_btns = (
+                _mask_has_range(kmask, 0x120, 0x12F)
+                or _mask_has_range(kmask, 0x130, 0x13E)
+                or _mask_has_range(kmask, 0x2C0, 0x2E7)
+            )
+            if has_js or (has_pad_btns and amask != 0):
+                info["joy_count"] += 1
+            elif _mask_has_range(kmask, 0x140, 0x14F):
+                info["has_tablet"] = True
+            elif _mask_has_range(kmask, 0x110, 0x117) or (rmask & 0x03):
+                if "touchpad" in in_name.lower():
+                    info["has_touchpad"] = True
+                else:
+                    info["has_mouse"] = True
+            elif _mask_has_range(kmask, 1, 119):
+                info["has_kbd"] = True
+
+        elif name.startswith("card") and (cur / "id").is_file():
+            cid = _read_text(cur / "id")
+            if cid:
+                info["sound_names"].append(cid)
+            for pcm in cur.glob("pcm*"):
+                pname = pcm.name
+                if pname.endswith("p"):
+                    info["has_playback"] = True
+                elif pname.endswith("c"):
+                    info["has_capture"] = True
+
+        elif name.startswith("video") and (cur / "name").is_file():
+            info["has_video"] = True
+
+        elif name.startswith("lp") and "usblp" in str(cur):
+            info["has_printer"] = True
+
+        elif cur.parent.name == "net":
+            info["has_net"] = True
+
+        elif cur.parent.name == "block" and (cur / "size").is_file():
+            try:
+                sectors = int(_read_text(cur / "size") or "0")
+                info["block_bytes"] = max(info["block_bytes"], sectors * 512)
+            except ValueError:
+                pass
+            if _read_text(cur / "removable") == "1":
+                info["block_removable"] = True
+
+    return info
+
+
+def classify_usb_device(dev: GUdev.Device) -> dict | None:
+    """Return classification metadata dict for a hotplugged usb_device, or None if ignored."""
+    sys_path = Path(dev.get_sysfs_path() or "")
+    bclass = (_read_text(sys_path / "bDeviceClass") or "").lower()
+    if bclass == "09":
+        return None
+    if _read_text(sys_path / "removable") == "fixed":
+        return None
+
+    vid = (_read_text(sys_path / "idVendor") or (dev.get_property("ID_VENDOR_ID") or "")).lower().zfill(4)
+    pid = (_read_text(sys_path / "idProduct") or (dev.get_property("ID_MODEL_ID") or "")).lower().zfill(4)
+    vendor = (
+        dev.get_property("ID_VENDOR_FROM_DATABASE")
+        or _read_text(sys_path / "manufacturer")
+        or (dev.get_property("ID_VENDOR") or "").replace("_", " ")
+    ).strip()
+    model = (
+        _read_text(sys_path / "product")
+        or dev.get_property("ID_MODEL_FROM_DATABASE")
+        or (dev.get_property("ID_MODEL") or "").replace("_", " ")
+    ).strip()
+    if not model and vid != "0000":
+        model = f"USB Device ({vid}:{pid})"
+    display_name = model if (not vendor or vendor.lower() in model.lower()) else f"{vendor} {model}"
+    display_name = re.sub(r"\s+", " ", display_name).strip() or "USB Device"
+
+    c = _scan_usb_children(sys_path)
+    blob = " ".join([display_name, *c["input_names"], *c["sound_names"]]).lower()
+
+    if c["joy_count"] > 0 or vid in GAMEPAD_VENDORS or any(k in blob for k in ("gamepad", "controller", "joystick", "xbox", "dualsense", "dualshock", "8bitdo", "gamesir")):
+        detail = f"{c['joy_count']} controllers ready" if c["joy_count"] > 1 else "USB Gamepad"
+        return {"kind": "gamepad", "label": "Controller", "name": display_name, "detail": detail}
+
+    if c["has_playback"] or c["has_capture"]:
+        if (c["has_playback"] and c["has_capture"]) or any(k in blob for k in ("headset", "arctis", "hyperx cloud", "logitech g", "barracuda", "blackshark")):
+            return {"kind": "headset_usb", "label": "USB Headset", "name": display_name, "detail": "Playback & Microphone"}
+        if c["has_capture"] and not c["has_playback"]:
+            return {"kind": "mic", "label": "Microphone", "name": display_name, "detail": "USB Audio Input"}
+        if any(k in blob for k in ("speaker", "soundbar")):
+            return {"kind": "speaker", "label": "USB Speaker", "name": display_name, "detail": "USB Audio Output"}
+        if any(k in blob for k in ("dac", "amp", "interface", "scarlett", "focusrite", "fiio")):
+            return {"kind": "audio_card", "label": "USB Audio", "name": display_name, "detail": "USB DAC / Interface"}
+        return {"kind": "headphones_usb", "label": "USB Headphones", "name": display_name, "detail": "USB Audio Output"}
+
+    if c["has_tablet"] or "wacom" in blob or "huion" in blob or "xp-pen" in blob:
+        return {"kind": "tablet", "label": "Drawing Tablet", "name": display_name, "detail": "USB Pen / Tablet"}
+
+    if c["has_mouse"] or ("03", "02") in c["protocols"] or any(k in blob for k in ("mouse", "pulsefire", "deathadder", "viper", "superlight", "trackball")):
+        return {"kind": "mouse", "label": "Mouse", "name": display_name, "detail": "USB Pointer"}
+
+    if c["has_kbd"] or ("03", "01") in c["protocols"] or any(k in blob for k in ("keyboard", "keychron", "numpad")):
+        return {"kind": "keyboard", "label": "Keyboard", "name": display_name, "detail": "USB Keyboard"}
+
+    if c["has_video"]:
+        return {"kind": "webcam", "label": "Webcam", "name": display_name, "detail": "USB Video Camera"}
+
+    if c["block_bytes"] > 0 or any(cls == "08" for cls, _ in c["protocols"]):
+        sz = _format_bytes(c["block_bytes"])
+        detail = f"USB Drive • {sz}" if sz else "Removable Storage"
+        icon_kind = "usb_pendrive" if c["block_removable"] or c["block_bytes"] <= 512 * 1000**3 else "usb_drive"
+        return {"kind": icon_kind, "label": "USB Storage", "name": display_name, "detail": detail}
+
+    if c["has_printer"] or any(cls == "07" for cls, _ in c["protocols"]):
+        return {"kind": "printer", "label": "Printer", "name": display_name, "detail": "USB Printer"}
+
+    if c["has_net"] or any(k in blob for k in ("ethernet", "lan", "802.11", "ax88", "rtl815")):
+        return {"kind": "network", "label": "Network Adapter", "name": display_name, "detail": "USB Network"}
+
+    if (
+        vid in PHONE_VENDORS
+        or dev.get_property("ID_MTP_DEVICE")
+        or any(
+            k in blob
+            for k in (
+                "iphone", "ipad", "android", "pixel", "galaxy", "samsung",
+                "xiaomi", "redmi", "poco", "oppo", "vivo", "realme",
+                "oneplus", "tecno", "infinix", "itel", "camon", "motorola", "adb",
+            )
+        )
+    ):
+        return {"kind": "phone", "label": "Phone", "name": display_name, "detail": "USB Mobile Device"}
+
+    if any(k in blob for k in ("camera", "eos ", "alpha", "nikon", "fujifilm")):
+        return {"kind": "camera", "label": "Camera", "name": display_name, "detail": "USB Camera"}
+
+    return {"kind": "usb", "label": "USB Device", "name": display_name, "detail": f"USB {vid}:{pid}"}
+
+
+def classify_bluetooth_device(props: dict) -> dict:
+    """Classify a BlueZ Device1 entry into notification label, detail, and device icon."""
+    name = str(props.get("Alias") or props.get("Name") or props.get("Address") or "Bluetooth Device").strip()
+    bz_icon = str(props.get("Icon") or "").lower()
+    dev_class = int(props.get("Class") or 0)
+    uuids = " ".join(str(u) for u in (props.get("UUIDs") or ())).lower()
+    major = (dev_class >> 8) & 0x1F
+    minor = (dev_class >> 2) & 0x3F
+    low = name.lower()
+
+    if (major == 5 or bz_icon.startswith("input") or "00001124-" in uuids or "00001812-" in uuids
+            or any(k in low for k in ("gamepad", "controller", "joystick", "dualsense", "dualshock", "xbox", "8bitdo", "pro controller", "joy-con", "mouse", "keyboard", "keychron"))):
+        if "gaming" in bz_icon or any(k in low for k in ("gamepad", "controller", "joystick", "dualsense", "dualshock", "xbox", "8bitdo", "pro controller", "joy-con")):
+            return {"kind": "gamepad", "label": "Controller", "name": name, "detail": "Bluetooth Gamepad"}
+        if "keyboard" in bz_icon or any(k in low for k in ("keyboard", "keychron")):
+            return {"kind": "keyboard", "label": "Keyboard", "name": name, "detail": "Bluetooth Keyboard"}
+        if "tablet" in bz_icon:
+            return {"kind": "tablet", "label": "Drawing Tablet", "name": name, "detail": "Bluetooth Tablet"}
+        return {"kind": "mouse", "label": "Mouse", "name": name, "detail": "Bluetooth Mouse"}
+
+    if major == 4 or bz_icon.startswith("audio") or "0000110b-" in uuids or "0000111e-" in uuids:
+        if "speaker" in bz_icon or (major == 4 and minor in (0x05, 0x06)) or any(k in low for k in ("speaker", "boombox", "soundbar", "flip ", "charge ")):
+            return {"kind": "speaker_bt", "label": "Bluetooth Speaker", "name": name, "detail": "Bluetooth Audio"}
+        if any(k in low for k in ("tws", "buds", "earbud", "airpods", "tozo", "pods", "freebuds", "earfun", "soundcore p", "liberty", "dot")):
+            return {"kind": "tws", "label": "TWS Earbuds", "name": name, "detail": "Bluetooth Audio"}
+        if "headset" in bz_icon or "headset" in low:
+            return {"kind": "headset_bt", "label": "Bluetooth Headset", "name": name, "detail": "Bluetooth Audio & Mic"}
+        return {"kind": "headphones_bt", "label": "Bluetooth Headphones", "name": name, "detail": "Bluetooth Audio"}
+
+    if major == 2 or bz_icon == "phone" or any(k in low for k in ("phone", "iphone", "galaxy", "pixel", "xiaomi", "poco", "redmi", "oppo", "vivo")):
+        return {"kind": "phone", "label": "Phone", "name": name, "detail": "Bluetooth Phone"}
+
+    return {"kind": "bluetooth", "label": "Bluetooth Device", "name": name, "detail": "Wireless Device"}
+
+
+class DeviceMonitorDaemon:
+    def __init__(self):
+        self.loop = GLib.MainLoop()
+        self.gudev = GUdev.Client.new(["usb", "block"])
+        self.usb_cache = {}
+        self.pending_usb = {}
+        self.mmc_cache = {}
+        self.bt_props = {}
+        self.bt_connected = set()
+        self.bt_pending = {}
+        self.bus = None
+
+        self._seed_initial_usb()
+        self._seed_initial_mmc()
+        self._setup_udev_watch()
+        self._setup_bluez_watch()
+
+    def _seed_initial_usb(self):
+        for dev in self.gudev.query_by_subsystem("usb"):
+            if dev.get_devtype() != "usb_device":
+                continue
+            sys_path = dev.get_sysfs_path()
+            info = classify_usb_device(dev)
+            if info and sys_path:
+                self.usb_cache[sys_path] = info
+
+    def _seed_initial_mmc(self):
+        for dev in self.gudev.query_by_subsystem("block"):
+            if dev.get_devtype() != "disk":
+                continue
+            name = dev.get_name() or ""
+            if name.startswith("mmcblk") and "boot" not in name:
+                sys_path = dev.get_sysfs_path()
+                if sys_path:
+                    self.mmc_cache[sys_path] = self._build_mmc_info(dev)
+
+    def _build_mmc_info(self, dev: GUdev.Device) -> dict:
+        sys_path = Path(dev.get_sysfs_path() or "")
+        model = _read_text(sys_path / "device/name") or dev.get_property("ID_MODEL") or "SD Card"
+        try:
+            sectors = int(_read_text(sys_path / "size") or "0")
+        except ValueError:
+            sectors = 0
+        sz = _format_bytes(sectors * 512)
+        detail = f"Memory Card • {sz}" if sz else "Memory Card"
+        return {"kind": "sd_card", "label": "SD Card", "name": model, "detail": detail}
+
+    def _setup_udev_watch(self):
+        self.gudev.connect("uevent", self._on_uevent)
+
+    def _on_uevent(self, _client, action: str, dev: GUdev.Device):
+        subsys = dev.get_subsystem()
+        devtype = dev.get_devtype()
+        sys_path = dev.get_sysfs_path()
+        if not sys_path:
+            return
+
+        if subsys == "usb" and devtype == "usb_device":
+            if action == "add":
+                if sys_path in self.pending_usb:
+                    GLib.source_remove(self.pending_usb.pop(sys_path))
+                self.pending_usb[sys_path] = GLib.timeout_add(360, self._finalize_usb_add, sys_path)
+            elif action == "remove":
+                if sys_path in self.pending_usb:
+                    GLib.source_remove(self.pending_usb.pop(sys_path))
+                    return
+                info = self.usb_cache.pop(sys_path, None)
+                if info:
+                    send_device_notification(
+                        kind=info["kind"],
+                        title=f"{info['label']} Disconnected",
+                        body=info["name"],
+                        stack_tag=f"dev:{sys_path}",
+                        added=False,
+                    )
+        elif subsys == "block" and devtype == "disk":
+            name = dev.get_name() or ""
+            if name.startswith("mmcblk") and "boot" not in name:
+                if action == "add":
+                    info = self._build_mmc_info(dev)
+                    self.mmc_cache[sys_path] = info
+                    send_device_notification(
+                        kind=info["kind"],
+                        title="SD Card Inserted",
+                        body=f"{info['name']} ({info['detail']})",
+                        stack_tag=f"dev:{sys_path}",
+                        added=True,
+                    )
+                elif action == "remove":
+                    info = self.mmc_cache.pop(sys_path, None)
+                    if info:
+                        send_device_notification(
+                            kind=info["kind"],
+                            title="SD Card Removed",
+                            body=info["name"],
+                            stack_tag=f"dev:{sys_path}",
+                            added=False,
+                        )
+
+    def _finalize_usb_add(self, sys_path: str) -> bool:
+        self.pending_usb.pop(sys_path, None)
+        dev = self.gudev.query_by_sysfs_path(sys_path)
+        if dev is None:
+            return False
+        info = classify_usb_device(dev)
+        if info is None:
+            return False
+        self.usb_cache[sys_path] = info
+        body = f"{info['name']}\n{info['detail']}" if info.get("detail") else info["name"]
+        send_device_notification(
+            kind=info["kind"],
+            title=f"{info['label']} Connected",
+            body=body,
+            stack_tag=f"dev:{sys_path}",
+            added=True,
+        )
+        return False
+
+    def _setup_bluez_watch(self):
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            res = self.bus.call_sync(
+                "org.bluez",
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects",
+                None,
+                GLib.VariantType("(a{oa{sa{sv}}})"),
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            objs = res.unpack()[0]
+            for path, ifs in objs.items():
+                dev = ifs.get("org.bluez.Device1")
+                if dev:
+                    merged = dict(dev)
+                    bat = ifs.get("org.bluez.Battery1")
+                    if bat and "Percentage" in bat:
+                        merged["_battery"] = int(bat["Percentage"])
+                    self.bt_props[path] = merged
+                    if merged.get("Connected"):
+                        self.bt_connected.add(path)
+        except Exception:
+            self.bus = None
+            return
+
+        self.bus.signal_subscribe(
+            "org.bluez",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            None,
+            "org.bluez.Device1",
+            Gio.DBusSignalFlags.NONE,
+            self._on_bluez_props,
+        )
+        self.bus.signal_subscribe(
+            "org.bluez",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            None,
+            "org.bluez.Battery1",
+            Gio.DBusSignalFlags.NONE,
+            self._on_bluez_battery,
+        )
+
+    def _refresh_bluez_device_props(self, obj_path: str) -> dict | None:
+        if self.bus is None:
+            return self.bt_props.get(obj_path)
+        try:
+            res = self.bus.call_sync(
+                "org.bluez",
+                obj_path,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                GLib.Variant("(s)", ("org.bluez.Device1",)),
+                GLib.VariantType("(a{sv})"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            props = dict(res.unpack()[0])
+            try:
+                bres = self.bus.call_sync(
+                    "org.bluez",
+                    obj_path,
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", ("org.bluez.Battery1", "Percentage")),
+                    GLib.VariantType("(v)"),
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                )
+                props["_battery"] = int(bres.unpack()[0])
+            except Exception:
+                if "_battery" in self.bt_props.get(obj_path, {}):
+                    props["_battery"] = self.bt_props[obj_path]["_battery"]
+            self.bt_props[obj_path] = props
+            return props
+        except Exception:
+            return self.bt_props.get(obj_path)
+
+    def _on_bluez_battery(self, _conn, _sender, path, _iface, _sig, params):
+        try:
+            _iface_name, changed, _ = params.unpack()
+            if "Percentage" in changed:
+                self.bt_props.setdefault(path, {})["_battery"] = int(changed["Percentage"])
+        except Exception:
+            pass
+
+    def _on_bluez_props(self, _conn, _sender, path, _iface, _sig, params):
+        try:
+            _iface_name, changed, _ = params.unpack()
+        except Exception:
+            return
+        cur = self.bt_props.setdefault(path, {})
+        cur.update(changed)
+        if "Connected" not in changed:
+            return
+        is_conn = bool(changed["Connected"])
+        if is_conn:
+            if path in self.bt_connected:
+                return
+            self.bt_connected.add(path)
+            if path in self.bt_pending:
+                GLib.source_remove(self.bt_pending.pop(path))
+            self.bt_pending[path] = GLib.timeout_add(450, self._notify_bt_connected, path)
+        else:
+            if path in self.bt_pending:
+                GLib.source_remove(self.bt_pending.pop(path))
+            if path not in self.bt_connected:
+                return
+            self.bt_connected.discard(path)
+            props = self.bt_props.get(path, {})
+            info = classify_bluetooth_device(props)
+            send_device_notification(
+                kind=info["kind"],
+                title=f"{info['label']} Disconnected",
+                body=info["name"],
+                stack_tag=f"bt:{path}",
+                added=False,
+            )
+
+    def _notify_bt_connected(self, path: str) -> bool:
+        self.bt_pending.pop(path, None)
+        if path not in self.bt_connected:
+            return False
+        props = self._refresh_bluez_device_props(path) or {}
+        if not props.get("Connected", True):
+            return False
+        info = classify_bluetooth_device(props)
+        bat = props.get("_battery")
+        detail = f"{info['detail']} • Battery {bat}%" if bat is not None else info["detail"]
+        send_device_notification(
+            kind=info["kind"],
+            title=f"{info['label']} Connected",
+            body=f"{info['name']}\n{detail}",
+            stack_tag=f"bt:{path}",
+            added=True,
+        )
+        return False
+
+    def run(self):
+        signal.signal(signal.SIGTERM, lambda *_: self.loop.quit())
+        signal.signal(signal.SIGINT, lambda *_: self.loop.quit())
+        self.loop.run()
+
+
+def run_self_test():
+    samples = (
+        ("gamepad", "Controller Connected", "Twin USB Gamepad\n2 controllers ready", "dev:test-pad", True),
+        ("tws", "TWS Earbuds Connected", "TOZO-T10\nBluetooth Audio • Battery 90%", "bt:test-tws", True),
+    )
+    for kind, title, body, tag, added in samples:
+        send_device_notification(kind, title, body, tag, added)
+        time.sleep(0.2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Hyprland device connect/disconnect notification & SFX daemon.")
+    parser.add_argument("--test", action="store_true", help="Send sample notifications + system sound and exit.")
+    args = parser.parse_args()
+    if args.test:
+        run_self_test()
+        return 0
+    DeviceMonitorDaemon().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

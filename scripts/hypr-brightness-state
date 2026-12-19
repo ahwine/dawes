@@ -1,0 +1,99 @@
+#!/usr/bin/python3
+"""Remember the panel's last brightness outside disposable cache directories."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "hypr-brightness"
+PANEL = Path("/sys/class/backlight/intel_backlight")
+
+
+def read_panel():
+    maximum = int((PANEL / "max_brightness").read_text())
+    value = int((PANEL / "brightness").read_text())
+    if maximum <= 0 or not 0 <= value <= maximum:
+        raise ValueError("Invalid backlight reading")
+    return {"device": PANEL.name, "brightness": value, "maximum": maximum}
+
+
+def load_state():
+    try:
+        data = json.loads((STATE_DIR / "panel.json").read_text())
+    except FileNotFoundError:
+        return None
+    if (not isinstance(data, dict) or data.get("device") != PANEL.name
+            or type(data.get("maximum")) is not int
+            or type(data.get("brightness")) is not int
+            or data["maximum"] <= 0
+            or not 0 <= data["brightness"] <= data["maximum"]):
+        raise ValueError("Invalid saved brightness; refusing to replace it")
+    return data
+
+
+def save_state(data):
+    fd, temporary = tempfile.mkstemp(prefix=".panel-", dir=STATE_DIR)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(data, stream)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, STATE_DIR / "panel.json")
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--capture", action="store_true", help="Save the current setting without changing brightness")
+    args = parser.parse_args()
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    with (STATE_DIR / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = read_panel()
+        if args.capture:
+            save_state(current)
+            print(f"Saved {current['device']}: {current['brightness']} / {current['maximum']}")
+            return
+        saved = load_state()
+        if saved is not None:
+            target = round(saved["brightness"] * current["maximum"] / saved["maximum"])
+            if target != current["brightness"]:
+                subprocess.run(["/usr/bin/brightnessctl", "--quiet", "--device", PANEL.name,
+                                "set", str(target)], check=True, timeout=10)
+            current = read_panel()
+        save_state(current)
+        print(f"Tracking {PANEL.name}: {current['brightness']} / {current['maximum']}", flush=True)
+        while not stop.wait(1):
+            try:
+                updated = read_panel()
+                if updated != current:
+                    save_state(updated)
+                    current = updated
+            except (OSError, ValueError) as error:
+                print(f"Backlight reading skipped: {error}", file=sys.stderr, flush=True)
+        # Capture a last adjustment made immediately before logout/reboot.
+        try:
+            updated = read_panel()
+            if updated != current:
+                save_state(updated)
+        except (OSError, ValueError) as error:
+            print(f"Keeping previous saved brightness: {error}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"Brightness persistence: {error}")

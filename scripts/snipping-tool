@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""
+Wayland two-mode Flameshot launcher:
+- CTRL + C: clipboard-only (saveAfterCopy=false), shows Dunst notification + preview thumbnail
+- CTRL + S: saves PNG to ~/Pictures/Screenshots, shows Dunst notification + preview thumbnail
+"""
+
+import os
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+import ctypes
+from pathlib import Path
+
+SHOT_DIR = Path.home() / "Pictures/Screenshots"
+PREVIEW_PNG = Path("/tmp/flameshot-clipboard-preview.png")
+PID_FILE = Path("/tmp/flameshot-snip-watch.pid")
+
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_TO = 0x00000080
+
+
+def stop_previous_watcher():
+    if PID_FILE.exists():
+        try:
+            old_pid = int(PID_FILE.read_text().strip())
+            if old_pid > 1 and old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGTERM)
+        except Exception:
+            pass
+
+
+def ensure_flameshot_daemon():
+    if subprocess.run(["pgrep", "-x", "flameshot"], stdout=subprocess.DEVNULL).returncode != 0:
+        env = dict(os.environ, QT_QPA_PLATFORM="wayland")
+        subprocess.Popen(
+            ["flameshot"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        for _ in range(25):
+            r = subprocess.run(["busctl", "--user", "list", "--no-pager"], capture_output=True, text=True)
+            if "org.flameshot.Flameshot" in r.stdout:
+                break
+            time.sleep(0.05)
+
+
+def send_preview_notification(img_path: Path, title: str, body: str):
+    subprocess.Popen(
+        [
+            "notify-send",
+            "-a",
+            "Flameshot",
+            "-u",
+            "normal",
+            "-t",
+            "4000",
+            "-i",
+            str(img_path),
+            title,
+            body,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def watch_capture_event():
+    PID_FILE.write_text(str(os.getpid()))
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    ifd = libc.inotify_init1(0o0004000)  # IN_NONBLOCK
+    wd = -1
+    if ifd >= 0:
+        wd = libc.inotify_add_watch(ifd, str(SHOT_DIR).encode(), IN_CLOSE_WRITE | IN_MOVED_TO)
+
+    wl_proc = subprocess.Popen(
+        ["wl-paste", "--type", "image/png", "--watch", "echo", "CLIP_IMG"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    os.set_blocking(wl_proc.stdout.fileno(), False)
+
+    # Drain initial startup emission if clipboard already holds an image
+    time.sleep(0.12)
+    try:
+        while wl_proc.stdout.readline():
+            pass
+    except Exception:
+        pass
+
+    poll = select.poll()
+    if ifd >= 0:
+        poll.register(ifd, select.POLLIN)
+    poll.register(wl_proc.stdout.fileno(), select.POLLIN)
+
+    deadline = time.monotonic() + 180.0
+    try:
+        while time.monotonic() < deadline:
+            events = poll.poll(1000)
+            saved_file = None
+            copied_event = False
+
+            for fd, _ in events:
+                if fd == ifd:
+                    buf = os.read(ifd, 4096)
+                    off = 0
+                    while off + 16 <= len(buf):
+                        _wd, _mask, _cookie, name_len = struct.unpack_from("iIII", buf, off)
+                        off += 16
+                        raw_name = buf[off : off + name_len].split(b"\x00", 1)[0].decode("utf-8", "ignore")
+                        off += name_len
+                        if raw_name.lower().endswith((".png", ".jpg", ".jpeg")):
+                            cand = SHOT_DIR / raw_name
+                            if cand.is_file() and cand.stat().st_size > 0:
+                                saved_file = cand
+                elif fd == wl_proc.stdout.fileno():
+                    line = wl_proc.stdout.readline()
+                    if line:
+                        copied_event = True
+
+            if saved_file is not None:
+                send_preview_notification(
+                    saved_file,
+                    "Screenshot Saved",
+                    f"Saved: Pictures/Screenshots/{saved_file.name}",
+                )
+                break
+
+            if copied_event:
+                time.sleep(0.08)
+                # Confirm no file was just written into SHOT_DIR
+                if ifd >= 0:
+                    try:
+                        extra = os.read(ifd, 4096)
+                        if extra:
+                            off = 0
+                            while off + 16 <= len(extra):
+                                _wd, _mask, _cookie, name_len = struct.unpack_from("iIII", extra, off)
+                                off += 16
+                                raw_name = extra[off : off + name_len].split(b"\x00", 1)[0].decode("utf-8", "ignore")
+                                off += name_len
+                                if raw_name.lower().endswith((".png", ".jpg", ".jpeg")):
+                                    cand = SHOT_DIR / raw_name
+                                    if cand.is_file() and cand.stat().st_size > 0:
+                                        saved_file = cand
+                    except BlockingIOError:
+                        pass
+                if saved_file is not None:
+                    send_preview_notification(
+                        saved_file,
+                        "Screenshot Saved",
+                        f"Saved: Pictures/Screenshots/{saved_file.name}",
+                    )
+                    break
+
+                r = subprocess.run(["wl-paste", "--type", "image/png"], capture_output=True)
+                if r.returncode == 0 and r.stdout[:8] == b"\x89PNG\r\n\x1a\n":
+                    PREVIEW_PNG.write_bytes(r.stdout)
+                    send_preview_notification(
+                        PREVIEW_PNG,
+                        "Screenshot Copied",
+                        "Copied to clipboard (not saved to folder)",
+                    )
+                break
+    finally:
+        if wl_proc.poll() is None:
+            wl_proc.terminate()
+            try:
+                wl_proc.wait(timeout=0.5)
+            except Exception:
+                wl_proc.kill()
+        if wd >= 0 and ifd >= 0:
+            libc.inotify_rm_watch(ifd, wd)
+        if ifd >= 0:
+            os.close(ifd)
+        try:
+            if PID_FILE.exists() and PID_FILE.read_text().strip() == str(os.getpid()):
+                PID_FILE.unlink()
+        except Exception:
+            pass
+
+
+def prepare_hyprland_capture():
+    """Save active fullscreen state and disable Hyprland cursor warp while Flameshot opens."""
+    try:
+        r = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=0.5)
+        fs_lua = "_G._flameshot_restore_fs = nil"
+        if r.returncode == 0 and r.stdout.strip():
+            import json
+            win = json.loads(r.stdout)
+            fs = int(win.get("fullscreen", 0) or 0)
+            addr = str(win.get("address", "") or "")
+            if fs in (1, 2) and addr:
+                mode = "maximized" if fs == 1 else "fullscreen"
+                fs_lua = f"_G._flameshot_restore_fs = {{ addr = '{addr}', mode = '{mode}' }}"
+
+        lua = (
+            f"{fs_lua}; "
+            "if _G._flameshot_prev_nowarps == nil then "
+            "_G._flameshot_prev_nowarps = (hl.get_config('cursor:no_warps') == true) "
+            "end; "
+            "_G._flameshot_saved_cursor = hl.get_cursor_pos(); "
+            "hl.config({ cursor = { no_warps = true } })"
+        )
+        subprocess.run(["hyprctl", "eval", lua], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5)
+    except Exception:
+        pass
+
+
+def restore_hyprland_nowarps():
+    """Fallback cleanup if Flameshot exits without triggering window.close."""
+    try:
+        lua = (
+            "if _G._flameshot_prev_nowarps ~= nil then "
+            "local prev = _G._flameshot_prev_nowarps; "
+            "_G._flameshot_prev_nowarps = nil; "
+            "_G._flameshot_saved_cursor = nil; "
+            "hl.config({ cursor = { no_warps = prev } }) "
+            "end"
+        )
+        subprocess.run(["hyprctl", "eval", lua], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5)
+    except Exception:
+        pass
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--watch-only":
+        watch_capture_event()
+        return
+
+    if not shutil.which("flameshot"):
+        subprocess.run(
+            ["notify-send", "-a", "Flameshot", "-u", "critical", "Flameshot not installed", "Run: sudo pacman -S flameshot"]
+        )
+        sys.exit(1)
+
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    prepare_hyprland_capture()
+    ensure_flameshot_daemon()
+    stop_previous_watcher()
+
+    subprocess.Popen(
+        [sys.executable, __file__, "--watch-only"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    env = dict(os.environ, QT_QPA_PLATFORM="wayland")
+    try:
+        rc = subprocess.run(["flameshot", "gui"], env=env).returncode
+    finally:
+        restore_hyprland_nowarps()
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

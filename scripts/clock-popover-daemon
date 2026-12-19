@@ -1,0 +1,1569 @@
+#!/usr/bin/env python3
+"""
+Hyprland Top-Bar Center Clock & Hover Popover Daemon (GTK4 + Gtk4LayerShell).
+
+Provides two reliable Wayland-native hover/click popovers anchored under the top bar:
+  - Hovering Date ("Thu 03 Dec"): Monthly Calendar + Live Weather (London default, keeps using last GPS when GPS is off)
+  - Hovering Time ("17:10"):      24-Hour Local Time + 20-Segment Day Progress + Sunrise/Sunset/Week
+
+Zero polling idle CPU (pure Wayland wl_pointer EventControllerMotion + 1s tick only when visible).
+"""
+
+from __future__ import annotations
+
+import ctypes
+
+ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+
+import calendar
+import datetime
+import json
+import math
+import os
+import signal
+import socket
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell
+
+SOCK_PATH = "/tmp/hypr-clock-popover.sock"
+WEATHER_CACHE = Path.home() / ".cache" / "hypr-clock-weather.json"
+CC_STATE_FILE = Path.home() / ".config" / "hypr" / "control-center-state.json"
+WEATHER_REFRESH_SEC = 900  # 15 minutes
+HIDE_DELAY_BAR_MS = 280
+HIDE_DELAY_POP_MS = 220
+WATCHDOG_INTERVAL_MS = 150
+WATCHDOG_OUTSIDE_SEC = 0.22
+WATCHDOG_BRIDGE_SEC = 0.45
+
+_HYPR_SOCK_CACHE: str | None = None
+
+
+def _find_hypr_socket() -> str | None:
+    global _HYPR_SOCK_CACHE
+    if _HYPR_SOCK_CACHE and os.path.exists(_HYPR_SOCK_CACHE):
+        return _HYPR_SOCK_CACHE
+
+    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    hypr_dir = Path(xdg) / "hypr"
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip()
+    if sig:
+        cand = hypr_dir / sig / ".socket.sock"
+        if cand.exists():
+            _HYPR_SOCK_CACHE = str(cand)
+            return _HYPR_SOCK_CACHE
+
+    try:
+        candidates = sorted(
+            hypr_dir.glob("*/.socket.sock"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            _HYPR_SOCK_CACHE = str(candidates[0])
+            return _HYPR_SOCK_CACHE
+    except OSError:
+        pass
+
+    _HYPR_SOCK_CACHE = None
+    return None
+
+
+def _hypr_query(cmd: str) -> str | None:
+    global _HYPR_SOCK_CACHE
+    sock_path = _find_hypr_socket()
+    if not sock_path:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            s.connect(sock_path)
+            s.sendall(cmd.encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        _HYPR_SOCK_CACHE = None
+        return None
+
+
+def _point_in_rect(
+    px: float, py: float, rect: tuple[float, float, float, float], pad: float = 2.0
+) -> bool:
+    x, y, w, h = rect
+    return (x - pad) <= px <= (x + w + pad) and (y - pad) <= py <= (y + h + pad)
+
+
+def _query_pointer_zone() -> str | None:
+    """Return 'bar', 'pop', 'bridge', 'outside', or None if Hyprland IPC is unavailable."""
+    raw_pos = _hypr_query("cursorpos")
+    raw_layers = _hypr_query("j/layers")
+    if not raw_pos or not raw_layers:
+        return None
+
+    try:
+        parts = raw_pos.strip().split(",")
+        cx, cy = float(parts[0].strip()), float(parts[1].strip())
+        layers = json.loads(raw_layers)
+    except (ValueError, IndexError, json.JSONDecodeError):
+        return None
+
+    bar_rect: tuple[float, float, float, float] | None = None
+    pop_rect: tuple[float, float, float, float] | None = None
+    for mdata in layers.values():
+        if not isinstance(mdata, dict):
+            continue
+        levels = mdata.get("levels")
+        if not isinstance(levels, dict):
+            continue
+        for items in levels.values():
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                ns = it.get("namespace")
+                if ns == "hypr-clock-bar":
+                    bar_rect = (float(it["x"]), float(it["y"]), float(it["w"]), float(it["h"]))
+                elif ns == "hypr-clock-popover":
+                    pop_rect = (float(it["x"]), float(it["y"]), float(it["w"]), float(it["h"]))
+
+    if bar_rect and _point_in_rect(cx, cy, bar_rect, pad=0.0):
+        return "bar"
+    if pop_rect and _point_in_rect(cx, cy, pop_rect, pad=0.0):
+        return "pop"
+    if bar_rect and pop_rect:
+        bx, by, bw, bh = bar_rect
+        px, py, pw, _ph = pop_rect
+        gap_top = by + bh
+        gap_bot = py
+        if gap_bot >= gap_top:
+            left = min(bx, px)
+            right = max(bx + bw, px + pw)
+            if left <= cx <= right and gap_top <= cy <= gap_bot:
+                return "bridge"
+    return "outside"
+
+DEFAULT_LOCATION = {
+    "enabled": True,
+    "mode": "fixed",
+    "city": "London",
+    "lat": 51.5074,
+    "lon": -0.1278,
+}
+
+WMO_CONDITIONS = {
+    0: ("Clear Sky", "clear"),
+    1: ("Mainly Clear", "clear"),
+    2: ("Partly Cloudy", "partly"),
+    3: ("Overcast", "cloudy"),
+    45: ("Fog", "fog"),
+    48: ("Rime Fog", "fog"),
+    51: ("Light Drizzle", "rain"),
+    53: ("Drizzle", "rain"),
+    55: ("Dense Drizzle", "rain"),
+    56: ("Freezing Drizzle", "rain"),
+    57: ("Freezing Drizzle", "rain"),
+    61: ("Light Rain", "rain"),
+    63: ("Rain", "rain"),
+    65: ("Heavy Rain", "heavy_rain"),
+    66: ("Freezing Rain", "rain"),
+    67: ("Heavy Rain", "heavy_rain"),
+    71: ("Light Snow", "snow"),
+    73: ("Snow", "snow"),
+    75: ("Heavy Snow", "snow"),
+    77: ("Snow Grains", "snow"),
+    80: ("Rain Showers", "rain"),
+    81: ("Rain Showers", "rain"),
+    82: ("Heavy Showers", "heavy_rain"),
+    85: ("Snow Showers", "snow"),
+    86: ("Heavy Snow", "snow"),
+    95: ("Thunderstorm", "storm"),
+    96: ("Thunderstorm", "storm"),
+    99: ("Severe Storm", "storm"),
+}
+
+CSS = """
+window, window.background {
+    background-color: transparent;
+    color: #f5f5f5;
+    font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+    border-radius: 0;
+    box-shadow: none;
+}
+
+/* Top bar centered date + time strip */
+.bar-strip {
+    background-color: #000000;
+    padding: 0 4px;
+    min-height: 29px;
+}
+
+.bar-btn {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0 8px;
+    min-height: 29px;
+    min-width: 0;
+    font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+    font-size: 12px;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+
+.bar-btn-date {
+    color: #9e9e9e;
+    font-weight: 400;
+}
+
+.bar-btn-date:hover,
+.bar-btn-date.active {
+    background-color: #141414;
+    color: #ffffff;
+}
+
+.bar-btn-time {
+    color: #ffffff;
+    font-weight: 700;
+}
+
+.bar-btn-time:hover,
+.bar-btn-time.active {
+    background-color: #141414;
+    color: #ffffff;
+}
+
+/* AMOLED pure black outer frame and inner card (compact) */
+.pop-outer {
+    background-color: #000000;
+    border: 1px solid #1f1f1f;
+    padding: 8px;
+}
+
+.pop-card {
+    background-color: #000000;
+    border: 1px solid #262626;
+    padding: 9px;
+}
+
+.hdr-title {
+    color: #f5f5f5;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+}
+
+.hdr-title-btn {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0;
+    min-height: 0;
+    min-width: 0;
+    color: #f5f5f5;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+}
+
+.hdr-title-btn:hover {
+    color: #ffffff;
+}
+
+.hdr-meta {
+    color: #8c8c8c;
+    font-size: 8px;
+    letter-spacing: 0.4px;
+}
+
+/* Clock hero (24-hour format) */
+.clock-hm {
+    color: #ffffff;
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 1.0;
+}
+
+.clock-sec {
+    color: #8c8c8c;
+    font-size: 11.5px;
+    font-weight: 400;
+    margin-left: 3px;
+    margin-bottom: 2px;
+}
+
+.clock-date-sub {
+    color: #8c8c8c;
+    font-size: 9px;
+    margin-top: 2px;
+}
+
+/* Micro section labels */
+.micro-lbl {
+    color: #8c8c8c;
+    font-size: 7.5px;
+    letter-spacing: 1.0px;
+}
+
+.micro-val {
+    color: #f5f5f5;
+    font-size: 8px;
+    font-weight: 400;
+    letter-spacing: 0.3px;
+}
+
+/* 3-column stat box (Sunrise/Sunset/Week & Humidity/Wind/Rain) */
+.stat-grid {
+    border: 1px solid #242424;
+    background-color: #000000;
+}
+
+.stat-cell {
+    padding: 4px 5px;
+}
+
+.stat-cell-div {
+    border-left: 1px solid #242424;
+}
+
+.stat-k {
+    color: #8c8c8c;
+    font-size: 7px;
+    letter-spacing: 0.6px;
+}
+
+.stat-v {
+    color: #f5f5f5;
+    font-size: 9px;
+    font-weight: 400;
+    margin-top: 1px;
+}
+
+/* Hairline divider */
+.h-div {
+    background-color: #242424;
+    min-height: 1px;
+}
+
+/* Calendar grid */
+.cal-dow {
+    color: #8c8c8c;
+    font-size: 9px;
+    min-width: 22px;
+    min-height: 18px;
+}
+
+.cal-day {
+    color: #e0e0e0;
+    font-size: 9.5px;
+    min-width: 22px;
+    min-height: 20px;
+}
+
+.cal-day-dim {
+    color: #525252;
+    font-size: 9.5px;
+    min-width: 22px;
+    min-height: 20px;
+}
+
+.cal-day-today {
+    background-color: #ffffff;
+    color: #000000;
+    font-size: 9.5px;
+    font-weight: 700;
+    min-width: 22px;
+    min-height: 20px;
+}
+
+/* Weather block */
+.wx-area {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0;
+}
+
+.wx-area:hover {
+    background: transparent;
+}
+
+.wx-loc {
+    color: #8c8c8c;
+    font-size: 7.5px;
+    letter-spacing: 0.9px;
+}
+
+.wx-temp {
+    color: #ffffff;
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.0;
+}
+
+.wx-cond {
+    color: #f5f5f5;
+    font-size: 9.5px;
+    font-weight: 700;
+}
+
+.wx-feels {
+    color: #8c8c8c;
+    font-size: 8.5px;
+    margin-top: 1px;
+}
+"""
+
+
+def _read_location_config() -> dict:
+    cfg = dict(DEFAULT_LOCATION)
+    try:
+        if CC_STATE_FILE.exists():
+            raw = json.loads(CC_STATE_FILE.read_text(encoding="utf-8"))
+            loc = raw.get("location") if isinstance(raw, dict) else None
+            if isinstance(loc, dict):
+                cfg["enabled"] = bool(loc.get("enabled", True))
+                cfg["mode"] = str(loc.get("mode", "fixed"))
+                if cfg["mode"] == "fixed":
+                    cfg["city"] = str(loc.get("city") or "London")
+                    cfg["lat"] = float(loc.get("lat", 51.5074))
+                    cfg["lon"] = float(loc.get("lon", -0.1278))
+                else:
+                    cfg["city"] = str(loc.get("auto_city") or loc.get("city") or "London")
+                    cfg["lat"] = float(loc.get("auto_lat", loc.get("lat", 51.5074)))
+                    cfg["lon"] = float(loc.get("auto_lon", loc.get("lon", -0.1278)))
+    except Exception:
+        pass
+    return cfg
+
+
+def _format_utc_offset(dt: datetime.datetime) -> str:
+    off = dt.utcoffset()
+    if off is None:
+        return "UTC"
+    total_min = int(off.total_seconds() // 60)
+    sign = "+" if total_min >= 0 else "-"
+    total_min = abs(total_min)
+    hrs, mins = divmod(total_min, 60)
+    if mins:
+        return f"UTC{sign}{hrs}:{mins:02d}"
+    return f"UTC{sign}{hrs}"
+
+
+def _draw_weather_icon(area, cr, width, height, icon_kind: str) -> None:
+    """Render crisp monochrome blocky/pixel-inspired weather glyph matching Design 2."""
+    cr.set_antialias(cairo.ANTIALIAS_NONE)
+    cr.set_source_rgb(0.949, 0.949, 0.949)  # #f2f2f2
+
+    scale = min(width, height) / 24.0
+    ox = (width - 24.0 * scale) / 2.0
+    oy = (height - 24.0 * scale) / 2.0
+    cr.translate(ox, oy)
+    cr.scale(scale, scale)
+
+    def rect(x, y, w, h):
+        cr.rectangle(x, y, w, h)
+        cr.fill()
+
+    def draw_cloud(cy=5):
+        rect(6, cy, 7, 2)
+        rect(4, cy + 2, 2, 2)
+        rect(13, cy + 2, 5, 2)
+        rect(2, cy + 4, 2, 4)
+        rect(18, cy + 4, 2, 4)
+        rect(4, cy + 8, 14, 2)
+
+    if icon_kind == "off":
+        # Crossed-out location pin
+        cr.set_source_rgb(0.541, 0.541, 0.541)  # #8a8a8a
+        rect(8, 3, 8, 2)
+        rect(6, 5, 2, 6)
+        rect(16, 5, 2, 6)
+        rect(8, 11, 2, 3)
+        rect(14, 11, 2, 3)
+        rect(10, 14, 4, 3)
+        rect(11, 17, 2, 3)
+        cr.set_antialias(cairo.ANTIALIAS_DEFAULT)
+        cr.set_line_width(2.0)
+        cr.move_to(3, 21)
+        cr.line_to(21, 3)
+        cr.stroke()
+    elif icon_kind == "storm":
+        rect(6, 3, 7, 2)
+        rect(4, 5, 2, 2)
+        rect(13, 5, 6, 2)
+        rect(2, 7, 2, 4)
+        rect(19, 7, 2, 4)
+        rect(4, 11, 5, 2)
+        rect(15, 11, 4, 2)
+        cr.set_antialias(cairo.ANTIALIAS_DEFAULT)
+        cr.move_to(12.5, 10.0)
+        cr.line_to(9.0, 15.5)
+        cr.line_to(12.0, 15.5)
+        cr.line_to(10.0, 21.5)
+        cr.line_to(15.5, 14.2)
+        cr.line_to(12.3, 14.2)
+        cr.close_path()
+        cr.fill()
+    elif icon_kind == "clear":
+        rect(8, 8, 8, 8)
+        cr.set_source_rgb(0.0, 0.0, 0.0)
+        rect(10, 10, 4, 4)
+        cr.set_source_rgb(0.961, 0.961, 0.961)
+        rect(11, 2, 2, 4)
+        rect(11, 18, 2, 4)
+        rect(2, 11, 4, 2)
+        rect(18, 11, 4, 2)
+        rect(4, 4, 2, 2)
+        rect(18, 4, 2, 2)
+        rect(4, 18, 2, 2)
+        rect(18, 18, 2, 2)
+    elif icon_kind == "clear_night":
+        cr.set_antialias(cairo.ANTIALIAS_DEFAULT)
+        cr.arc(12, 12, 7.5, -0.45 * math.pi, 0.85 * math.pi)
+        cr.arc_negative(15.2, 9.2, 5.8, 0.72 * math.pi, -0.35 * math.pi)
+        cr.close_path()
+        cr.fill()
+    elif icon_kind == "partly":
+        rect(14, 3, 2, 2)
+        rect(19, 5, 2, 2)
+        rect(13, 6, 5, 2)
+        rect(17, 8, 2, 3)
+        draw_cloud(cy=8)
+    elif icon_kind == "cloudy":
+        draw_cloud(cy=7)
+    elif icon_kind in ("rain", "heavy_rain"):
+        draw_cloud(cy=3)
+        rect(6, 15, 2, 4)
+        rect(11, 16, 2, 5)
+        rect(16, 15, 2, 4)
+        if icon_kind == "heavy_rain":
+            rect(8, 20, 2, 2)
+            rect(14, 20, 2, 2)
+    elif icon_kind == "fog":
+        draw_cloud(cy=3)
+        rect(3, 15, 18, 2)
+        rect(5, 19, 14, 2)
+    elif icon_kind == "snow":
+        draw_cloud(cy=3)
+        rect(6, 15, 2, 2)
+        rect(11, 16, 2, 2)
+        rect(16, 15, 2, 2)
+        rect(8, 19, 2, 2)
+        rect(14, 19, 2, 2)
+    else:
+        draw_cloud(cy=7)
+
+
+class WeatherStore:
+    """Thread-safe Open-Meteo weather fetcher using active or last saved GPS location."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.state = "loading"  # loading | ok | cached | error
+        self.data: dict = {}
+        self._fetching = False
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        try:
+            if WEATHER_CACHE.exists():
+                raw = json.loads(WEATHER_CACHE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and "temp" in raw:
+                    self.data = raw
+                    age = time.time() - float(raw.get("fetched_at", 0))
+                    self.state = "ok" if age < WEATHER_REFRESH_SEC * 2 else "cached"
+        except Exception:
+            pass
+
+    def _save_cache(self, payload: dict) -> None:
+        try:
+            WEATHER_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            WEATHER_CACHE.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception:
+            pass
+
+    def snapshot(self) -> tuple[str, dict]:
+        with self._lock:
+            return self.state, dict(self.data)
+
+    def fetch_async(self, on_done) -> None:
+        with self._lock:
+            if self._fetching:
+                return
+            self._fetching = True
+            if not self.data:
+                self.state = "loading"
+
+        def _worker() -> None:
+            result = None
+            try:
+                loc = _read_location_config()
+                city = loc["city"]
+                lat = loc["lat"]
+                lon = loc["lon"]
+
+                # Only run live GeoIP lookup when GPS is ON and mode is Auto (IP GPS).
+                # When GPS is OFF, keep using the last saved GPS coordinates without probing IP.
+                if loc["enabled"] and loc["mode"] == "auto":
+                    try:
+                        req = urllib.request.Request(
+                            "http://ip-api.com/json/?fields=status,city,lat,lon",
+                            headers={"User-Agent": "hypr-clock-popover/1.0"},
+                        )
+                        with urllib.request.urlopen(req, timeout=6) as resp:
+                            geo = json.loads(resp.read().decode("utf-8"))
+                        if geo.get("status") == "success":
+                            city = geo.get("city") or city
+                            lat = float(geo.get("lat", lat))
+                            lon = float(geo.get("lon", lon))
+                    except Exception:
+                        pass
+
+                wurl = (
+                    f"https://api.open-meteo.com/v1/forecast"
+                    f"?latitude={lat}&longitude={lon}"
+                    f"&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
+                    f"weather_code,wind_speed_10m,is_day"
+                    f"&hourly=precipitation_probability"
+                    f"&daily=sunrise,sunset,precipitation_probability_max"
+                    f"&timezone=auto&forecast_days=1"
+                )
+                wreq = urllib.request.Request(
+                    wurl, headers={"User-Agent": "hypr-clock-popover/1.0"}
+                )
+                with urllib.request.urlopen(wreq, timeout=8) as resp:
+                    wx = json.loads(resp.read().decode("utf-8"))
+
+                cur = wx.get("current") or {}
+                daily = wx.get("daily") or {}
+                hourly = wx.get("hourly") or {}
+
+                wcode = int(cur.get("weather_code", 0))
+                is_day = int(cur.get("is_day", 1))
+                cond_name, icon_kind = WMO_CONDITIONS.get(wcode, ("Clear", "clear"))
+                if icon_kind == "clear" and is_day == 0:
+                    icon_kind = "clear_night"
+
+                rain_prob = None
+                h_times = hourly.get("time") or []
+                h_probs = hourly.get("precipitation_probability") or []
+                now_hour_prefix = datetime.datetime.now().strftime("%Y-%m-%dT%H:")
+                for idx, tstr in enumerate(h_times):
+                    if str(tstr).startswith(now_hour_prefix) and idx < len(h_probs):
+                        rain_prob = h_probs[idx]
+                        break
+                if rain_prob is None:
+                    d_probs = daily.get("precipitation_probability_max") or []
+                    if d_probs:
+                        rain_prob = d_probs[0]
+
+                sunrise_raw = (daily.get("sunrise") or [""])[0]
+                sunset_raw = (daily.get("sunset") or [""])[0]
+                sunrise = sunrise_raw.split("T")[-1][:5] if "T" in sunrise_raw else "--:--"
+                sunset = sunset_raw.split("T")[-1][:5] if "T" in sunset_raw else "--:--"
+
+                result = {
+                    "city": str(city or "SURABAYA").upper(),
+                    "lat": lat,
+                    "lon": lon,
+                    "mode": loc["mode"],
+                    "fetched_at": time.time(),
+                    "temp": round(float(cur.get("temperature_2m", 0))),
+                    "feels": round(float(cur.get("apparent_temperature", 0))),
+                    "humidity": int(round(float(cur.get("relative_humidity_2m", 0)))),
+                    "wind": int(round(float(cur.get("wind_speed_10m", 0)))),
+                    "rain": int(round(float(rain_prob))) if rain_prob is not None else 0,
+                    "condition": cond_name,
+                    "icon": icon_kind,
+                    "sunrise": sunrise,
+                    "sunset": sunset,
+                }
+            except Exception:
+                result = None
+
+            with self._lock:
+                self._fetching = False
+                if result:
+                    self.data = result
+                    self.state = "ok"
+                    self._save_cache(result)
+                elif self.data:
+                    self.state = "cached"
+                else:
+                    self.state = "error"
+
+            GLib.idle_add(on_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+class ClockPopoverApp(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id="org.hyprland.ClockPopoverDaemon",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.weather = WeatherStore()
+        self.bar_win: Gtk.ApplicationWindow | None = None
+        self.pop_win: Gtk.ApplicationWindow | None = None
+        self.stack: Gtk.Stack | None = None
+
+        self.active_mode: str | None = None
+        self.pinned_mode: str | None = None
+        self._ipc_seen_inside: bool = False
+        self.pointer_in_bar: str | None = None
+        self.pointer_in_pop: bool = False
+        self._hide_source_id: int = 0
+        self._tick_source_id: int = 0
+        self._watchdog_source_id: int = 0
+        self._outside_since: float = 0.0
+        self._bridge_since: float = 0.0
+
+        self._m_date: Gtk.EventControllerMotion | None = None
+        self._m_time: Gtk.EventControllerMotion | None = None
+        self._m_pop: Gtk.EventControllerMotion | None = None
+
+        now = datetime.datetime.now()
+        self.cal_year = now.year
+        self.cal_month = now.month
+        self._rendered_cal_key: tuple[int, int, int, int, int] | None = None
+
+        self.bar_date_btn: Gtk.Button | None = None
+        self.bar_time_btn: Gtk.Button | None = None
+
+        # Clock popover widgets (24-hour, no World Clock)
+        self.lbl_tz_meta: Gtk.Label | None = None
+        self.lbl_hm: Gtk.Label | None = None
+        self.lbl_sec: Gtk.Label | None = None
+        self.lbl_date_sub: Gtk.Label | None = None
+        self.lbl_progress_pct: Gtk.Label | None = None
+        self.progress_area: Gtk.DrawingArea | None = None
+        self._day_progress_ratio: float = 0.0
+        self.lbl_sunrise: Gtk.Label | None = None
+        self.lbl_sunset: Gtk.Label | None = None
+        self.lbl_week: Gtk.Label | None = None
+
+        # Calendar + Weather popover widgets
+        self.cal_month_btn: Gtk.Button | None = None
+        self.lbl_cal_wk: Gtk.Label | None = None
+        self.cal_grid: Gtk.Grid | None = None
+        self.lbl_wx_loc: Gtk.Label | None = None
+        self.wx_icon_area: Gtk.DrawingArea | None = None
+        self._wx_icon_kind: str = "cloudy"
+        self.lbl_wx_temp: Gtk.Label | None = None
+        self.lbl_wx_cond: Gtk.Label | None = None
+        self.lbl_wx_feels: Gtk.Label | None = None
+        self.lbl_wx_hum: Gtk.Label | None = None
+        self.lbl_wx_wind: Gtk.Label | None = None
+        self.lbl_wx_rain: Gtk.Label | None = None
+
+    def do_activate(self) -> None:
+        if self.bar_win is not None:
+            return
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            prov,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+        self._build_bar_window()
+        self._build_popover_window()
+        self._start_socket_server()
+
+        self._update_bar_labels()
+        self._update_weather_ui()
+        self.weather.fetch_async(self._on_weather_updated)
+
+        GLib.timeout_add_seconds(5, self._on_bar_timer)
+        GLib.timeout_add_seconds(WEATHER_REFRESH_SEC, self._on_weather_timer)
+
+        self.bar_win.present()
+
+    def _build_bar_window(self) -> None:
+        win = Gtk.ApplicationWindow(application=self)
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_title("Hyprland Clock Bar")
+
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_namespace(win, "hypr-clock-bar")
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.TOP)
+        Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+        Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.TOP, 0)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        box.add_css_class("bar-strip")
+
+        self.bar_date_btn = Gtk.Button(label="Thu 03 Dec")
+        self.bar_date_btn.add_css_class("bar-btn")
+        self.bar_date_btn.add_css_class("bar-btn-date")
+        self.bar_date_btn.set_cursor_from_name("pointer")
+        self.bar_date_btn.set_focusable(False)
+        self.bar_date_btn.connect("clicked", lambda *_: self._on_bar_click("calendar"))
+        m_date = Gtk.EventControllerMotion()
+        m_date.connect("enter", lambda *_: self._on_bar_enter("calendar"))
+        m_date.connect("leave", lambda *_: self._on_bar_leave("calendar"))
+        self.bar_date_btn.add_controller(m_date)
+        self._m_date = m_date
+
+        self.bar_time_btn = Gtk.Button(label="17:10")
+        self.bar_time_btn.add_css_class("bar-btn")
+        self.bar_time_btn.add_css_class("bar-btn-time")
+        self.bar_time_btn.set_cursor_from_name("pointer")
+        self.bar_time_btn.set_focusable(False)
+        self.bar_time_btn.connect("clicked", lambda *_: self._on_bar_click("clock"))
+        m_time = Gtk.EventControllerMotion()
+        m_time.connect("enter", lambda *_: self._on_bar_enter("clock"))
+        m_time.connect("leave", lambda *_: self._on_bar_leave("clock"))
+        self.bar_time_btn.add_controller(m_time)
+        self._m_time = m_time
+
+        box.append(self.bar_date_btn)
+        box.append(self.bar_time_btn)
+        win.set_child(box)
+        self.bar_win = win
+
+    def _build_popover_window(self) -> None:
+        win = Gtk.ApplicationWindow(application=self)
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_title("Hyprland Clock Popover")
+
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_namespace(win, "hypr-clock-popover")
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+        Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.TOP, 34)
+
+        m_pop = Gtk.EventControllerMotion()
+        m_pop.connect("enter", lambda *_: self._on_pop_enter())
+        m_pop.connect("leave", lambda *_: self._on_pop_leave())
+        win.add_controller(m_pop)
+        self._m_pop = m_pop
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_pop_key)
+        win.add_controller(key_ctrl)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_vhomogeneous(False)
+        self.stack.set_hhomogeneous(False)
+        self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+
+        self.stack.add_named(self._build_clock_view(), "clock")
+        self.stack.add_named(self._build_calendar_view(), "calendar")
+
+        win.set_child(self.stack)
+        self.pop_win = win
+
+    def _build_clock_view(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.add_css_class("pop-outer")
+        outer.set_size_request(206, -1)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        card.add_css_class("pop-card")
+        outer.append(card)
+
+        # Header: LOCAL TIME | WIB · UTC+7
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl_t = Gtk.Label(label="LOCAL TIME", xalign=0.0)
+        lbl_t.add_css_class("hdr-title")
+        lbl_t.set_hexpand(True)
+        self.lbl_tz_meta = Gtk.Label(label="WIB · UTC+7", xalign=1.0)
+        self.lbl_tz_meta.add_css_class("hdr-meta")
+        hdr.append(lbl_t)
+        hdr.append(self.lbl_tz_meta)
+        card.append(hdr)
+
+        # Big clock + full date subtitle
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        time_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        time_row.set_valign(Gtk.Align.END)
+
+        self.lbl_hm = Gtk.Label(label="00:00", xalign=0.0)
+        self.lbl_hm.add_css_class("clock-hm")
+        self.lbl_hm.set_valign(Gtk.Align.END)
+
+        self.lbl_sec = Gtk.Label(label=":00", xalign=0.0)
+        self.lbl_sec.add_css_class("clock-sec")
+        self.lbl_sec.set_valign(Gtk.Align.END)
+
+        time_row.append(self.lbl_hm)
+        time_row.append(self.lbl_sec)
+        hero.append(time_row)
+
+        self.lbl_date_sub = Gtk.Label(label="Thursday, 03 December 2026", xalign=0.0)
+        self.lbl_date_sub.add_css_class("clock-date-sub")
+        hero.append(self.lbl_date_sub)
+        card.append(hero)
+
+        # Day progress (20-segment bar)
+        prog_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        prog_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl_dp = Gtk.Label(label="DAY PROGRESS", xalign=0.0)
+        lbl_dp.add_css_class("micro-lbl")
+        lbl_dp.set_hexpand(True)
+        self.lbl_progress_pct = Gtk.Label(label="0%", xalign=1.0)
+        self.lbl_progress_pct.add_css_class("micro-val")
+        prog_hdr.append(lbl_dp)
+        prog_hdr.append(self.lbl_progress_pct)
+        prog_box.append(prog_hdr)
+
+        self.progress_area = Gtk.DrawingArea()
+        self.progress_area.set_content_height(5)
+        self.progress_area.set_hexpand(True)
+        self.progress_area.set_draw_func(self._draw_day_progress)
+        prog_box.append(self.progress_area)
+        card.append(prog_box)
+
+        # 3-column grid: SUNRISE | SUNSET | WEEK
+        stat_grid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        stat_grid.set_homogeneous(True)
+        stat_grid.add_css_class("stat-grid")
+
+        self.lbl_sunrise = self._add_stat_cell(stat_grid, "SUNRISE", "--:--", False)
+        self.lbl_sunset = self._add_stat_cell(stat_grid, "SUNSET", "--:--", True)
+        self.lbl_week = self._add_stat_cell(stat_grid, "WEEK", "--", True)
+        card.append(stat_grid)
+        return outer
+
+    def _build_calendar_view(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.add_css_class("pop-outer")
+        outer.set_size_request(206, -1)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        card.add_css_class("pop-card")
+        outer.append(card)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.cal_month_btn = Gtk.Button(label="DECEMBER 2026")
+        self.cal_month_btn.add_css_class("hdr-title-btn")
+        self.cal_month_btn.set_halign(Gtk.Align.START)
+        self.cal_month_btn.set_hexpand(True)
+        self.cal_month_btn.set_cursor_from_name("pointer")
+        self.cal_month_btn.set_focusable(False)
+        self.cal_month_btn.set_tooltip_text("Click to return to current month · Scroll to change month")
+        self.cal_month_btn.connect("clicked", self._on_cal_reset_today)
+
+        self.lbl_cal_wk = Gtk.Label(label="WK 49", xalign=1.0)
+        self.lbl_cal_wk.add_css_class("hdr-meta")
+        hdr.append(self.cal_month_btn)
+        hdr.append(self.lbl_cal_wk)
+        card.append(hdr)
+
+        self.cal_grid = Gtk.Grid()
+        self.cal_grid.set_column_homogeneous(True)
+        self.cal_grid.set_row_homogeneous(True)
+        self.cal_grid.set_column_spacing(1)
+        self.cal_grid.set_row_spacing(1)
+
+        scroll_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll_ctrl.connect("scroll", self._on_cal_scroll)
+        self.cal_grid.add_controller(scroll_ctrl)
+        card.append(self.cal_grid)
+
+        div = Gtk.Box()
+        div.add_css_class("h-div")
+        card.append(div)
+
+        wx_btn = Gtk.Button()
+        wx_btn.add_css_class("wx-area")
+        wx_btn.set_cursor_from_name("pointer")
+        wx_btn.set_focusable(False)
+        wx_btn.set_tooltip_text("Click to refresh weather")
+        wx_btn.connect("clicked", self._on_weather_click_refresh)
+
+        wx_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.lbl_wx_loc = Gtk.Label(label="NOW · SURABAYA", xalign=0.0)
+        self.lbl_wx_loc.add_css_class("wx-loc")
+        wx_box.append(self.lbl_wx_loc)
+
+        wx_main = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        wx_left = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        wx_left.set_valign(Gtk.Align.CENTER)
+
+        self.wx_icon_area = Gtk.DrawingArea()
+        self.wx_icon_area.set_content_width(22)
+        self.wx_icon_area.set_content_height(22)
+        self.wx_icon_area.set_valign(Gtk.Align.CENTER)
+        self.wx_icon_area.set_draw_func(
+            lambda a, cr, w, h: _draw_weather_icon(a, cr, w, h, self._wx_icon_kind)
+        )
+
+        self.lbl_wx_temp = Gtk.Label(label="--°", xalign=0.0)
+        self.lbl_wx_temp.add_css_class("wx-temp")
+        self.lbl_wx_temp.set_valign(Gtk.Align.CENTER)
+
+        wx_left.append(self.wx_icon_area)
+        wx_left.append(self.lbl_wx_temp)
+
+        wx_right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        wx_right.set_hexpand(True)
+        wx_right.set_valign(Gtk.Align.CENTER)
+        self.lbl_wx_cond = Gtk.Label(label="Loading...", xalign=1.0)
+        self.lbl_wx_cond.add_css_class("wx-cond")
+        self.lbl_wx_feels = Gtk.Label(label="Feels like --°", xalign=1.0)
+        self.lbl_wx_feels.add_css_class("wx-feels")
+        wx_right.append(self.lbl_wx_cond)
+        wx_right.append(self.lbl_wx_feels)
+
+        wx_main.append(wx_left)
+        wx_main.append(wx_right)
+        wx_box.append(wx_main)
+
+        wx_stats = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        wx_stats.set_homogeneous(True)
+        wx_stats.add_css_class("stat-grid")
+        self.lbl_wx_hum = self._add_stat_cell(wx_stats, "HUMIDITY", "--%", False)
+        self.lbl_wx_wind = self._add_stat_cell(wx_stats, "WIND", "-- km/h", True)
+        self.lbl_wx_rain = self._add_stat_cell(wx_stats, "RAIN", "--%", True)
+        wx_box.append(wx_stats)
+
+        wx_btn.set_child(wx_box)
+        card.append(wx_btn)
+        return outer
+
+    def _add_stat_cell(
+        self, parent: Gtk.Box, title: str, initial: str, left_divider: bool
+    ) -> Gtk.Label:
+        cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        cell.add_css_class("stat-cell")
+        if left_divider:
+            cell.add_css_class("stat-cell-div")
+        k = Gtk.Label(label=title, xalign=0.0)
+        k.add_css_class("stat-k")
+        v = Gtk.Label(label=initial, xalign=0.0)
+        v.add_css_class("stat-v")
+        cell.append(k)
+        cell.append(v)
+        parent.append(cell)
+        return v
+
+    def _draw_day_progress(self, area, cr, width: int, height: int) -> None:
+        segments = 20
+        gap = 2.0
+        seg_w = max(2.0, (width - gap * (segments - 1)) / segments)
+        filled = int(round(self._day_progress_ratio * segments))
+        filled = max(0, min(segments, filled))
+        cr.set_antialias(cairo.ANTIALIAS_NONE)
+        for i in range(segments):
+            x = round(i * (seg_w + gap))
+            w = round((i + 1) * (seg_w + gap) - gap) - x
+            if w < 1:
+                w = 1
+            if i < filled:
+                cr.set_source_rgb(0.961, 0.961, 0.961)
+            else:
+                cr.set_source_rgb(0.11, 0.11, 0.11)
+            cr.rectangle(x, 0, w, height)
+            cr.fill()
+
+    def _update_bar_labels(self) -> None:
+        now = datetime.datetime.now().astimezone()
+        if self.bar_date_btn:
+            self.bar_date_btn.set_label(now.strftime("%a %d %b"))
+        if self.bar_time_btn:
+            self.bar_time_btn.set_label(now.strftime("%H:%M"))
+
+    def _update_clock_ui(self) -> None:
+        now = datetime.datetime.now().astimezone()
+        tz_abbr = now.tzname() or "LOCAL"
+        if self.lbl_tz_meta:
+            self.lbl_tz_meta.set_label(f"{tz_abbr} · {_format_utc_offset(now)}")
+        if self.lbl_hm:
+            self.lbl_hm.set_label(now.strftime("%H:%M"))
+        if self.lbl_sec:
+            self.lbl_sec.set_label(now.strftime(":%S"))
+        if self.lbl_date_sub:
+            self.lbl_date_sub.set_label(now.strftime("%A, %d %B %Y"))
+
+        secs_today = now.hour * 3600 + now.minute * 60 + now.second
+        self._day_progress_ratio = secs_today / 86400.0
+        pct = int(round(self._day_progress_ratio * 100))
+        if self.lbl_progress_pct:
+            self.lbl_progress_pct.set_label(f"{pct}%")
+        if self.progress_area:
+            self.progress_area.queue_draw()
+
+        if self.lbl_week:
+            self.lbl_week.set_label(str(now.isocalendar().week))
+
+        _state, wdata = self.weather.snapshot()
+        if self.lbl_sunrise:
+            self.lbl_sunrise.set_label(wdata.get("sunrise") or "--:--")
+        if self.lbl_sunset:
+            self.lbl_sunset.set_label(wdata.get("sunset") or "--:--")
+
+    def _update_calendar_ui(self, force: bool = False) -> None:
+        now = datetime.datetime.now()
+        key = (self.cal_year, self.cal_month, now.year, now.month, now.day)
+        if not force and self._rendered_cal_key == key:
+            return
+        self._rendered_cal_key = key
+
+        if self.cal_month_btn:
+            month_name = datetime.date(self.cal_year, self.cal_month, 1).strftime("%B %Y").upper()
+            self.cal_month_btn.set_label(month_name)
+        if self.lbl_cal_wk:
+            if self.cal_year == now.year and self.cal_month == now.month:
+                wk = now.isocalendar().week
+            else:
+                wk = datetime.date(self.cal_year, self.cal_month, 1).isocalendar().week
+            self.lbl_cal_wk.set_label(f"WK {wk:02d}")
+
+        if not self.cal_grid:
+            return
+        child = self.cal_grid.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.cal_grid.remove(child)
+            child = nxt
+
+        dows = ("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa")
+        for col, name in enumerate(dows):
+            lbl = Gtk.Label(label=name)
+            lbl.add_css_class("cal-dow")
+            self.cal_grid.attach(lbl, col, 0, 1, 1)
+
+        cal = calendar.Calendar(firstweekday=6)
+        weeks = cal.monthdatescalendar(self.cal_year, self.cal_month)
+        today_date = now.date()
+        for r_idx, week in enumerate(weeks, start=1):
+            for c_idx, d in enumerate(week):
+                lbl = Gtk.Label(label=str(d.day))
+                if d == today_date:
+                    lbl.add_css_class("cal-day-today")
+                elif d.month != self.cal_month:
+                    lbl.add_css_class("cal-day-dim")
+                else:
+                    lbl.add_css_class("cal-day")
+                self.cal_grid.attach(lbl, c_idx, r_idx, 1, 1)
+
+    def _update_weather_ui(self) -> None:
+        state, d = self.weather.snapshot()
+        loc = _read_location_config()
+        gps_on = bool(loc.get("enabled", True))
+        if state == "loading" and not d:
+            self._wx_icon_kind = "cloudy"
+            tag = "" if gps_on else " · LAST GPS"
+            if self.lbl_wx_loc:
+                self.lbl_wx_loc.set_label(f"NOW · {loc['city'].upper()}{tag}")
+            if self.lbl_wx_temp:
+                self.lbl_wx_temp.set_label("--°")
+            if self.lbl_wx_cond:
+                self.lbl_wx_cond.set_label("Loading...")
+            if self.lbl_wx_feels:
+                self.lbl_wx_feels.set_label("Fetching weather")
+            if self.lbl_wx_hum:
+                self.lbl_wx_hum.set_label("--%")
+            if self.lbl_wx_wind:
+                self.lbl_wx_wind.set_label("-- km/h")
+            if self.lbl_wx_rain:
+                self.lbl_wx_rain.set_label("--%")
+        elif state == "error" and not d:
+            self._wx_icon_kind = "cloudy"
+            if self.lbl_wx_loc:
+                self.lbl_wx_loc.set_label("NOW · OFFLINE")
+            if self.lbl_wx_temp:
+                self.lbl_wx_temp.set_label("--°")
+            if self.lbl_wx_cond:
+                self.lbl_wx_cond.set_label("Unavailable")
+            if self.lbl_wx_feels:
+                self.lbl_wx_feels.set_label("Click to retry")
+            if self.lbl_wx_hum:
+                self.lbl_wx_hum.set_label("--%")
+            if self.lbl_wx_wind:
+                self.lbl_wx_wind.set_label("-- km/h")
+            if self.lbl_wx_rain:
+                self.lbl_wx_rain.set_label("--%")
+        else:
+            self._wx_icon_kind = d.get("icon", "cloudy")
+            city = d.get("city", loc["city"].upper())
+            if not gps_on:
+                suffix = " · LAST GPS"
+            elif state == "cached":
+                suffix = " · CACHED"
+            else:
+                suffix = ""
+            if self.lbl_wx_loc:
+                self.lbl_wx_loc.set_label(f"NOW · {city}{suffix}")
+            if self.lbl_wx_temp:
+                self.lbl_wx_temp.set_label(f"{d.get('temp', '--')}°")
+            if self.lbl_wx_cond:
+                self.lbl_wx_cond.set_label(str(d.get("condition", "Clear")))
+            if self.lbl_wx_feels:
+                self.lbl_wx_feels.set_label(f"Feels like {d.get('feels', '--')}°")
+            if self.lbl_wx_hum:
+                self.lbl_wx_hum.set_label(f"{d.get('humidity', '--')}%")
+            if self.lbl_wx_wind:
+                self.lbl_wx_wind.set_label(f"{d.get('wind', '--')} km/h")
+            if self.lbl_wx_rain:
+                self.lbl_wx_rain.set_label(f"{d.get('rain', '--')}%")
+            if self.lbl_sunrise:
+                self.lbl_sunrise.set_label(d.get("sunrise") or "--:--")
+            if self.lbl_sunset:
+                self.lbl_sunset.set_label(d.get("sunset") or "--:--")
+
+        if self.wx_icon_area:
+            self.wx_icon_area.queue_draw()
+
+    # ---------- Hover / Pin / Popover Lifecycle ----------
+
+    def _cancel_hide(self) -> None:
+        if self._hide_source_id:
+            GLib.source_remove(self._hide_source_id)
+            self._hide_source_id = 0
+
+    def _start_watchdog(self) -> None:
+        self._outside_since = 0.0
+        self._bridge_since = 0.0
+        if not self._watchdog_source_id:
+            self._watchdog_source_id = GLib.timeout_add(
+                WATCHDOG_INTERVAL_MS, self._on_hover_watchdog
+            )
+
+    def _stop_watchdog(self) -> None:
+        self._outside_since = 0.0
+        self._bridge_since = 0.0
+        if self._watchdog_source_id:
+            GLib.source_remove(self._watchdog_source_id)
+            self._watchdog_source_id = 0
+
+    def _gtk_pointer_inside(self) -> bool:
+        return bool(
+            (self._m_date and self._m_date.contains_pointer())
+            or (self._m_time and self._m_time.contains_pointer())
+            or (self._m_pop and self._m_pop.contains_pointer())
+        )
+
+    def _on_hover_watchdog(self) -> bool:
+        if self.active_mode is None or not self.pop_win or not self.pop_win.get_visible():
+            self._watchdog_source_id = 0
+            return False
+
+        zone = _query_pointer_zone()
+        now = time.monotonic()
+
+        if zone is None:
+            # Fallback if Hyprland IPC socket is unavailable
+            if self.pinned_mode is not None:
+                return True
+            if self._gtk_pointer_inside():
+                self._outside_since = 0.0
+                return True
+            if self._outside_since == 0.0:
+                self._outside_since = now
+            elif (now - self._outside_since) >= WATCHDOG_OUTSIDE_SEC:
+                self._hide_popover()
+                return False
+            return True
+
+        if zone in ("bar", "pop"):
+            self._outside_since = 0.0
+            self._bridge_since = 0.0
+            if self.pinned_mode is not None:
+                self._ipc_seen_inside = True
+            return True
+
+        if zone == "bridge":
+            self._outside_since = 0.0
+            if self.pinned_mode is not None and not self._ipc_seen_inside:
+                return True
+            if self._bridge_since == 0.0:
+                self._bridge_since = now
+            elif (now - self._bridge_since) >= WATCHDOG_BRIDGE_SEC:
+                self._hide_popover()
+                return False
+            return True
+
+        # zone == "outside"
+        self._bridge_since = 0.0
+        if self.pinned_mode is not None and not self._ipc_seen_inside:
+            return True
+        if self._outside_since == 0.0:
+            self._outside_since = now
+        elif (now - self._outside_since) >= WATCHDOG_OUTSIDE_SEC:
+            self._hide_popover()
+            return False
+        return True
+
+    def _schedule_hide(self, delay_ms: int) -> None:
+        self._cancel_hide()
+        if self.pinned_mode is not None and not self._ipc_seen_inside:
+            return
+        self._hide_source_id = GLib.timeout_add(delay_ms, self._maybe_hide)
+
+    def _maybe_hide(self) -> bool:
+        self._hide_source_id = 0
+        if self.active_mode is None:
+            return False
+        if self.pinned_mode is not None and not self._ipc_seen_inside:
+            return False
+
+        zone = _query_pointer_zone()
+        if zone in ("bar", "pop"):
+            return False
+        if zone == "bridge":
+            self._schedule_hide(HIDE_DELAY_POP_MS)
+            return False
+        if zone == "outside":
+            self._hide_popover()
+            return False
+
+        if self.pointer_in_bar is None and not self.pointer_in_pop and not self._gtk_pointer_inside():
+            self._hide_popover()
+        return False
+
+    def _on_bar_enter(self, mode: str) -> None:
+        self.pointer_in_bar = mode
+        self._outside_since = 0.0
+        self._bridge_since = 0.0
+        self._cancel_hide()
+        self.pinned_mode = None
+        self._ipc_seen_inside = False
+        self._show_popover(mode)
+
+    def _on_bar_leave(self, mode: str) -> None:
+        if self.pointer_in_bar == mode:
+            self.pointer_in_bar = None
+        self._schedule_hide(HIDE_DELAY_BAR_MS)
+
+    def _on_pop_enter(self) -> None:
+        self.pointer_in_pop = True
+        self._outside_since = 0.0
+        self._bridge_since = 0.0
+        if self.pinned_mode is not None:
+            self._ipc_seen_inside = True
+        self._cancel_hide()
+
+    def _on_pop_leave(self) -> None:
+        self.pointer_in_pop = False
+        self._schedule_hide(HIDE_DELAY_POP_MS)
+
+    def _on_bar_click(self, mode: str) -> None:
+        self.pinned_mode = None
+        self._ipc_seen_inside = False
+        if self.active_mode == mode and self.pop_win and self.pop_win.get_visible():
+            self._hide_popover()
+        else:
+            self._show_popover(mode)
+
+    def _toggle_pin(self, mode: str) -> None:
+        if self.pinned_mode == mode and self.active_mode == mode:
+            self._hide_popover()
+        else:
+            self.pinned_mode = mode
+            self._ipc_seen_inside = False
+            self._show_popover(mode, take_keyboard=True)
+
+    def _on_pop_key(self, _ctrl, keyval, _keycode, _state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self._hide_popover()
+            return True
+        return False
+
+    def _show_popover(self, mode: str, take_keyboard: bool = False) -> None:
+        self._cancel_hide()
+        self.active_mode = mode
+        self._update_bar_labels()
+
+        if mode == "calendar":
+            self._update_calendar_ui()
+            self._update_weather_ui()
+            _state, d = self.weather.snapshot()
+            if not d or (time.time() - float(d.get("fetched_at", 0))) > 600:
+                self.weather.fetch_async(self._on_weather_updated)
+            self._stop_live_tick()
+        else:
+            self._update_clock_ui()
+            self._start_live_tick()
+
+        if self.stack:
+            self.stack.set_visible_child_name(mode)
+
+        if self.bar_date_btn:
+            if mode == "calendar":
+                self.bar_date_btn.add_css_class("active")
+            else:
+                self.bar_date_btn.remove_css_class("active")
+        if self.bar_time_btn:
+            if mode == "clock":
+                self.bar_time_btn.add_css_class("active")
+            else:
+                self.bar_time_btn.remove_css_class("active")
+
+        if self.pop_win:
+            kb = (
+                Gtk4LayerShell.KeyboardMode.ON_DEMAND
+                if take_keyboard
+                else Gtk4LayerShell.KeyboardMode.NONE
+            )
+            Gtk4LayerShell.set_keyboard_mode(self.pop_win, kb)
+            self.pop_win.set_default_size(-1, -1)
+            self.pop_win.present()
+
+        self._start_watchdog()
+
+    def _hide_popover(self) -> None:
+        self._cancel_hide()
+        self._stop_watchdog()
+        self._stop_live_tick()
+        self.active_mode = None
+        self.pinned_mode = None
+        self._ipc_seen_inside = False
+        self.pointer_in_bar = None
+        self.pointer_in_pop = False
+        if self.bar_date_btn:
+            self.bar_date_btn.remove_css_class("active")
+        if self.bar_time_btn:
+            self.bar_time_btn.remove_css_class("active")
+        if self.pop_win:
+            Gtk4LayerShell.set_keyboard_mode(self.pop_win, Gtk4LayerShell.KeyboardMode.NONE)
+            self.pop_win.set_visible(False)
+        now = datetime.datetime.now()
+        self.cal_year = now.year
+        self.cal_month = now.month
+
+    def _start_live_tick(self) -> None:
+        if not self._tick_source_id:
+            self._tick_source_id = GLib.timeout_add(1000, self._on_live_tick)
+
+    def _stop_live_tick(self) -> None:
+        if self._tick_source_id:
+            GLib.source_remove(self._tick_source_id)
+            self._tick_source_id = 0
+
+    def _on_live_tick(self) -> bool:
+        if self.active_mode != "clock":
+            self._tick_source_id = 0
+            return False
+        self._update_bar_labels()
+        self._update_clock_ui()
+        return True
+
+    def _on_bar_timer(self) -> bool:
+        self._update_bar_labels()
+        if self.active_mode == "calendar":
+            self._update_calendar_ui()
+        return True
+
+    def _on_weather_timer(self) -> bool:
+        self.weather.fetch_async(self._on_weather_updated)
+        return True
+
+    def _on_weather_updated(self) -> bool:
+        self._update_weather_ui()
+        if self.active_mode == "clock":
+            self._update_clock_ui()
+        return False
+
+    def _on_weather_click_refresh(self, *_args) -> None:
+        if self.lbl_wx_cond:
+            self.lbl_wx_cond.set_label("Updating...")
+        self.weather.fetch_async(self._on_weather_updated)
+
+    def _on_cal_reset_today(self, *_args) -> None:
+        now = datetime.datetime.now()
+        self.cal_year = now.year
+        self.cal_month = now.month
+        self._update_calendar_ui(force=True)
+
+    def _on_cal_scroll(self, _ctrl, _dx: float, dy: float) -> bool:
+        if dy > 0:
+            self.cal_month += 1
+            if self.cal_month > 12:
+                self.cal_month = 1
+                self.cal_year += 1
+        elif dy < 0:
+            self.cal_month -= 1
+            if self.cal_month < 1:
+                self.cal_month = 12
+                self.cal_year -= 1
+        self._update_calendar_ui(force=True)
+        return True
+
+    # ---------- Unix Socket IPC ----------
+
+    def _start_socket_server(self) -> None:
+        try:
+            if os.path.exists(SOCK_PATH):
+                os.unlink(SOCK_PATH)
+        except OSError:
+            pass
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCK_PATH)
+        os.chmod(SOCK_PATH, 0o600)
+        srv.listen(8)
+
+        def _loop() -> None:
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    data = conn.recv(256).decode("utf-8", errors="ignore").strip()
+                    conn.close()
+                    if data:
+                        GLib.idle_add(self._handle_ipc, data)
+                except Exception:
+                    break
+
+        threading.Thread(target=_loop, daemon=True).start()
+
+    def _handle_ipc(self, cmd: str) -> bool:
+        c = cmd.lower().strip()
+        if c in ("close", "hide"):
+            self.pinned_mode = None
+            self._hide_popover()
+        elif c == "calendar":
+            self._toggle_pin("calendar")
+        elif c == "clock":
+            self._toggle_pin("clock")
+        elif c == "show-calendar":
+            self.pinned_mode = "calendar"
+            self._ipc_seen_inside = False
+            self._show_popover("calendar")
+        elif c == "show-clock":
+            self.pinned_mode = "clock"
+            self._ipc_seen_inside = False
+            self._show_popover("clock")
+        elif c in ("refresh-weather", "location-changed"):
+            self._update_weather_ui()
+            if self.active_mode == "clock":
+                self._update_clock_ui()
+            self.weather.fetch_async(self._on_weather_updated)
+        return False
+
+
+def main() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    app = ClockPopoverApp()
+    app.run(None)
+
+
+if __name__ == "__main__":
+    main()

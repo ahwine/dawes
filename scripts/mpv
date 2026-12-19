@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+RUNTIME_LIB="$HOME/.local/share/mpv-runtime/usr/lib"
+# Auto-heal ICU SONAME symlinks after system-wide pacman -Syu updates
+if [ -d "$RUNTIME_LIB" ]; then
+    for base in libicuuc libicui18n libicudata; do
+        if [ ! -e "/usr/lib/${base}.so.78" ] && [ ! -e "$RUNTIME_LIB/${base}.so.78" ]; then
+            latest=$(ls /usr/lib/${base}.so.* 2>/dev/null | head -n1)
+            [ -n "$latest" ] && ln -sf "$latest" "$RUNTIME_LIB/${base}.so.78"
+        fi
+    done
+fi
+if [ -x /usr/bin/mpv ]; then
+    exec /usr/bin/mpv "$@"
+fi
+export LD_LIBRARY_PATH="${RUNTIME_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$HOME/.local/share/mpv-runtime/usr/bin/mpv" "$@"

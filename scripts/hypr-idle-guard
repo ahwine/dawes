@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CAFFEINE_STATE_FILE="/tmp/hypr-caffeine.state"
+CONTROL_STATE_FILE="$HOME/.config/hypr/control-center-state.json"
+
+is_caffeine_active() {
+    local now raw exp enabled
+    now=$(date +%s)
+
+    if [[ -r "$CAFFEINE_STATE_FILE" ]]; then
+        raw=$(tr -d '[:space:]' < "$CAFFEINE_STATE_FILE" 2>/dev/null || true)
+        exp="${raw%%.*}"
+        if [[ "$exp" =~ ^[0-9]+$ ]]; then
+            if (( exp == 0 || exp > now )); then
+                return 0
+            fi
+        fi
+    fi
+
+    if [[ -r "$CONTROL_STATE_FILE" ]] && command -v jq >/dev/null 2>&1; then
+        enabled=$(jq -r '.caffeine.enabled // false' "$CONTROL_STATE_FILE" 2>/dev/null || echo "false")
+        if [[ "$enabled" == "true" ]]; then
+            raw=$(jq -r '.caffeine.expire_time // 0' "$CONTROL_STATE_FILE" 2>/dev/null || echo "0")
+            exp="${raw%%.*}"
+            if [[ "$exp" =~ ^[0-9]+$ ]] && (( exp == 0 || exp > now )); then
+                return 0
+            fi
+        fi
+    fi
+
+    return 1
+}
+
+case "${1:-}" in
+    is-caffeine-on)
+        is_caffeine_active
+        ;;
+    is-caffeine-off)
+        ! is_caffeine_active
+        ;;
+    dpms-off)
+        if is_caffeine_active; then
+            exit 0
+        fi
+        exec hyprctl eval 'hl.dispatch(hl.dsp.dpms({ action = "off" }))'
+        ;;
+    lock-dpms-off)
+        if is_caffeine_active; then
+            exit 0
+        fi
+        if pgrep -x hyprlock >/dev/null 2>&1; then
+            exec hyprctl eval 'hl.dispatch(hl.dsp.dpms({ action = "off" }))'
+        fi
+        exit 0
+        ;;
+    lock)
+        if is_caffeine_active; then
+            exit 0
+        fi
+        exec "$HOME/.local/bin/lock"
+        ;;
+    dpms-on)
+        exec hyprctl eval 'hl.dispatch(hl.dsp.dpms({ action = "on" }))'
+        ;;
+    *)
+        echo "Usage: hypr-idle-guard {is-caffeine-on|is-caffeine-off|dpms-off|lock-dpms-off|lock|dpms-on}" >&2
+        exit 2
+        ;;
+esac

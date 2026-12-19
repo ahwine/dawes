@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Ensure Lutris-launched game windows stop completely when closed in Hyprland."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+
+def run_hyprctl(*args: str) -> str:
+    res = subprocess.run(
+        ["hyprctl", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.stdout.strip()
+
+
+def read_cmdline(pid: int) -> list[str]:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        return [part.decode("utf-8", errors="ignore") for part in raw.split(b"\0") if part]
+    except OSError:
+        return []
+
+
+def read_proc_stat(pid: int) -> list[str]:
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+            data = f.read()
+        rparen = data.rfind(")")
+        if rparen == -1:
+            return []
+        return data[rparen + 2 :].split()
+    except OSError:
+        return []
+
+
+def read_ppid(pid: int) -> int:
+    fields = read_proc_stat(pid)
+    try:
+        return int(fields[1]) if len(fields) > 1 else 0
+    except ValueError:
+        return 0
+
+
+def read_env_value(pid: int, key: str) -> str | None:
+    prefix = f"{key}=".encode("utf-8")
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw = f.read()
+        for entry in raw.split(b"\0"):
+            if entry.startswith(prefix):
+                return entry[len(prefix) :].decode("utf-8", errors="ignore")
+    except OSError:
+        pass
+    return None
+
+
+def is_lutris_wrapper_cmdline(cmdline: list[str]) -> bool:
+    if not cmdline:
+        return False
+    if cmdline[0].startswith("lutris-wrapper:"):
+        return True
+    return any(os.path.basename(arg) == "lutris-wrapper" for arg in cmdline[:2])
+
+
+def find_running_wrappers() -> list[tuple[int, str]]:
+    """Return list of (wrapper_pid, lutris_game_uuid) currently running."""
+    wrappers: list[tuple[int, str]] = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if is_lutris_wrapper_cmdline(read_cmdline(pid)):
+            uuid = read_env_value(pid, "LUTRIS_GAME_UUID") or ""
+            wrappers.append((pid, uuid))
+    return wrappers
+
+
+def find_game_target(win_pid: int, win_class: str) -> tuple[int | None, str | None]:
+    """Resolve (lutris_wrapper_pid, LUTRIS_GAME_UUID) for a window, if it is a Lutris game."""
+    wrapper_pid: int | None = None
+    game_uuid: str | None = None
+
+    if win_pid > 1 and os.path.isdir(f"/proc/{win_pid}"):
+        seen: set[int] = set()
+        cur = win_pid
+        while cur > 1 and cur not in seen:
+            seen.add(cur)
+            if not game_uuid:
+                game_uuid = read_env_value(cur, "LUTRIS_GAME_UUID")
+            if is_lutris_wrapper_cmdline(read_cmdline(cur)):
+                wrapper_pid = cur
+                break
+            cur = read_ppid(cur)
+
+        if game_uuid and not wrapper_pid:
+            for wpid, wuuid in find_running_wrappers():
+                if wuuid == game_uuid:
+                    wrapper_pid = wpid
+                    break
+
+        if wrapper_pid or game_uuid:
+            return wrapper_pid, game_uuid
+
+    # Fallback only when window lacks a valid host PID (container PID) or is clearly Wine/gamescope.
+    cls_lower = win_class.lower()
+    looks_like_wine_or_scope = (
+        cls_lower.endswith(".exe")
+        or cls_lower.startswith("steam_app_")
+        or cls_lower == "gamescope"
+        or cls_lower.startswith("wine")
+    )
+    if (win_pid <= 0 or looks_like_wine_or_scope) and cls_lower != "net.lutris.lutris":
+        wrappers = find_running_wrappers()
+        if len(wrappers) == 1:
+            wpid, wuuid = wrappers[0]
+            return wpid, (wuuid or None)
+
+    return None, None
+
+
+def pid_alive(pid: int) -> bool:
+    fields = read_proc_stat(pid)
+    return bool(fields) and fields[0] != "Z"
+
+
+def find_pids_with_uuid(game_uuid: str) -> list[int]:
+    pids: list[int] = []
+    self_pid = os.getpid()
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid or not pid_alive(pid):
+            continue
+        if read_env_value(pid, "LUTRIS_GAME_UUID") == game_uuid:
+            pids.append(pid)
+    return pids
+
+
+def game_still_running(wrapper_pid: int | None, game_uuid: str | None) -> bool:
+    if wrapper_pid and pid_alive(wrapper_pid):
+        return True
+    if game_uuid and find_pids_with_uuid(game_uuid):
+        return True
+    return False
+
+
+def wait_until_stopped(wrapper_pid: int | None, game_uuid: str | None, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not game_still_running(wrapper_pid, game_uuid):
+            return True
+        time.sleep(0.1)
+    return not game_still_running(wrapper_pid, game_uuid)
+
+
+def safe_kill(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def stop_lutris_game(wrapper_pid: int | None, game_uuid: str | None) -> None:
+    if wait_until_stopped(wrapper_pid, game_uuid, timeout=1.5):
+        return
+
+    # First SIGTERM signals lutris-wrapper to cleanly terminate all child processes.
+    if wrapper_pid and pid_alive(wrapper_pid):
+        safe_kill(wrapper_pid, signal.SIGTERM)
+        if wait_until_stopped(wrapper_pid, game_uuid, timeout=1.5):
+            return
+        # Second SIGTERM invokes lutris-wrapper's hard_sig_handler (SIGKILL on children).
+        safe_kill(wrapper_pid, signal.SIGTERM)
+        if wait_until_stopped(wrapper_pid, game_uuid, timeout=1.0):
+            return
+
+    if game_uuid:
+        for pid in find_pids_with_uuid(game_uuid):
+            safe_kill(pid, signal.SIGTERM)
+        if wait_until_stopped(wrapper_pid, game_uuid, timeout=0.8):
+            return
+        for pid in find_pids_with_uuid(game_uuid):
+            safe_kill(pid, signal.SIGKILL)
+
+
+def main() -> int:
+    if len(sys.argv) >= 2:
+        try:
+            win_pid = int(sys.argv[1])
+        except ValueError:
+            win_pid = -1
+        win_class = sys.argv[2] if len(sys.argv) >= 3 else ""
+    else:
+        raw = run_hyprctl("activewindow", "-j")
+        try:
+            info = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            info = {}
+        if not info:
+            return 0
+        win_pid = int(info.get("pid") or -1)
+        win_class = info.get("class") or ""
+        run_hyprctl("eval", "hl.dispatch(hl.dsp.window.close())")
+
+    wrapper_pid, game_uuid = find_game_target(win_pid, win_class)
+    if wrapper_pid or game_uuid:
+        stop_lutris_game(wrapper_pid, game_uuid)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

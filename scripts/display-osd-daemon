@@ -1,0 +1,1130 @@
+#!/usr/bin/env python3
+"""
+Resident Display Output Switcher OSD Daemon for Hyprland (Fn+F7 / Super+P / XF86Display).
+Provides Windows Project-style multi-monitor switching:
+  1. PC screen only
+  2. Duplicate
+  3. Extend
+  4. Second screen only
+Watches Hyprland socket2 monitor hotplug events to auto-recover internal display on unplug.
+"""
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+
+SOCK_PATH = "/tmp/hypr-display-osd.sock"
+COLORS_FILE = Path.home() / ".config/waybar/colors.css"
+MONITORS_LUA = Path.home() / ".config/hypr/modules/monitors.lua"
+STATE_FILE = Path.home() / ".config/hypr/display-osd-state.json"
+
+OTHER_MODALS = (
+    "/tmp/hypr-control-center.sock",
+    "/tmp/hypr-power-menu.sock",
+    "/tmp/hypr-notification-center.sock",
+    "/tmp/hypr-waypaper.sock",
+    "/tmp/hypr-emoji-picker.sock",
+    "/tmp/hypr-media-player.sock",
+)
+
+MODE_SPECS = (
+    {
+        "id": "internal",
+        "key": "1",
+        "shortcut_keys": ("1", "p", "P"),
+        "title": "PC screen only",
+        "desc_ready": "Use internal laptop screen only",
+        "desc_unavail": "Use internal laptop screen only",
+        "requires_ext": False,
+    },
+    {
+        "id": "duplicate",
+        "key": "2",
+        "shortcut_keys": ("2", "d", "D"),
+        "title": "Duplicate",
+        "desc_ready": "Mirror laptop screen on external display",
+        "desc_unavail": "Connect an external display to mirror",
+        "requires_ext": True,
+    },
+    {
+        "id": "extend",
+        "key": "3",
+        "shortcut_keys": ("3", "e", "E"),
+        "title": "Extend",
+        "desc_ready": "Span desktop across both displays",
+        "desc_unavail": "Connect an external display to extend",
+        "requires_ext": True,
+    },
+    {
+        "id": "external",
+        "key": "4",
+        "shortcut_keys": ("4", "s", "S"),
+        "title": "Second screen only",
+        "desc_ready": "Use external display and turn off laptop screen",
+        "desc_unavail": "Connect an external display first",
+        "requires_ext": True,
+    },
+)
+
+
+def get_theme_colors() -> dict:
+    colors = {
+        "bg": "#000000",
+        "fg": "#ffffff",
+        "accent": "#ffffff",
+        "muted": "#a8a8a8",
+        "hover": "#181818",
+        "sel": "#181818",
+        "ghost": "#666666",
+    }
+    if COLORS_FILE.exists():
+        try:
+            for line in COLORS_FILE.read_text(encoding="utf-8").splitlines():
+                if "@define-color" in line:
+                    parts = line.replace("@define-color", "").replace(";", "").split()
+                    if len(parts) >= 2:
+                        k, v = parts[0].strip(), parts[1].strip()
+                        if k in ("bg", "fg", "accent"):
+                            colors[k] = v
+        except Exception:
+            pass
+    return colors
+
+
+def close_other_modals() -> None:
+    def _worker():
+        for sp in OTHER_MODALS:
+            sock = Path(sp)
+            if sock.exists():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.05)
+                        s.connect(str(sock))
+                        s.sendall(b"hide\n")
+                except Exception:
+                    pass
+        try:
+            subprocess.Popen(
+                ["/usr/bin/zunder", "hide"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def run_cmd(cmd: list[str], timeout: float = 2.5) -> tuple[int, str, str]:
+    try:
+        r = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def _format_hz(hz: float) -> str:
+    if abs(hz - round(hz)) < 0.05:
+        return str(int(round(hz)))
+    return f"{hz:.2f}".rstrip("0").rstrip(".")
+
+
+def _format_scale(scale: float) -> str:
+    if abs(scale - round(scale)) < 0.01:
+        return str(int(round(scale)))
+    return f"{scale:.2f}".rstrip("0").rstrip(".")
+
+
+def _parse_mode_str(mode_str: str):
+    m = re.match(r"^\s*(\d+)x(\d+)@([0-9.]+)(?:Hz)?\s*$", str(mode_str), re.IGNORECASE)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), float(m.group(3))
+
+
+def load_saved_internal_spec() -> dict:
+    spec = {"mode": "1920x1080@165", "scale": "1", "transform": 0}
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("internal"), dict):
+                spec.update(data["internal"])
+        except Exception:
+            pass
+    if MONITORS_LUA.exists():
+        try:
+            txt = MONITORS_LUA.read_text(encoding="utf-8")
+            for line in txt.splitlines():
+                if 'output = "eDP-' in line and "disabled = true" not in line:
+                    m_mode = re.search(r'mode\s*=\s*"([^"]+)"', line)
+                    m_scale = re.search(r'scale\s*=\s*"([^"]+)"', line)
+                    m_tr = re.search(r"transform\s*=\s*(\d+)", line)
+                    if m_mode:
+                        spec["mode"] = m_mode.group(1)
+                    if m_scale:
+                        spec["scale"] = m_scale.group(1)
+                    if m_tr:
+                        spec["transform"] = int(m_tr.group(1))
+                    break
+        except Exception:
+            pass
+    return spec
+
+
+def save_osd_state(mode_id: str, internal_spec: dict) -> None:
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"last_mode": mode_id, "internal": internal_spec}, indent=2),
+            encoding="utf-8",
+        )
+        tmp.replace(STATE_FILE)
+    except Exception:
+        pass
+
+
+def _is_internal_name(name: str) -> bool:
+    return name.startswith(("eDP", "LVDS", "DSI"))
+
+
+def query_monitors_state() -> dict:
+    rc, out, err = run_cmd(["hyprctl", "-j", "monitors", "all"], timeout=2.0)
+    if rc != 0 or not out:
+        return {
+            "ok": False,
+            "error": err or "Unable to query Hyprland display outputs",
+            "internal": None,
+            "externals": [],
+            "active_mode": "internal",
+        }
+    try:
+        items = json.loads(out)
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": f"Invalid monitor JSON: {e}",
+            "internal": None,
+            "externals": [],
+            "active_mode": "internal",
+        }
+
+    if not items:
+        return {
+            "ok": False,
+            "error": "No display outputs reported by Hyprland",
+            "internal": None,
+            "externals": [],
+            "active_mode": "internal",
+        }
+
+    internal = next((m for m in items if _is_internal_name(m.get("name", ""))), items[0])
+    externals = [m for m in items if m.get("name") != internal.get("name")]
+
+    int_enabled = not bool(internal.get("disabled", False))
+    active_exts = [m for m in externals if not bool(m.get("disabled", False))]
+
+    if not externals or (int_enabled and not active_exts):
+        active_mode = "internal"
+    elif not int_enabled and active_exts:
+        active_mode = "external"
+    else:
+        mirrored = any(
+            (m.get("mirrorOf") not in (None, "", "none"))
+            for m in active_exts
+        ) or (internal.get("mirrorOf") not in (None, "", "none"))
+        active_mode = "duplicate" if mirrored else "extend"
+
+    # Save live internal mode whenever internal screen is active
+    if int_enabled:
+        w = int(internal.get("width", 1920))
+        h = int(internal.get("height", 1080))
+        hz = float(internal.get("refreshRate", 165.0))
+        sc = float(internal.get("scale", 1.0))
+        tr = int(internal.get("transform", 0))
+        saved = {
+            "mode": f"{w}x{h}@{_format_hz(hz)}",
+            "scale": _format_scale(sc),
+            "transform": tr,
+        }
+        save_osd_state(active_mode, saved)
+
+    return {
+        "ok": True,
+        "error": "",
+        "internal": internal,
+        "externals": externals,
+        "active_mode": active_mode,
+    }
+
+
+def _best_mode_for_monitor(mon: dict) -> tuple[int, int, str]:
+    avail = mon.get("availableModes") or []
+    best = None
+    for ms in avail:
+        parsed = _parse_mode_str(ms)
+        if parsed:
+            w, h, r = parsed
+            cand = (w * h, r, w, h, f"{w}x{h}@{_format_hz(r)}")
+            if best is None or cand > best:
+                best = cand
+    if best:
+        return best[2], best[3], best[4]
+    w = int(mon.get("width") or 1920)
+    h = int(mon.get("height") or 1080)
+    r = float(mon.get("refreshRate") or 60.0)
+    return w, h, f"{w}x{h}@{_format_hz(r)}"
+
+
+def _eval_or_keyword_monitor(lua_stmt: str, kw_spec: str) -> None:
+    rc, out, _ = run_cmd(["hyprctl", "eval", lua_stmt], timeout=2.5)
+    if rc != 0 or out != "ok":
+        run_cmd(["hyprctl", "keyword", "monitor", kw_spec], timeout=2.5)
+
+
+def _write_monitors_lua(lines: list[str]) -> None:
+    try:
+        MONITORS_LUA.parent.mkdir(parents=True, exist_ok=True)
+        tmp = MONITORS_LUA.with_suffix(".lua.tmp")
+        content = "-- Monitor configuration (managed by Display Switcher & Control Center)\n" + "\n".join(lines) + "\n"
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(MONITORS_LUA)
+    except Exception:
+        pass
+
+
+def apply_projection_mode(mode_id: str) -> tuple[bool, str]:
+    state = query_monitors_state()
+    if not state["ok"] or not state["internal"]:
+        return False, state["error"] or "Cannot read monitor state"
+
+    internal = state["internal"]
+    externals = state["externals"]
+    int_name = internal.get("name", "eDP-1")
+    int_spec = load_saved_internal_spec()
+    int_mode = int_spec.get("mode", "1920x1080@165")
+    int_scale = str(int_spec.get("scale", "1"))
+    int_tr = int(int_spec.get("transform", 0))
+
+    parsed_int = _parse_mode_str(int_mode)
+    int_w = parsed_int[0] if parsed_int else int(internal.get("width") or 1920)
+    try:
+        sc_f = max(0.5, float(int_scale))
+    except ValueError:
+        sc_f = 1.0
+    int_logical_w = max(640, int(round(int_w / sc_f)))
+
+    if mode_id != "internal" and not externals:
+        return False, "Connect an external monitor (HDMI / DisplayPort) first."
+
+    lua_lines = []
+
+    if mode_id == "internal":
+        _eval_or_keyword_monitor(
+            f'hl.monitor({{ output = "{int_name}", mode = "{int_mode}", position = "0x0", scale = "{int_scale}", transform = {int_tr} }})',
+            f"{int_name},{int_mode},0x0,{int_scale},transform,{int_tr}",
+        )
+        lua_lines.append(
+            f'hl.monitor({{ output = "{int_name}", mode = "{int_mode}", position = "0x0", scale = "{int_scale}", transform = {int_tr} }})'
+        )
+        for ext in externals:
+            en = ext.get("name")
+            if en:
+                _eval_or_keyword_monitor(
+                    f'hl.monitor({{ output = "{en}", disabled = true }})',
+                    f"{en},disable",
+                )
+                lua_lines.append(f'hl.monitor({{ output = "{en}", disabled = true }})')
+        lua_lines.append('hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })')
+        _write_monitors_lua(lua_lines)
+        save_osd_state("internal", int_spec)
+        return True, f"PC screen only active ({int_name})"
+
+    if mode_id == "duplicate":
+        _eval_or_keyword_monitor(
+            f'hl.monitor({{ output = "{int_name}", mode = "{int_mode}", position = "0x0", scale = "{int_scale}", transform = {int_tr} }})',
+            f"{int_name},{int_mode},0x0,{int_scale},transform,{int_tr}",
+        )
+        lua_lines.append(
+            f'hl.monitor({{ output = "{int_name}", mode = "{int_mode}", position = "0x0", scale = "{int_scale}", transform = {int_tr} }})'
+        )
+        ext_names = []
+        for ext in externals:
+            en = ext.get("name")
+            if not en:
+                continue
+            ext_names.append(en)
+            _, _, emode = _best_mode_for_monitor(ext)
+            _eval_or_keyword_monitor(
+                f'hl.monitor({{ output = "{en}", mode = "{emode}", position = "0x0", scale = "1", mirror = "{int_name}" }})',
+                f"{en},{emode},0x0,1,mirror,{int_name}",
+            )
+            lua_lines.append(
+                f'hl.monitor({{ output = "{en}", mode = "{emode}", position = "0x0", scale = "1", mirror = "{int_name}" }})'
+            )
+        _write_monitors_lua(lua_lines)
+        save_osd_state("duplicate", int_spec)
+        return True, f"Duplicating {int_name} to {', '.join(ext_names)}"
+
+    if mode_id == "extend":
+        _eval_or_keyword_monitor(
+            f'hl.monitor({{ output = "{int_name}", mode = "{int_mode}", position = "0x0", scale = "{int_scale}", transform = {int_tr} }})',
+            f"{int_name},{int_mode},0x0,{int_scale},transform,{int_tr}",
+        )
+        lua_lines.append(
+            f'hl.monitor({{ output = "{int_name}", mode = "{int_mode}", position = "0x0", scale = "{int_scale}", transform = {int_tr} }})'
+        )
+        cur_x = int_logical_w
+        ext_names = []
+        for ext in externals:
+            en = ext.get("name")
+            if not en:
+                continue
+            ext_names.append(en)
+            ew, _, emode = _best_mode_for_monitor(ext)
+            # Clear mirror state cleanly if previously mirroring
+            if ext.get("mirrorOf") not in (None, "", "none"):
+                _eval_or_keyword_monitor(
+                    f'hl.monitor({{ output = "{en}", disabled = true }})',
+                    f"{en},disable",
+                )
+            _eval_or_keyword_monitor(
+                f'hl.monitor({{ output = "{en}", mode = "{emode}", position = "{cur_x}x0", scale = "1" }})',
+                f"{en},{emode},{cur_x}x0,1",
+            )
+            lua_lines.append(
+                f'hl.monitor({{ output = "{en}", mode = "{emode}", position = "{cur_x}x0", scale = "1" }})'
+            )
+            cur_x += max(640, ew)
+        _write_monitors_lua(lua_lines)
+        save_osd_state("extend", int_spec)
+        return True, f"Extended desktop across {int_name} and {', '.join(ext_names)}"
+
+    if mode_id == "external":
+        cur_x = 0
+        ext_names = []
+        for ext in externals:
+            en = ext.get("name")
+            if not en:
+                continue
+            ext_names.append(en)
+            ew, _, emode = _best_mode_for_monitor(ext)
+            if ext.get("mirrorOf") not in (None, "", "none"):
+                _eval_or_keyword_monitor(
+                    f'hl.monitor({{ output = "{en}", disabled = true }})',
+                    f"{en},disable",
+                )
+            _eval_or_keyword_monitor(
+                f'hl.monitor({{ output = "{en}", mode = "{emode}", position = "{cur_x}x0", scale = "1" }})',
+                f"{en},{emode},{cur_x}x0,1",
+            )
+            lua_lines.append(
+                f'hl.monitor({{ output = "{en}", mode = "{emode}", position = "{cur_x}x0", scale = "1" }})'
+            )
+            cur_x += max(640, ew)
+
+        # Verify at least one external display is actually enabled before turning off internal panel
+        time.sleep(0.15)
+        verify = query_monitors_state()
+        active_ext_ok = any(not bool(m.get("disabled", False)) for m in verify.get("externals", []))
+        if not active_ext_ok:
+            _eval_or_keyword_monitor(
+                f'hl.monitor({{ output = "{int_name}", mode = "{int_mode}", position = "0x0", scale = "{int_scale}", transform = {int_tr} }})',
+                f"{int_name},{int_mode},0x0,{int_scale},transform,{int_tr}",
+            )
+            return False, "External display failed to activate; kept laptop screen on."
+
+        _eval_or_keyword_monitor(
+            f'hl.monitor({{ output = "{int_name}", disabled = true }})',
+            f"{int_name},disable",
+        )
+        lua_lines.insert(0, f'hl.monitor({{ output = "{int_name}", disabled = true }})')
+        _write_monitors_lua(lua_lines)
+        save_osd_state("external", int_spec)
+        return True, f"Second screen only active ({', '.join(ext_names)})"
+
+    return False, f"Unknown display mode: {mode_id}"
+
+
+def render_svg_texture(svg_str: str) -> Gdk.Texture:
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg_str.encode("utf-8"))
+    loader.close()
+    return Gdk.Texture.new_for_pixbuf(loader.get_pixbuf())
+
+
+def build_projection_icon_svg(mode_id: str, primary_col: str, dim_col: str, fill_bg: str) -> str:
+    # Geometric dual-display diagram: left = laptop panel, right = external monitor
+    if mode_id == "internal":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" width="32" height="22" viewBox="0 0 32 22">
+          <rect x="2" y="5" width="13" height="10" fill="{primary_col}" stroke="{primary_col}" stroke-width="1.4"/>
+          <line x1="0.5" y1="17" x2="16.5" y2="17" stroke="{primary_col}" stroke-width="1.6"/>
+          <rect x="18" y="3" width="12" height="10" fill="none" stroke="{dim_col}" stroke-width="1.2" stroke-dasharray="2,1.5"/>
+          <line x1="24" y1="13" x2="24" y2="17" stroke="{dim_col}" stroke-width="1.2"/>
+          <line x1="21" y1="17" x2="27" y2="17" stroke="{dim_col}" stroke-width="1.2"/>
+        </svg>"""
+    if mode_id == "duplicate":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" width="32" height="22" viewBox="0 0 32 22">
+          <rect x="2" y="6" width="12" height="9" fill="{primary_col}" stroke="{primary_col}" stroke-width="1.3"/>
+          <rect x="5" y="8.5" width="6" height="4" fill="{fill_bg}"/>
+          <line x1="0.5" y1="17" x2="15.5" y2="17" stroke="{primary_col}" stroke-width="1.5"/>
+          <rect x="17" y="3" width="13" height="10" fill="{primary_col}" stroke="{primary_col}" stroke-width="1.3"/>
+          <rect x="20.5" y="6" width="6" height="4" fill="{fill_bg}"/>
+          <line x1="23.5" y1="13" x2="23.5" y2="17" stroke="{primary_col}" stroke-width="1.4"/>
+          <line x1="20" y1="17" x2="27" y2="17" stroke="{primary_col}" stroke-width="1.4"/>
+        </svg>"""
+    if mode_id == "extend":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" width="32" height="22" viewBox="0 0 32 22">
+          <rect x="2" y="6" width="12" height="9" fill="none" stroke="{primary_col}" stroke-width="1.4"/>
+          <line x1="0.5" y1="17" x2="15.5" y2="17" stroke="{primary_col}" stroke-width="1.5"/>
+          <rect x="17" y="3" width="13" height="10" fill="none" stroke="{primary_col}" stroke-width="1.4"/>
+          <line x1="23.5" y1="13" x2="23.5" y2="17" stroke="{primary_col}" stroke-width="1.4"/>
+          <line x1="20" y1="17" x2="27" y2="17" stroke="{primary_col}" stroke-width="1.4"/>
+          <line x1="5" y1="10" x2="26" y2="8" stroke="{primary_col}" stroke-width="1.5"/>
+          <polyline points="23,5.8 26.5,8 23.4,10.6" fill="none" stroke="{primary_col}" stroke-width="1.4"/>
+        </svg>"""
+    # external ("Second screen only")
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="32" height="22" viewBox="0 0 32 22">
+      <rect x="2" y="5" width="13" height="10" fill="none" stroke="{dim_col}" stroke-width="1.2" stroke-dasharray="2,1.5"/>
+      <line x1="0.5" y1="17" x2="16.5" y2="17" stroke="{dim_col}" stroke-width="1.2"/>
+      <rect x="18" y="3" width="12" height="10" fill="{primary_col}" stroke="{primary_col}" stroke-width="1.4"/>
+      <line x1="24" y1="13" x2="24" y2="17" stroke="{primary_col}" stroke-width="1.4"/>
+      <line x1="20.5" y1="17" x2="27.5" y2="17" stroke="{primary_col}" stroke-width="1.5"/>
+    </svg>"""
+
+
+def build_css() -> bytes:
+    c = get_theme_colors()
+    css = f"""
+    * {{
+        font-family: "JetBrainsMono Nerd Font", monospace;
+        border-radius: 0px;
+        box-shadow: none;
+    }}
+
+    window, window.csd, window.background, .background {{
+        background-color: {c['bg']};
+        background: {c['bg']};
+        color: {c['fg']};
+        border: 1px solid #666666;
+    }}
+
+    .osd-title {{
+        font-size: 13px;
+        font-weight: 800;
+        color: {c['fg']};
+        letter-spacing: 0.4px;
+    }}
+
+    .count-badge {{
+        font-size: 10px;
+        font-weight: 700;
+        color: {c['fg']};
+        background-color: #0a0a0a;
+        border: 1px solid #666666;
+        padding: 2px 7px;
+    }}
+
+    .status-banner {{
+        font-size: 10.5px;
+        font-weight: 600;
+        color: #a8a8a8;
+        background-color: #050505;
+        border: 1px solid #383838;
+        padding: 6px 8px;
+    }}
+
+    .status-banner.status-error {{
+        color: #ffffff;
+        border-color: #ef4444;
+        background-color: #1f0a0d;
+    }}
+
+    .mode-card {{
+        background-color: #0a0a0a;
+        background-image: none;
+        border: 1px solid #666666;
+        padding: 9px 11px;
+        min-height: 54px;
+        transition: background-color 90ms linear, border-color 90ms linear;
+    }}
+
+    .mode-card:hover {{
+        background-color: #181818;
+        border-color: #ffffff;
+    }}
+
+    .mode-card:focus-visible {{
+        background-color: #181818;
+        border-color: #ffffff;
+        outline: 2px solid #ffffff;
+        outline-offset: -2px;
+    }}
+
+    .mode-card:active {{
+        background-color: #242424;
+        border-color: #ffffff;
+    }}
+
+    .mode-card.mode-active {{
+        background-color: #ffffff;
+        border: 1px solid #ffffff;
+    }}
+
+    .mode-card.mode-active:hover {{
+        background-color: #eaeaea;
+    }}
+
+    .mode-card.mode-active:focus-visible {{
+        background-color: #ffffff;
+        outline: 2px solid #000000;
+        outline-offset: -3px;
+    }}
+
+    .mode-card:disabled {{
+        background-color: #050505;
+        border: 1px dashed #3a3a3a;
+        opacity: 1.0;
+    }}
+
+    .mode-title {{
+        font-size: 12px;
+        font-weight: 700;
+        color: #ffffff;
+    }}
+
+    .mode-sub {{
+        font-size: 10px;
+        font-weight: 500;
+        color: #a8a8a8;
+    }}
+
+    .mode-card:hover .mode-sub,
+    .mode-card:focus-visible .mode-sub {{
+        color: #cfcfcf;
+    }}
+
+    .mode-card.mode-active .mode-title {{
+        color: #000000;
+    }}
+
+    .mode-card.mode-active .mode-sub {{
+        color: #262626;
+    }}
+
+    .mode-card:disabled .mode-title {{
+        color: #808080;
+    }}
+
+    .mode-card:disabled .mode-sub {{
+        color: #808080;
+    }}
+
+    .key-tag {{
+        font-size: 10px;
+        font-weight: 700;
+        color: #a8a8a8;
+        border: 1px solid #666666;
+        background-color: #000000;
+        padding: 1px 6px;
+    }}
+
+    .mode-card.mode-active .key-tag {{
+        color: #000000;
+        background-color: #ffffff;
+        border: 1px solid #000000;
+    }}
+
+    .mode-card:disabled .key-tag {{
+        color: #808080;
+        border-color: #3a3a3a;
+        background-color: #050505;
+    }}
+
+    .footer-hint {{
+        font-size: 10px;
+        font-weight: 600;
+        color: #a8a8a8;
+        padding-top: 2px;
+    }}
+
+    @media (prefers-reduced-motion: reduce) {{
+        .mode-card {{
+            transition: none;
+        }}
+    }}
+    """
+    return css.encode("utf-8")
+
+
+class DisplayOSDWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.add_css_class("hypr-panel")
+        self.set_title("Display Switcher")
+        self.set_default_size(390, 436)
+        self.set_size_request(390, 436)
+        self.set_resizable(False)
+        self.connect("close-request", self.on_close_request)
+
+        self._active_mode = "internal"
+        self._has_ext = False
+        self._applying = False
+        self._hide_timer_id = None
+        self.cards = {}
+        self.icon_textures = {}
+        self._build_icon_cache()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(16)
+        root.set_margin_bottom(14)
+        root.set_margin_start(16)
+        root.set_margin_end(16)
+        self.set_child(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_title = Gtk.Label(label="Project Display", xalign=0)
+        lbl_title.set_css_classes(["osd-title"])
+        lbl_title.set_hexpand(True)
+        self.lbl_count = Gtk.Label(label="Checking...", xalign=1)
+        self.lbl_count.set_css_classes(["count-badge"])
+        hdr.append(lbl_title)
+        hdr.append(self.lbl_count)
+        root.append(hdr)
+
+        self.lbl_status = Gtk.Label(label="Checking connected displays...", xalign=0)
+        self.lbl_status.set_css_classes(["status-banner"])
+        self.lbl_status.set_wrap(True)
+        self.lbl_status.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        root.append(self.lbl_status)
+
+        cards_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        cards_box.set_vexpand(True)
+        root.append(cards_box)
+
+        for spec in MODE_SPECS:
+            mid = spec["id"]
+            btn = Gtk.Button()
+            btn.set_css_classes(["mode-card"])
+            btn.set_cursor_from_name("pointer")
+            btn.update_property(
+                [Gtk.AccessibleProperty.LABEL],
+                [f"{spec['title']}: {spec['desc_ready']}"],
+            )
+            btn.connect("clicked", lambda _b, m=mid: self.trigger_mode(m))
+
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.set_valign(Gtk.Align.CENTER)
+
+            img = Gtk.Image.new_from_paintable(self.icon_textures[mid]["normal"])
+            img.set_pixel_size(28)
+            img.set_size_request(32, 22)
+            row.append(img)
+
+            txt_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            txt_col.set_hexpand(True)
+            lbl_m_title = Gtk.Label(label=spec["title"], xalign=0)
+            lbl_m_title.set_css_classes(["mode-title"])
+            lbl_m_sub = Gtk.Label(label=spec["desc_ready"], xalign=0)
+            lbl_m_sub.set_css_classes(["mode-sub"])
+            lbl_m_sub.set_wrap(True)
+            lbl_m_sub.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            txt_col.append(lbl_m_title)
+            txt_col.append(lbl_m_sub)
+            row.append(txt_col)
+
+            lbl_tag = Gtk.Label(label=spec["key"], xalign=0.5)
+            lbl_tag.set_css_classes(["key-tag"])
+            lbl_tag.set_valign(Gtk.Align.CENTER)
+            row.append(lbl_tag)
+
+            btn.set_child(row)
+            cards_box.append(btn)
+            self.cards[mid] = {
+                "spec": spec,
+                "btn": btn,
+                "img": img,
+                "sub": lbl_m_sub,
+                "tag": lbl_tag,
+            }
+
+        lbl_hint = Gtk.Label(
+            label="FN+F7 / ↑↓ CYCLE  •  ↵ APPLY  •  1-4 SELECT  •  ESC CLOSE",
+            xalign=0,
+        )
+        lbl_hint.set_css_classes(["footer-hint"])
+        root.append(lbl_hint)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self.on_key_pressed)
+        self.add_controller(key_ctrl)
+
+    def _build_icon_cache(self) -> None:
+        self.icon_textures = {}
+        for spec in MODE_SPECS:
+            mid = spec["id"]
+            self.icon_textures[mid] = {
+                "normal": render_svg_texture(build_projection_icon_svg(mid, "#ffffff", "#666666", "#0a0a0a")),
+                "active": render_svg_texture(build_projection_icon_svg(mid, "#000000", "#555555", "#ffffff")),
+                "disabled": render_svg_texture(build_projection_icon_svg(mid, "#808080", "#444444", "#050505")),
+            }
+
+    def _enabled_mode_ids(self) -> list[str]:
+        return [
+            s["id"]
+            for s in MODE_SPECS
+            if (not s["requires_ext"]) or self._has_ext
+        ]
+
+    def _cancel_hide_timer(self) -> None:
+        if self._hide_timer_id is not None:
+            GLib.source_remove(self._hide_timer_id)
+            self._hide_timer_id = None
+
+    def hide_osd(self) -> None:
+        self._cancel_hide_timer()
+        self.set_visible(False)
+
+    def on_close_request(self, _win) -> bool:
+        self.hide_osd()
+        return True
+
+    def refresh_from_system(self, focus_target: str | None = None) -> None:
+        state = query_monitors_state()
+        self._apply_queried_state(state, focus_target=focus_target)
+
+    def _apply_queried_state(self, state: dict, focus_target: str | None = None) -> None:
+        if not state.get("ok"):
+            self.lbl_count.set_text("Error")
+            self.lbl_status.set_css_classes(["status-banner", "status-error"])
+            self.lbl_status.set_text(state.get("error") or "Display query failed")
+            return
+
+        internal = state["internal"]
+        externals = state["externals"]
+        self._has_ext = len(externals) > 0
+        self._active_mode = state["active_mode"]
+
+        total = 1 + len(externals)
+        self.lbl_count.set_text(f"{total} Display" if total == 1 else f"{total} Displays")
+        self.lbl_status.set_css_classes(["status-banner"])
+
+        int_name = internal.get("name", "eDP-1")
+        if externals:
+            ext_desc = ", ".join(m.get("name", "External") for m in externals)
+            self.lbl_status.set_text(f"Internal: {int_name}  •  External: {ext_desc}")
+        else:
+            w = int(internal.get("width", 1920))
+            h = int(internal.get("height", 1080))
+            hz = _format_hz(float(internal.get("refreshRate", 165.0)))
+            self.lbl_status.set_text(f"Internal: {int_name} ({w}x{h} @ {hz}Hz)  •  No external monitor")
+
+        for spec in MODE_SPECS:
+            mid = spec["id"]
+            c = self.cards[mid]
+            btn = c["btn"]
+            enabled = (not spec["requires_ext"]) or self._has_ext
+            is_active = (mid == self._active_mode) and enabled
+
+            btn.set_sensitive(enabled)
+            btn.set_cursor_from_name("pointer" if enabled else "not-allowed")
+            c["sub"].set_text(spec["desc_ready"] if enabled else spec["desc_unavail"])
+
+            if is_active:
+                btn.set_css_classes(["mode-card", "mode-active"])
+                c["img"].set_from_paintable(self.icon_textures[mid]["active"])
+                c["tag"].set_text("ACTIVE")
+            elif enabled:
+                btn.set_css_classes(["mode-card"])
+                c["img"].set_from_paintable(self.icon_textures[mid]["normal"])
+                c["tag"].set_text(spec["key"])
+            else:
+                btn.set_css_classes(["mode-card"])
+                c["img"].set_from_paintable(self.icon_textures[mid]["disabled"])
+                c["tag"].set_text("--")
+
+        target_id = focus_target if (focus_target in self._enabled_mode_ids()) else self._active_mode
+        if target_id not in self._enabled_mode_ids():
+            target_id = "internal"
+        target_btn = self.cards[target_id]["btn"]
+        target_btn.grab_focus()
+        GLib.idle_add(lambda b=target_btn: (b.grab_focus(), False)[1])
+
+    def show_osd(self) -> None:
+        self._cancel_hide_timer()
+        self.set_visible(True)
+        self.present()
+        close_other_modals()
+        self.refresh_from_system()
+
+    def cycle_focus_or_show(self) -> None:
+        self._cancel_hide_timer()
+        if not self.get_visible():
+            self.show_osd()
+            return
+
+        enabled_ids = self._enabled_mode_ids()
+        if len(enabled_ids) <= 1:
+            self.lbl_status.set_css_classes(["status-banner"])
+            self.lbl_status.set_text("Only internal screen connected. Plug in HDMI/DP to switch modes.")
+            self.cards["internal"]["btn"].grab_focus()
+            return
+
+        cur_focus = self.get_focus()
+        cur_id = self._active_mode
+        for mid, c in self.cards.items():
+            if c["btn"] is cur_focus:
+                cur_id = mid
+                break
+        idx = enabled_ids.index(cur_id) if cur_id in enabled_ids else 0
+        nxt_id = enabled_ids[(idx + 1) % len(enabled_ids)]
+        self.cards[nxt_id]["btn"].grab_focus()
+
+    def _move_focus(self, delta: int) -> None:
+        enabled_ids = self._enabled_mode_ids()
+        if not enabled_ids:
+            return
+        cur_focus = self.get_focus()
+        cur_id = enabled_ids[0]
+        for mid in enabled_ids:
+            if self.cards[mid]["btn"] is cur_focus:
+                cur_id = mid
+                break
+        nxt_id = enabled_ids[(enabled_ids.index(cur_id) + delta) % len(enabled_ids)]
+        self.cards[nxt_id]["btn"].grab_focus()
+
+    def on_key_pressed(self, _ctrl, keyval, _keycode, state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.hide_osd()
+            return True
+
+        if keyval in (Gdk.KEY_Down, Gdk.KEY_j, Gdk.KEY_Tab):
+            if keyval == Gdk.KEY_Tab and (state & Gdk.ModifierType.SHIFT_MASK):
+                self._move_focus(-1)
+            else:
+                self._move_focus(1)
+            return True
+
+        if keyval in (Gdk.KEY_Up, Gdk.KEY_k, Gdk.KEY_ISO_Left_Tab):
+            self._move_focus(-1)
+            return True
+
+        # Super+P or XF86Display while open cycles to the next mode like Windows Win+P
+        key_name = Gdk.keyval_name(keyval) or ""
+        if key_name == "XF86Display" or (
+            (state & Gdk.ModifierType.SUPER_MASK) and key_name in ("p", "P")
+        ):
+            self.cycle_focus_or_show()
+            return True
+
+        if not (state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)):
+            for spec in MODE_SPECS:
+                if key_name in spec["shortcut_keys"]:
+                    if spec["requires_ext"] and not self._has_ext:
+                        self.lbl_status.set_css_classes(["status-banner", "status-error"])
+                        self.lbl_status.set_text("Connect an HDMI or DisplayPort monitor first.")
+                    else:
+                        self.trigger_mode(spec["id"])
+                    return True
+
+        return False
+
+    def trigger_mode(self, mode_id: str) -> None:
+        if self._applying:
+            return
+        self._cancel_hide_timer()
+        self._applying = True
+        self.lbl_status.set_css_classes(["status-banner"])
+        self.lbl_status.set_text("Applying display configuration...")
+
+        def _worker():
+            ok, msg = apply_projection_mode(mode_id)
+            new_state = query_monitors_state()
+
+            def _finish():
+                self._applying = False
+                self._apply_queried_state(new_state, focus_target=mode_id)
+                if ok:
+                    self.lbl_status.set_css_classes(["status-banner"])
+                    self.lbl_status.set_text(msg)
+                    self._hide_timer_id = GLib.timeout_add(450, lambda: (self.hide_osd(), False)[1])
+                else:
+                    self.lbl_status.set_css_classes(["status-banner", "status-error"])
+                    self.lbl_status.set_text(msg)
+                return False
+
+            GLib.idle_add(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+class DisplayOSDApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.cachyos.displayosd")
+        self.win = None
+        self.css_provider = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.css_provider = Gtk.CssProvider()
+        self.css_provider.load_from_data(build_css())
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            self.css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_USER + 100,
+        )
+        self.hold()
+        self.win = DisplayOSDWindow(self)
+        self.win.set_visible(False)
+        self._start_ipc_server()
+        self._start_hotplug_watcher()
+
+    def do_activate(self):
+        if not self.win:
+            self.win = DisplayOSDWindow(self)
+            self.win.set_visible(False)
+
+    def reload_theme(self):
+        if self.css_provider:
+            self.css_provider.load_from_data(build_css())
+        if self.win:
+            self.win._build_icon_cache()
+            if self.win.get_visible():
+                self.win.refresh_from_system()
+
+    def _start_hotplug_watcher(self):
+        def _watch():
+            sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+            xdg = os.environ.get("XDG_RUNTIME_DIR")
+            if not sig or not xdg:
+                return
+            sock_file = Path(xdg) / "hypr" / sig / ".socket2.sock"
+            while True:
+                if not sock_file.exists():
+                    time.sleep(2.0)
+                    continue
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.connect(str(sock_file))
+                        buf = ""
+                        while True:
+                            chunk = s.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk.decode("utf-8", errors="ignore")
+                            while "\n" in buf:
+                                line, buf = buf.split("\n", 1)
+                                if line.startswith(("monitoradded>>", "monitorremoved>>")):
+                                    self._handle_hotplug_event(line)
+                except Exception:
+                    time.sleep(2.0)
+
+        threading.Thread(target=_watch, daemon=True).start()
+
+    def _handle_hotplug_event(self, event_line: str) -> None:
+        time.sleep(0.25)
+        st = query_monitors_state()
+        if st.get("ok") and st.get("internal"):
+            internal = st["internal"]
+            externals = st["externals"]
+            active_exts = [m for m in externals if not bool(m.get("disabled", False))]
+            # Auto-recover internal laptop panel if all external monitors were unplugged
+            if bool(internal.get("disabled", False)) and not active_exts:
+                apply_projection_mode("internal")
+                st = query_monitors_state()
+        if self.win and self.win.get_visible():
+            GLib.idle_add(lambda s=st: (self.win._apply_queried_state(s), False)[1])
+
+    def _start_ipc_server(self):
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except Exception:
+                pass
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCK_PATH)
+        srv.listen(16)
+        srv.setblocking(False)
+
+        def _on_readable(_src, _cond):
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except BlockingIOError:
+                    break
+                except Exception:
+                    break
+
+                cmd = ""
+                try:
+                    conn.settimeout(0.1)
+                    data = conn.recv(256)
+                    cmd = data.decode("utf-8", errors="ignore").strip()
+                    if cmd in ("is_visible", "status"):
+                        vis = bool(self.win and self.win.get_visible())
+                        conn.sendall(b"true\n" if vis else b"false\n")
+                        conn.close()
+                        continue
+                    if cmd.startswith("apply:"):
+                        mode_id = cmd.split(":", 1)[1].strip()
+                        ok, msg = apply_projection_mode(mode_id)
+                        conn.sendall((json.dumps({"ok": ok, "message": msg}) + "\n").encode("utf-8"))
+                        if self.win and self.win.get_visible():
+                            GLib.idle_add(lambda: (self.win.refresh_from_system(), False)[1])
+                        conn.close()
+                        continue
+                except Exception:
+                    cmd = ""
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+                if not cmd or not self.win:
+                    continue
+
+                if cmd in ("cycle", "cycle-or-show"):
+                    self.win.cycle_focus_or_show()
+                elif cmd == "toggle":
+                    if self.win.get_visible():
+                        self.win.hide_osd()
+                    else:
+                        self.win.show_osd()
+                elif cmd == "show":
+                    self.win.show_osd()
+                elif cmd in ("hide", "close"):
+                    self.win.hide_osd()
+                elif cmd == "reload-theme":
+                    self.reload_theme()
+            return True
+
+        GLib.io_add_watch(srv.fileno(), GLib.IOCondition.IN, _on_readable)
+
+
+def main():
+    app = DisplayOSDApp()
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

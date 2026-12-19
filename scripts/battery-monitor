@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Lightweight battery monitor daemon for low-battery popups and critical SFX."""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
+WARNING_THRESHOLD = 20
+CRITICAL_THRESHOLD = 10
+DEFAULT_INTERVAL_SEC = 10.0
+
+ICON_LOW = "/usr/share/icons/Papirus-Dark/48x48/status/battery-low.svg"
+ICON_CRITICAL = "/usr/share/icons/Papirus-Dark/48x48/status/battery-caution.svg"
+
+SOUND_CANDIDATES = (
+    "/usr/share/sounds/ocean/stereo/battery-caution.oga",
+    "/usr/share/sounds/ocean/stereo/battery-low.oga",
+    "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
+    "/usr/share/sounds/freedesktop/stereo/bell.oga",
+)
+
+
+def find_battery_dir(sysfs_dir: Path = POWER_SUPPLY_DIR) -> Path | None:
+    """Return the first system laptop battery directory (e.g. BAT1 or BAT0)."""
+    if not sysfs_dir.is_dir():
+        return None
+
+    candidates = sorted(
+        p for p in sysfs_dir.iterdir()
+        if p.is_dir() and p.name.startswith("BAT")
+    )
+    for entry in candidates:
+        scope_file = entry / "scope"
+        if scope_file.exists():
+            scope = scope_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if scope == "Device":
+                continue
+        if (entry / "capacity").exists() and (entry / "status").exists():
+            return entry
+    return None
+
+
+def read_battery_state(battery_dir: Path) -> tuple[int, str] | None:
+    """Read (capacity_percent, status_string) from a sysfs battery directory."""
+    try:
+        cap_raw = (battery_dir / "capacity").read_text(encoding="utf-8").strip()
+        status = (battery_dir / "status").read_text(encoding="utf-8").strip()
+        capacity = max(0, min(100, int(cap_raw)))
+        return capacity, status
+    except (OSError, ValueError):
+        return None
+
+
+def pick_sound_file() -> str | None:
+    """Return the first existing battery alert audio file."""
+    for path in SOUND_CANDIDATES:
+        if Path(path).is_file():
+            return path
+    return None
+
+
+def play_low_battery_sfx() -> None:
+    """Play the critical low-battery sound effect asynchronously without zombies."""
+    sound_path = pick_sound_file()
+    if not sound_path:
+        return
+
+    player = shutil.which("pw-play") or shutil.which("paplay")
+    if not player:
+        return
+
+    def _run() -> None:
+        try:
+            subprocess.run(
+                [player, sound_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except OSError:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def send_notification(
+    title: str,
+    body: str,
+    urgency: str,
+    icon_path: str,
+) -> tuple[bool, str | None]:
+    """Send a desktop notification via notify-send and return (ok, notif_id)."""
+    cmd = ["notify-send", "-a", "Battery", "-u", urgency, "-p"]
+    if Path(icon_path).is_file():
+        cmd.extend(["-i", icon_path])
+    cmd.extend([title, body])
+
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False, None
+
+    if res.returncode != 0:
+        return False, None
+
+    notif_id = res.stdout.strip() or None
+    return True, notif_id
+
+
+def close_notification(notif_id: str) -> None:
+    """Dismiss an active notification ID in dunst when charger is plugged in."""
+    if not shutil.which("dunstctl"):
+        return
+    try:
+        subprocess.run(
+            ["dunstctl", "close", notif_id],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+class BatteryMonitor:
+    """Stateful threshold tracker preventing duplicate notifications per discharge."""
+
+    def __init__(
+        self,
+        notify_fn=send_notification,
+        close_fn=close_notification,
+        sfx_fn=play_low_battery_sfx,
+    ) -> None:
+        self.notified_20 = False
+        self.notified_10 = False
+        self.critical_notif_id: str | None = None
+        self._notify = notify_fn
+        self._close = close_fn
+        self._play_sfx = sfx_fn
+
+    def trigger_warning(self, capacity: int) -> bool:
+        """Emit the 20% low-battery popup notification."""
+        ok, _ = self._notify(
+            f"Battery Low ({capacity}%)",
+            f"Battery is down to {capacity}%. Get your charger ready.",
+            "normal",
+            ICON_LOW,
+        )
+        return ok
+
+    def trigger_critical(self, capacity: int) -> bool:
+        """Emit the 10% critical popup notification and play the alert SFX."""
+        ok, notif_id = self._notify(
+            f"Battery Critically Low ({capacity}%)!",
+            "Plug in your charger immediately before your laptop shuts down.",
+            "critical",
+            ICON_CRITICAL,
+        )
+        if ok:
+            self.critical_notif_id = notif_id
+            self._play_sfx()
+        return ok
+
+    def process(self, capacity: int, status: str) -> None:
+        """Evaluate current battery reading and trigger/reset alerts as needed."""
+        if status != "Discharging":
+            if self.critical_notif_id is not None:
+                self._close(self.critical_notif_id)
+                self.critical_notif_id = None
+            if capacity > CRITICAL_THRESHOLD + 1:
+                self.notified_10 = False
+            if capacity > WARNING_THRESHOLD + 1:
+                self.notified_20 = False
+            return
+
+        if capacity > WARNING_THRESHOLD + 2:
+            self.notified_20 = False
+        if capacity > CRITICAL_THRESHOLD + 2:
+            self.notified_10 = False
+
+        if capacity <= CRITICAL_THRESHOLD:
+            if not self.notified_10 and self.trigger_critical(capacity):
+                self.notified_10 = True
+                self.notified_20 = True
+        elif capacity <= WARNING_THRESHOLD:
+            if not self.notified_20 and self.trigger_warning(capacity):
+                self.notified_20 = True
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments."""
+    parser = argparse.ArgumentParser(description="Monitor battery thresholds for Hyprland.")
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_INTERVAL_SEC,
+        help="Polling interval in seconds (default: 10)",
+    )
+    parser.add_argument(
+        "--sysfs-dir",
+        type=Path,
+        default=POWER_SUPPLY_DIR,
+        help="Path to power_supply sysfs directory",
+    )
+    parser.add_argument("--once", action="store_true", help="Check once and exit")
+    parser.add_argument("--test-20", action="store_true", help="Send test 20%% notification")
+    parser.add_argument("--test-10", action="store_true", help="Send test 10%% notification + SFX")
+    return parser.parse_args(argv)
+
+
+def main() -> int:
+    args = parse_args()
+    monitor = BatteryMonitor()
+
+    if args.test_20:
+        return 0 if monitor.trigger_warning(20) else 1
+    if args.test_10:
+        ok = monitor.trigger_critical(10)
+        time.sleep(2.0)
+        return 0 if ok else 1
+
+    stop = False
+
+    def _handle_signal(_signum: int, _frame: object) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    while not stop:
+        battery_dir = find_battery_dir(args.sysfs_dir)
+        if battery_dir is not None:
+            state = read_battery_state(battery_dir)
+            if state is not None:
+                capacity, status = state
+                monitor.process(capacity, status)
+
+        if args.once:
+            break
+
+        slept = 0.0
+        while not stop and slept < args.interval:
+            step = min(1.0, args.interval - slept)
+            time.sleep(step)
+            slept += step
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

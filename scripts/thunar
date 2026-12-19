@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+for MOD_SO in \
+    "$HOME/.local/lib/thunar-diskbar/libthunar-diskbar.so" \
+    "$HOME/.local/lib/thunar-no-typeahead/libthunar-no-typeahead.so"
+do
+    if [ -f "$MOD_SO" ]; then
+        case ":${GTK_MODULES:-}:" in
+            *":$MOD_SO:"*) ;;
+            *) export GTK_MODULES="${MOD_SO}${GTK_MODULES:+:$GTK_MODULES}" ;;
+        esac
+    fi
+done
+exec /usr/bin/thunar "$@"
