@@ -1,0 +1,251 @@
+/* Zunder custom style overrides: sharp corners (0 radius) and cohesive rice accents */
+* {
+    border-radius: 0;
+}
+
+.panel {
+    border-radius: 0;
+    border: 1px solid @ghost;
+}
+
+/* Switcher & Overview (ALT+TAB & SUPER+TAB) */
+.switcher {
+    border-radius: 0;
+    border: 1px solid @ghost;
+    background: @bg;
+    padding: 16px;
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.7);
+}
+
+flowbox.workspaces {
+    background: none;
+}
+
+flowbox.workspaces > flowboxchild {
+    padding: 0;
+    background: none;
+}
+
+.workspace {
+    border-radius: 0;
+    background: @hover;
+    border: 1px solid @ghost;
+    padding: 12px;
+    margin: 4px;
+}
+
+.group-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: @fg;
+    letter-spacing: 1px;
+    margin: 2px 6px 10px 6px;
+    text-transform: uppercase;
+}
+
+flowbox.tiles {
+    background: none;
+}
+
+flowbox.tiles > flowboxchild.tile {
+    border-radius: 0;
+    border: 1px solid transparent;
+    padding: 6px;
+    margin: 2px;
+}
+
+flowbox.tiles > flowboxchild.tile:hover {
+    background-color: @sel;
+    border-color: @ghost;
+}
+
+flowbox.tiles > flowboxchild.tile.selected {
+    border-color: @accent;
+    background-color: @sel;
+    outline: 1px solid @accent;
+    outline-offset: -1px;
+}
+
+.thumb picture,
+.preview picture,
+.preview-text-box {
+    border-radius: 0;
+    border: 1px solid @ghost;
+}
+
+.tile-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: @muted;
+    margin-top: 6px;
+}
+
+flowboxchild.tile.selected .tile-title {
+    color: @fg;
+    font-weight: 700;
+}
+
+.switch-hint {
+    font-size: 11px;
+    font-weight: 500;
+    color: @muted;
+    margin-top: 14px;
+    padding: 6px 8px;
+    border-top: 1px solid @ghost;
+}
+
+button.tile-close {
+    border-radius: 0;
+    background: @bg;
+    border: 1px solid @ghost;
+    color: @muted;
+    min-width: 20px;
+    min-height: 20px;
+}
+
+button.tile-close:hover {
+    background: @accent;
+    color: @bg;
+}
+
+window.zunder-settings,
+window.zunder-settings * {
+    border-radius: 0;
+}
+
+/* Consistent crisp monochrome switches in Zunder Settings (matching Control Center) */
+window.zunder-settings switch {
+    background-color: #141414;
+    background-image: none;
+    border: 1px solid #555555;
+    border-radius: 0px;
+    min-width: 44px;
+    min-height: 22px;
+    padding: 0px;
+    margin: 0px;
+    box-shadow: none;
+}
+window.zunder-settings switch:hover,
+window.zunder-settings switch:focus-visible {
+    border-color: #a0a0a0;
+    outline: 1px solid #ffffff;
+    outline-offset: 2px;
+}
+window.zunder-settings switch:checked {
+    background-color: #ffffff;
+    background-image: none;
+    border: 1px solid #ffffff;
+    min-width: 44px;
+    min-height: 22px;
+    padding: 0px;
+    margin: 0px;
+    box-shadow: none;
+}
+window.zunder-settings switch > image {
+    color: transparent;
+    opacity: 0;
+    min-width: 0px;
+    min-height: 0px;
+    margin: 0px;
+    padding: 0px;
+    -gtk-icon-size: 0px;
+}
+window.zunder-settings switch > slider {
+    background-color: #9a9a9a;
+    background-image: none;
+    border: none;
+    border-radius: 0px;
+    min-width: 18px;
+    min-height: 18px;
+    margin: 2px;
+    padding: 0px;
+    box-shadow: none;
+}
+window.zunder-settings switch:hover > slider {
+    background-color: #bdbdbd;
+}
+window.zunder-settings switch:checked > slider {
+    background-color: #242424;
+    background-image: none;
+    border: none;
+    border-radius: 0px;
+    min-width: 18px;
+    min-height: 18px;
+    margin: 2px;
+    padding: 0px;
+    box-shadow: none;
+}
+window.zunder-settings switch:checked:hover > slider {
+    background-color: #000000;
+}
+
+/* Permanently lock Zunder to Monochrome: hide Switcher, Appearance Theme/Accent, and Providers Themes */
+window.zunder-settings list.sidebar > row:nth-child(2),
+window.zunder-settings list.sidebar > row:nth-child(2) .side-item,
+window.zunder-settings list.sidebar > row:nth-child(2) *,
+window.zunder-settings stack > scrolledwindow:nth-child(4) .page > .setting:nth-child(6),
+window.zunder-settings stack > scrolledwindow:nth-child(4) .page > .setting:nth-child(6) *,
+window.zunder-settings stack > scrolledwindow:nth-child(4) .page > .setting:nth-child(7),
+window.zunder-settings stack > scrolledwindow:nth-child(4) .page > .setting:nth-child(7) *,
+window.zunder-settings stack > scrolledwindow:nth-child(5) .page > .setting:nth-child(14),
+window.zunder-settings stack > scrolledwindow:nth-child(5) .page > .setting:nth-child(14) * {
+    min-height: 0;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: none;
+    opacity: 0;
+    font-size: 0;
+}
+
+.switcher {
+    opacity: 0;
+}
+
+/* Hard guard against external GTK4 focus outlines/borders leaking onto search box or fullscreen layer */
+window,
+window:focus,
+window:focus-visible,
+window:focus-within,
+.panel,
+.panel:focus-visible,
+.panel:focus-within,
+entry.query,
+entry.query:focus,
+entry.query:focus-visible,
+entry.query:focus-within,
+entry.query text,
+entry.query text:focus {
+    outline: none;
+    outline-width: 0px;
+    outline-style: none;
+    box-shadow: none;
+}
+
+.panel .prompt > label.caret {
+    color: #ffffff;
+}
+
+entry.query,
+entry.query:focus,
+entry.query:focus-visible,
+entry.query:focus-within {
+    border: none;
+    background: none;
+    caret-color: #ffffff;
+}
+
+entry.query > text,
+entry.query > text:focus {
+    caret-color: #ffffff;
+    padding-left: 2px;
+    transition: caret-color 180ms ease-in-out;
+}
+
+entry.query.caret-blink-off,
+entry.query.caret-blink-off:focus,
+entry.query.caret-blink-off:focus-within,
+entry.query.caret-blink-off > text,
+entry.query.caret-blink-off > text:focus {
+    caret-color: transparent;
+}

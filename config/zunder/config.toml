@@ -1,0 +1,26 @@
+terminal = "kitty"
+search_url = "https://www.google.com/search?q={q}"
+currency = ""
+font = "JetBrainsMono Nerd Font"
+font_size = 4.0
+width = 460
+height = 470
+dim = 0.4
+theme = "monochrome"
+accent = ""
+icons = true
+previews = false
+alt_release = false
+start_windows = false
+start_apps = 30
+disabled = [
+    "Windows",
+    "Themes",
+    "Update",
+]
+hide_windows = []
+update_check = false
+tray = false
+clipboard_history = true
+win_v = true
+sync = false

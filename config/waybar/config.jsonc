@@ -1,0 +1,186 @@
+[
+  {
+    "name": "top-bar",
+    "layer": "top",
+    "position": "top",
+    "height": 30,
+    "margin": 0,
+    "spacing": 0,
+    "expand-center": false,
+    "fixed-center": true,
+    "modules-left": [
+      "hyprland/workspaces",
+      "custom/ws-tail-2",
+      "custom/ws-tail-3",
+      "custom/ws-tail-4",
+      "custom/ws-tail-5"
+    ],
+    "modules-center": [],
+    "modules-right": [
+      "cpu",
+      "memory",
+      "custom/airplane",
+      "custom/caffeine",
+      "custom/bluetooth",
+      "custom/wifi",
+      "pulseaudio",
+      "backlight",
+      "custom/battery"
+    ],
+    "hyprland/workspaces": {
+      "format": "{icon}",
+      "on-click": "activate",
+      "ignore-workspaces": [
+        "1[0-9]"
+      ],
+      "format-icons": {
+        "active": "󱓻",
+        "1": "1",
+        "2": "2",
+        "3": "3",
+        "4": "4",
+        "5": "5",
+        "6": "6",
+        "7": "7",
+        "8": "8",
+        "9": "9"
+      }
+    },
+    "custom/ws-tail-2": {
+      "exec": "m=$(cat ${XDG_RUNTIME_DIR:-/run/user/1000}/hypr-max-ws 2>/dev/null || echo 2); [ \"$m\" -lt 2 ] && echo 2 || true",
+      "signal": 13,
+      "interval": "once",
+      "tooltip": false
+    },
+    "custom/ws-tail-3": {
+      "exec": "m=$(cat ${XDG_RUNTIME_DIR:-/run/user/1000}/hypr-max-ws 2>/dev/null || echo 2); [ \"$m\" -lt 3 ] && echo 3 || true",
+      "signal": 13,
+      "interval": "once",
+      "tooltip": false
+    },
+    "custom/ws-tail-4": {
+      "exec": "m=$(cat ${XDG_RUNTIME_DIR:-/run/user/1000}/hypr-max-ws 2>/dev/null || echo 2); [ \"$m\" -lt 4 ] && echo 4 || true",
+      "signal": 13,
+      "interval": "once",
+      "tooltip": false
+    },
+    "custom/ws-tail-5": {
+      "exec": "m=$(cat ${XDG_RUNTIME_DIR:-/run/user/1000}/hypr-max-ws 2>/dev/null || echo 2); [ \"$m\" -lt 5 ] && echo 5 || true",
+      "signal": 13,
+      "interval": "once",
+      "tooltip": false
+    },
+    "custom/media-icon": {
+      "exec": "cat ${XDG_RUNTIME_DIR:-/run/user/1000}/hypr-media-bar-icon.json 2>/dev/null || echo '{\"text\":\"\"}'",
+      "return-type": "json",
+      "format": "{}",
+      "signal": 12,
+      "interval": 60,
+      "on-click": "$HOME/.local/bin/media-player toggle"
+    },
+    "custom/media-info": {
+      "exec": "$HOME/.local/bin/waybar-media-info.py",
+      "return-type": "json",
+      "format": "{}",
+      "on-click": "$HOME/.local/bin/media-player toggle"
+    },
+    "custom/media-prev": {
+      "exec": "cat ${XDG_RUNTIME_DIR:-/run/user/1000}/hypr-media-bar-prev.json 2>/dev/null || echo '{\"text\":\"\"}'",
+      "return-type": "json",
+      "format": "{}",
+      "signal": 12,
+      "interval": 60,
+      "on-click": "$HOME/.local/bin/media-player previous"
+    },
+    "custom/media-play": {
+      "exec": "cat ${XDG_RUNTIME_DIR:-/run/user/1000}/hypr-media-bar-play.json 2>/dev/null || echo '{\"text\":\"\"}'",
+      "return-type": "json",
+      "format": "{}",
+      "signal": 12,
+      "interval": 60,
+      "on-click": "$HOME/.local/bin/media-player play-pause"
+    },
+    "custom/media-next": {
+      "exec": "cat ${XDG_RUNTIME_DIR:-/run/user/1000}/hypr-media-bar-next.json 2>/dev/null || echo '{\"text\":\"\"}'",
+      "return-type": "json",
+      "format": "{}",
+      "signal": 12,
+      "interval": 60,
+      "on-click": "$HOME/.local/bin/media-player next"
+    },
+    "clock": {
+      "format": "<span color='#9e9e9e' font_weight='normal'>{:%a %d %b  <span color='#ffffff' font_weight='bold'>%H:%M %p</span>}</span>",
+      "tooltip-format": "<big>{:%Y %B}</big>\n<tt><small>{calendar}</small></tt>",
+      "interval": 30
+    },
+    "cpu": {
+      "interval": 5,
+      "format": "{usage}%",
+      "tooltip": true,
+      "tooltip-format": "CPU Load: {usage}%",
+      "on-click": "kitty -e btop"
+    },
+    "memory": {
+      "interval": 5,
+      "format": "{percentage}%",
+      "tooltip": true,
+      "tooltip-format": "Memory Usage: {used:0.1f}G / {total:0.1f}G ({percentage}%)",
+      "on-click": "kitty -e btop"
+    },
+    "custom/airplane": {
+      "exec": "$HOME/.local/bin/waybar-airplane.py",
+      "return-type": "json",
+      "format": "\u200b",
+      "signal": 8,
+      "interval": 30,
+      "on-click": "$HOME/.local/bin/control-center toggle-airplane",
+      "on-click-right": "$HOME/.local/bin/control-center toggle"
+    },
+    "custom/caffeine": {
+      "exec": "$HOME/.local/bin/waybar-caffeine.py",
+      "return-type": "json",
+      "format": "\u200b",
+      "signal": 11,
+      "interval": 15,
+      "on-click": "$HOME/.local/bin/control-center toggle-caffeine",
+      "on-click-right": "$HOME/.local/bin/control-center caffeine"
+    },
+    "custom/bluetooth": {
+      "exec": "$HOME/.local/bin/waybar-bluetooth.py",
+      "return-type": "json",
+      "format": "\u200b",
+      "signal": 10,
+      "interval": 10,
+      "on-click": "$HOME/.local/bin/control-center bluetooth"
+    },
+    "custom/wifi": {
+      "exec": "$HOME/.local/bin/waybar-wifi.py",
+      "return-type": "json",
+      "format": "\u200b",
+      "signal": 9,
+      "interval": 10,
+      "on-click": "$HOME/.local/bin/control-center wifi"
+    },
+    "pulseaudio": {
+      "format": "\u200b",
+      "format-muted": "\u200b",
+      "tooltip": true,
+      "tooltip-format": "Volume: {volume}%",
+      "scroll-step": 5,
+      "on-click": "$HOME/.local/bin/control-center audio",
+      "on-click-right": "pavucontrol"
+    },
+    "backlight": {
+      "format": "\u200b",
+      "tooltip": true,
+      "tooltip-format": "Brightness: {percent}%",
+      "scroll-step": 5,
+      "on-click": "$HOME/.local/bin/control-center display"
+    },
+    "custom/battery": {
+      "exec": "$HOME/.local/bin/waybar-battery.py",
+      "return-type": "json",
+      "on-click": "$HOME/.local/bin/control-center toggle"
+    }
+  }
+]

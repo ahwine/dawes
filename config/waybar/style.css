@@ -1,0 +1,612 @@
+@import "colors.css";
+
+* {
+    font-family: "JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Mono", monospace;
+    font-size: 12px;
+    border-radius: 0;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+window#waybar {
+    background: transparent;
+}
+
+window#waybar.top-bar {
+    background-color: #0a0a0a;
+    border: none;
+    border-bottom: 1px solid #242424;
+    color: @fg;
+}
+
+.top-bar .modules-left {
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
+    margin: 0 0 1px 0;
+    padding: 0 0 0 6px;
+}
+
+.top-bar .modules-center,
+.top-bar .modules-right {
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
+    margin: 0 0 1px 0;
+    padding: 0;
+}
+
+/* Numbered workspaces, active switches to a dot without white background box */
+#workspaces {
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+}
+
+#workspaces button {
+    background: transparent;
+    color: #b8b8b8;
+    padding: 0 9px;
+    margin: 0;
+    font-size: 12px;
+    font-weight: 500;
+    border: none;
+    border-radius: 0;
+    min-width: 14px;
+    min-height: 0;
+    transition: color 0.12s ease;
+}
+
+#workspaces button.empty {
+    color: #767676;
+}
+
+#workspaces button:hover {
+    background-color: #141414;
+    color: #ffffff;
+}
+
+#workspaces button.active {
+    background-color: transparent;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+#workspaces button.active:hover {
+    background-color: #141414;
+    color: #ffffff;
+}
+
+#workspaces button.urgent {
+    background-color: transparent;
+    color: #ff5555;
+    font-weight: 700;
+}
+
+/* Unopened workspace placeholders (no white hover highlight until workspace exists) */
+#custom-ws-tail-2,
+#custom-ws-tail-3,
+#custom-ws-tail-4,
+#custom-ws-tail-5 {
+    background: transparent;
+    color: #767676;
+    padding: 0 9px;
+    margin: 0;
+    font-size: 12px;
+    font-weight: 500;
+    border: none;
+    border-radius: 0;
+    min-width: 14px;
+    min-height: 0;
+}
+
+#custom-ws-tail-2:hover,
+#custom-ws-tail-3:hover,
+#custom-ws-tail-4:hover,
+#custom-ws-tail-5:hover {
+    background-color: transparent;
+    color: #767676;
+}
+
+/* Left-side media player bar (visible only when music is active) */
+#custom-media-icon,
+#custom-media-info,
+#custom-media-prev,
+#custom-media-play,
+#custom-media-next {
+    border-left: 1px solid #242424;
+    margin: 0;
+    background-color: transparent;
+    background-repeat: no-repeat;
+    min-height: 0;
+    transition: background-color 0.12s ease;
+}
+
+#custom-media-icon {
+    min-width: 34px;
+    padding: 0;
+    background-position: center;
+    background-size: 14px 14px;
+    background-image: url("__HOME__/.config/waybar/icons/media/platform-generic.svg");
+}
+
+#custom-media-icon:hover,
+#custom-media-icon:active,
+#custom-media-icon.open {
+    background-color: #f2f2f2;
+    background-image: url("__HOME__/.config/waybar/icons/media/platform-generic-dark.svg");
+}
+
+#custom-media-icon.youtube-music { background-image: url("__HOME__/.config/waybar/icons/media/platform-youtube-music.svg"); }
+#custom-media-icon.youtube-music:hover,
+#custom-media-icon.youtube-music:active,
+#custom-media-icon.youtube-music.open { background-image: url("__HOME__/.config/waybar/icons/media/platform-youtube-music-dark.svg"); }
+
+#custom-media-icon.spotify { background-image: url("__HOME__/.config/waybar/icons/media/platform-spotify.svg"); }
+#custom-media-icon.spotify:hover,
+#custom-media-icon.spotify:active,
+#custom-media-icon.spotify.open { background-image: url("__HOME__/.config/waybar/icons/media/platform-spotify-dark.svg"); }
+
+#custom-media-icon.soundcloud { background-image: url("__HOME__/.config/waybar/icons/media/platform-soundcloud.svg"); }
+#custom-media-icon.soundcloud:hover,
+#custom-media-icon.soundcloud:active,
+#custom-media-icon.soundcloud.open { background-image: url("__HOME__/.config/waybar/icons/media/platform-soundcloud-dark.svg"); }
+
+#custom-media-icon.apple-music { background-image: url("__HOME__/.config/waybar/icons/media/platform-apple-music.svg"); }
+#custom-media-icon.apple-music:hover,
+#custom-media-icon.apple-music:active,
+#custom-media-icon.apple-music.open { background-image: url("__HOME__/.config/waybar/icons/media/platform-apple-music-dark.svg"); }
+
+#custom-media-icon.bandcamp { background-image: url("__HOME__/.config/waybar/icons/media/platform-bandcamp.svg"); }
+#custom-media-icon.bandcamp:hover,
+#custom-media-icon.bandcamp:active,
+#custom-media-icon.bandcamp.open { background-image: url("__HOME__/.config/waybar/icons/media/platform-bandcamp-dark.svg"); }
+
+#custom-media-icon.tidal { background-image: url("__HOME__/.config/waybar/icons/media/platform-tidal.svg"); }
+#custom-media-icon.tidal:hover,
+#custom-media-icon.tidal:active,
+#custom-media-icon.tidal.open { background-image: url("__HOME__/.config/waybar/icons/media/platform-tidal-dark.svg"); }
+
+#custom-media-icon.deezer { background-image: url("__HOME__/.config/waybar/icons/media/platform-deezer.svg"); }
+#custom-media-icon.deezer:hover,
+#custom-media-icon.deezer:active,
+#custom-media-icon.deezer.open { background-image: url("__HOME__/.config/waybar/icons/media/platform-deezer-dark.svg"); }
+
+#custom-media-icon.navidrome { background-image: url("__HOME__/.config/waybar/icons/media/platform-navidrome.svg"); }
+#custom-media-icon.navidrome:hover,
+#custom-media-icon.navidrome:active,
+#custom-media-icon.navidrome.open { background-image: url("__HOME__/.config/waybar/icons/media/platform-navidrome-dark.svg"); }
+
+#custom-media-icon.vlc { background-image: url("__HOME__/.config/waybar/icons/media/platform-vlc.svg"); }
+#custom-media-icon.vlc:hover,
+#custom-media-icon.vlc:active,
+#custom-media-icon.vlc.open { background-image: url("__HOME__/.config/waybar/icons/media/platform-vlc-dark.svg"); }
+
+#custom-media-info {
+    padding: 0 12px;
+    color: #f2f2f2;
+    font-size: 12px;
+}
+
+#custom-media-info:hover,
+#custom-media-info:active,
+#custom-media-info.open {
+    background-color: #141414;
+}
+
+#custom-media-prev,
+#custom-media-play,
+#custom-media-next {
+    min-width: 34px;
+    padding: 0;
+    background-position: center;
+    background-size: 14px 14px;
+}
+
+#custom-media-prev {
+    background-image: url("__HOME__/.config/waybar/icons/media/prev.svg");
+}
+
+#custom-media-prev:hover,
+#custom-media-prev:active {
+    background-color: #f2f2f2;
+    background-image: url("__HOME__/.config/waybar/icons/media/prev-hover.svg");
+}
+
+#custom-media-play.playing {
+    background-image: url("__HOME__/.config/waybar/icons/media/pause.svg");
+}
+
+#custom-media-play.playing:hover,
+#custom-media-play.playing:active {
+    background-color: #f2f2f2;
+    background-image: url("__HOME__/.config/waybar/icons/media/pause-hover.svg");
+}
+
+#custom-media-play.paused {
+    background-image: url("__HOME__/.config/waybar/icons/media/play.svg");
+}
+
+#custom-media-play.paused:hover,
+#custom-media-play.paused:active {
+    background-color: #f2f2f2;
+    background-image: url("__HOME__/.config/waybar/icons/media/play-hover.svg");
+}
+
+#custom-media-next {
+    border-right: 1px solid #242424;
+    background-image: url("__HOME__/.config/waybar/icons/media/next.svg");
+}
+
+#custom-media-next:hover,
+#custom-media-next:active {
+    background-color: #f2f2f2;
+    background-image: url("__HOME__/.config/waybar/icons/media/next-hover.svg");
+}
+
+/* Center clock */
+#clock {
+    padding: 0 12px;
+    margin: 0;
+    color: #ffffff;
+    font-size: 12px;
+}
+
+/* Right-side cells: 1px divider, 14px SVG icon, 7px gap, 12px text */
+#cpu,
+#memory,
+#custom-airplane,
+#custom-caffeine,
+#custom-bluetooth,
+#custom-wifi,
+#pulseaudio,
+#backlight,
+#custom-battery {
+    border-left: 1px solid #242424;
+    padding: 0 10px;
+    margin: 0;
+    color: #f2f2f2;
+    background-color: transparent;
+    background-repeat: no-repeat;
+    min-height: 0;
+    transition: background-color 0.12s ease;
+}
+
+#cpu:hover,
+#memory:hover,
+#custom-airplane:hover,
+#custom-caffeine:hover,
+#custom-bluetooth:hover,
+#custom-wifi:hover,
+#pulseaudio:hover,
+#backlight:hover,
+#custom-battery:hover {
+    background-color: #141414;
+}
+
+/* Text cells: icon on the left, value on the right */
+#cpu,
+#memory {
+    padding: 0 10px 0 31px;
+    background-position: 10px center;
+    background-size: 14px 14px;
+}
+
+#cpu {
+    background-image: url("__HOME__/.config/waybar/icons/ui/cpu.svg");
+}
+
+#memory {
+    background-image: url("__HOME__/.config/waybar/icons/ui/memory.svg");
+}
+
+/* Icon-only toggle cells: 14px icon centered in a 34px cell */
+#custom-airplane,
+#custom-caffeine,
+#custom-bluetooth,
+#custom-wifi,
+#pulseaudio,
+#backlight {
+    min-width: 14px;
+    background-position: center;
+    background-size: 14px 14px;
+}
+
+/* Airplane mode: bright moon when ON, dim struck moon when OFF */
+#custom-airplane.airplane-inactive {
+    background-image: url("__HOME__/.config/waybar/icons/ui/airplane-off.svg");
+}
+
+#custom-airplane.airplane-active {
+    background-image: url("__HOME__/.config/waybar/icons/ui/airplane-on.svg");
+}
+
+/* Caffeine: bright cup when ON, dim struck cup when OFF */
+#custom-caffeine.caffeine-inactive {
+    background-image: url("__HOME__/.config/waybar/icons/ui/caffeine-off.svg");
+}
+
+#custom-caffeine.caffeine-active {
+    background-image: url("__HOME__/.config/waybar/icons/ui/caffeine-on.svg");
+}
+
+/* Bluetooth */
+#custom-bluetooth.bluetooth-off {
+    background-image: url("__HOME__/.config/waybar/icons/ui/bluetooth-off.svg");
+}
+
+#custom-bluetooth.bluetooth-on,
+#custom-bluetooth.bluetooth-connected {
+    background-image: url("__HOME__/.config/waybar/icons/ui/bluetooth-on.svg");
+}
+
+/* Wi-Fi */
+#custom-wifi.wifi-off {
+    background-image: url("__HOME__/.config/waybar/icons/ui/wifi-off.svg");
+}
+
+#custom-wifi.wifi-connected {
+    background-image: url("__HOME__/.config/waybar/icons/ui/wifi-on.svg");
+}
+
+#custom-wifi.wifi-portal,
+#custom-wifi.wifi-no-internet {
+    background-image: url("__HOME__/.config/waybar/icons/ui/wifi-warn.svg");
+}
+
+/* Volume and brightness */
+#pulseaudio {
+    background-image: url("__HOME__/.config/waybar/icons/ui/volume-on.svg");
+}
+
+#pulseaudio.muted {
+    background-image: url("__HOME__/.config/waybar/icons/ui/volume-muted.svg");
+}
+
+#backlight {
+    background-image: url("__HOME__/.config/waybar/icons/ui/brightness.svg");
+}
+
+/* Battery: 26x12 continuous horizontal progress SVG on the left, percentage in the middle, bolt on the right when charging */
+#custom-battery {
+    padding: 0 10px 0 43px;
+    background-position: 10px center;
+    background-size: 26px 12px;
+    background-repeat: no-repeat;
+    color: #f2f2f2;
+    font-weight: 400;
+}
+
+#custom-battery.discharging.warning {
+    color: #f97316;
+}
+
+#custom-battery.discharging.critical {
+    color: #ff4d4d;
+    font-weight: 700;
+}
+
+#custom-battery.charging {
+    color: #ffffff;
+    font-weight: 700;
+    padding: 0 27px 0 43px;
+    background-position: 10px center, right center;
+    background-size: 26px 12px, 20px 12px;
+    background-repeat: no-repeat, no-repeat;
+}
+
+#custom-battery.discharging.pct-0 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-0.svg"); }
+#custom-battery.discharging.pct-1 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-1.svg"); }
+#custom-battery.discharging.pct-2 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-2.svg"); }
+#custom-battery.discharging.pct-3 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-3.svg"); }
+#custom-battery.discharging.pct-4 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-4.svg"); }
+#custom-battery.discharging.pct-5 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-5.svg"); }
+#custom-battery.discharging.pct-6 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-6.svg"); }
+#custom-battery.discharging.pct-7 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-7.svg"); }
+#custom-battery.discharging.pct-8 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-8.svg"); }
+#custom-battery.discharging.pct-9 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-9.svg"); }
+#custom-battery.discharging.pct-10 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-10.svg"); }
+#custom-battery.discharging.pct-11 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-11.svg"); }
+#custom-battery.discharging.pct-12 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-12.svg"); }
+#custom-battery.discharging.pct-13 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-13.svg"); }
+#custom-battery.discharging.pct-14 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-14.svg"); }
+#custom-battery.discharging.pct-15 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-15.svg"); }
+#custom-battery.discharging.pct-16 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-16.svg"); }
+#custom-battery.discharging.pct-17 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-17.svg"); }
+#custom-battery.discharging.pct-18 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-18.svg"); }
+#custom-battery.discharging.pct-19 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-19.svg"); }
+#custom-battery.discharging.pct-20 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-20.svg"); }
+#custom-battery.discharging.pct-21 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-21.svg"); }
+#custom-battery.discharging.pct-22 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-22.svg"); }
+#custom-battery.discharging.pct-23 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-23.svg"); }
+#custom-battery.discharging.pct-24 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-24.svg"); }
+#custom-battery.discharging.pct-25 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-25.svg"); }
+#custom-battery.discharging.pct-26 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-26.svg"); }
+#custom-battery.discharging.pct-27 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-27.svg"); }
+#custom-battery.discharging.pct-28 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-28.svg"); }
+#custom-battery.discharging.pct-29 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-29.svg"); }
+#custom-battery.discharging.pct-30 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-30.svg"); }
+#custom-battery.discharging.pct-31 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-31.svg"); }
+#custom-battery.discharging.pct-32 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-32.svg"); }
+#custom-battery.discharging.pct-33 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-33.svg"); }
+#custom-battery.discharging.pct-34 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-34.svg"); }
+#custom-battery.discharging.pct-35 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-35.svg"); }
+#custom-battery.discharging.pct-36 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-36.svg"); }
+#custom-battery.discharging.pct-37 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-37.svg"); }
+#custom-battery.discharging.pct-38 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-38.svg"); }
+#custom-battery.discharging.pct-39 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-39.svg"); }
+#custom-battery.discharging.pct-40 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-40.svg"); }
+#custom-battery.discharging.pct-41 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-41.svg"); }
+#custom-battery.discharging.pct-42 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-42.svg"); }
+#custom-battery.discharging.pct-43 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-43.svg"); }
+#custom-battery.discharging.pct-44 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-44.svg"); }
+#custom-battery.discharging.pct-45 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-45.svg"); }
+#custom-battery.discharging.pct-46 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-46.svg"); }
+#custom-battery.discharging.pct-47 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-47.svg"); }
+#custom-battery.discharging.pct-48 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-48.svg"); }
+#custom-battery.discharging.pct-49 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-49.svg"); }
+#custom-battery.discharging.pct-50 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-50.svg"); }
+#custom-battery.discharging.pct-51 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-51.svg"); }
+#custom-battery.discharging.pct-52 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-52.svg"); }
+#custom-battery.discharging.pct-53 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-53.svg"); }
+#custom-battery.discharging.pct-54 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-54.svg"); }
+#custom-battery.discharging.pct-55 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-55.svg"); }
+#custom-battery.discharging.pct-56 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-56.svg"); }
+#custom-battery.discharging.pct-57 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-57.svg"); }
+#custom-battery.discharging.pct-58 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-58.svg"); }
+#custom-battery.discharging.pct-59 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-59.svg"); }
+#custom-battery.discharging.pct-60 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-60.svg"); }
+#custom-battery.discharging.pct-61 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-61.svg"); }
+#custom-battery.discharging.pct-62 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-62.svg"); }
+#custom-battery.discharging.pct-63 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-63.svg"); }
+#custom-battery.discharging.pct-64 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-64.svg"); }
+#custom-battery.discharging.pct-65 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-65.svg"); }
+#custom-battery.discharging.pct-66 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-66.svg"); }
+#custom-battery.discharging.pct-67 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-67.svg"); }
+#custom-battery.discharging.pct-68 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-68.svg"); }
+#custom-battery.discharging.pct-69 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-69.svg"); }
+#custom-battery.discharging.pct-70 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-70.svg"); }
+#custom-battery.discharging.pct-71 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-71.svg"); }
+#custom-battery.discharging.pct-72 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-72.svg"); }
+#custom-battery.discharging.pct-73 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-73.svg"); }
+#custom-battery.discharging.pct-74 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-74.svg"); }
+#custom-battery.discharging.pct-75 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-75.svg"); }
+#custom-battery.discharging.pct-76 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-76.svg"); }
+#custom-battery.discharging.pct-77 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-77.svg"); }
+#custom-battery.discharging.pct-78 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-78.svg"); }
+#custom-battery.discharging.pct-79 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-79.svg"); }
+#custom-battery.discharging.pct-80 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-80.svg"); }
+#custom-battery.discharging.pct-81 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-81.svg"); }
+#custom-battery.discharging.pct-82 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-82.svg"); }
+#custom-battery.discharging.pct-83 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-83.svg"); }
+#custom-battery.discharging.pct-84 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-84.svg"); }
+#custom-battery.discharging.pct-85 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-85.svg"); }
+#custom-battery.discharging.pct-86 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-86.svg"); }
+#custom-battery.discharging.pct-87 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-87.svg"); }
+#custom-battery.discharging.pct-88 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-88.svg"); }
+#custom-battery.discharging.pct-89 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-89.svg"); }
+#custom-battery.discharging.pct-90 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-90.svg"); }
+#custom-battery.discharging.pct-91 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-91.svg"); }
+#custom-battery.discharging.pct-92 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-92.svg"); }
+#custom-battery.discharging.pct-93 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-93.svg"); }
+#custom-battery.discharging.pct-94 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-94.svg"); }
+#custom-battery.discharging.pct-95 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-95.svg"); }
+#custom-battery.discharging.pct-96 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-96.svg"); }
+#custom-battery.discharging.pct-97 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-97.svg"); }
+#custom-battery.discharging.pct-98 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-98.svg"); }
+#custom-battery.discharging.pct-99 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-99.svg"); }
+#custom-battery.discharging.pct-100 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-dis-100.svg"); }
+#custom-battery.charging.pct-0 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-0.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-1 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-1.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-2 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-2.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-3 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-3.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-4 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-4.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-5 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-5.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-6 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-6.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-7 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-7.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-8 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-8.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-9 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-9.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-10 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-10.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-11 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-11.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-12 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-12.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-13 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-13.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-14 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-14.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-15 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-15.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-16 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-16.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-17 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-17.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-18 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-18.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-19 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-19.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-20 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-20.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-21 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-21.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-22 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-22.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-23 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-23.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-24 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-24.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-25 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-25.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-26 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-26.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-27 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-27.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-28 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-28.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-29 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-29.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-30 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-30.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-31 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-31.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-32 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-32.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-33 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-33.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-34 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-34.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-35 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-35.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-36 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-36.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-37 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-37.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-38 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-38.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-39 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-39.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-40 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-40.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-41 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-41.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-42 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-42.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-43 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-43.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-44 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-44.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-45 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-45.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-46 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-46.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-47 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-47.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-48 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-48.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-49 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-49.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-50 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-50.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-51 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-51.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-52 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-52.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-53 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-53.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-54 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-54.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-55 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-55.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-56 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-56.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-57 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-57.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-58 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-58.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-59 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-59.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-60 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-60.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-61 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-61.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-62 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-62.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-63 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-63.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-64 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-64.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-65 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-65.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-66 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-66.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-67 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-67.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-68 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-68.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-69 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-69.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-70 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-70.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-71 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-71.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-72 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-72.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-73 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-73.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-74 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-74.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-75 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-75.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-76 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-76.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-77 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-77.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-78 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-78.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-79 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-79.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-80 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-80.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-81 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-81.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-82 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-82.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-83 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-83.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-84 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-84.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-85 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-85.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-86 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-86.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-87 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-87.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-88 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-88.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-89 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-89.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-90 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-90.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-91 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-91.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-92 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-92.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-93 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-93.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-94 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-94.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-95 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-95.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-96 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-96.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-97 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-97.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-98 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-98.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-99 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-99.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+#custom-battery.charging.pct-100 { background-image: url("__HOME__/.config/waybar/icons/battery/bat-chg-100.svg"), url("__HOME__/.config/waybar/icons/battery/bolt.svg"); }
+
+tooltip {
+    background-color: @bg;
+    border: 1px solid #262626;
+    border-radius: 0;
+    color: @fg;
+}
+
+tooltip label {
+    color: @fg;
+    padding: 4px 6px;
+}

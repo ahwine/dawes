@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  Cachy-Update (Arch-Update)
+# @zunder.mode  command
+# @zunder.glyph 󰚰
+exec kitty -e arch-update

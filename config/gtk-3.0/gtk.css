@@ -1,0 +1,877 @@
+/* Thunar Monochrome Design System (scoped strictly to .thunar and .thunar-custom-modal; never leaks to GTK4/other apps) */
+@define-color window_bg_color #000000;
+@define-color window_fg_color #f2f2f2;
+@define-color view_bg_color #000000;
+@define-color view_fg_color #f2f2f2;
+@define-color headerbar_bg_color #000000;
+@define-color headerbar_fg_color #f2f2f2;
+@define-color headerbar_border_color #1c1c1c;
+@define-color sidebar_bg_color #000000;
+@define-color sidebar_fg_color #f2f2f2;
+@define-color card_bg_color #0f0f0f;
+@define-color card_fg_color #f2f2f2;
+@define-color popover_bg_color #000000;
+@define-color popover_fg_color #f2f2f2;
+@define-color dialog_bg_color #0f0f0f;
+@define-color dialog_fg_color #f2f2f2;
+@define-color accent_color #f2f2f2;
+@define-color accent_bg_color #f2f2f2;
+@define-color accent_fg_color #000000;
+@define-color theme_selected_bg_color #f2f2f2;
+@define-color theme_selected_fg_color #000000;
+@define-color theme_unfocused_selected_bg_color #1e1e1e;
+@define-color theme_unfocused_selected_fg_color #f2f2f2;
+
+/* Scoped typography & 0px sharp geometry strictly inside Thunar & its custom modals */
+window.thunar,
+window.thunar *,
+.thunar,
+.thunar *,
+.thunar-custom-modal,
+.thunar-custom-modal * {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    border-radius: 0px;
+    box-shadow: none;
+}
+
+window.thunar,
+.thunar {
+    background-color: #000000;
+    color: #f2f2f2;
+}
+
+/* Keyboard focus inside Thunar (WCAG 2.4.7 / R-32) */
+.thunar button:focus-visible,
+.thunar checkbutton:focus-visible,
+.thunar tab:focus-visible,
+.thunar-custom-modal button:focus-visible {
+    outline: 1px solid #f2f2f2;
+    outline-offset: -1px;
+}
+
+.thunar entry selection,
+.thunar entry selection:focus,
+.thunar .view text selection,
+.thunar iconview text selection,
+.thunar-custom-modal entry selection,
+.thunar-custom-modal entry selection:focus {
+    background-color: #f2f2f2;
+    color: #000000;
+}
+
+/* Main canvas & views */
+.thunar .standard-view,
+.thunar .standard-view .view:not(.rubberband):not(:selected),
+.thunar iconview.view:not(.rubberband):not(:selected),
+.thunar ExoIconView.view:not(.rubberband):not(:selected),
+.thunar treeview.view:not(.rubberband):not(:selected) {
+    background-color: #000000;
+    color: #f2f2f2;
+}
+
+.thunar .split-view-inactive-pane .view:not(.rubberband):not(:selected),
+.thunar .split-view-inactive-pane iconview.view:not(.rubberband):not(:selected),
+.thunar .split-view-inactive-pane treeview.view:not(.rubberband):not(:selected) {
+    background-color: #000000;
+    color: #8f8f8f;
+}
+
+/* Drag selection rubberband box (Image 2) */
+.thunar .standard-view .view.rubberband,
+.thunar .standard-view treeview.view.rubberband,
+.thunar .standard-view treeview.view rubberband,
+.thunar .view.rubberband,
+.thunar ExoIconView.view.rubberband,
+.thunar ExoIconView.view .rubberband,
+.thunar iconview rubberband,
+.thunar treeview.view rubberband {
+    background-color: rgba(196, 196, 196, 0.48);
+    border: 1px solid #f2f2f2;
+    border-radius: 0px;
+}
+
+/* Strip Adwaita .frame inset borders inside Thunar so paned/toolbar/canvas meet flush with zero gap */
+.thunar .frame,
+.thunar scrolledwindow,
+.thunar scrolledwindow.frame,
+.thunar .shortcuts-pane,
+.thunar .shortcuts-pane.frame,
+.thunar .standard-view,
+.thunar .standard-view.frame,
+.thunar paned,
+.thunar viewport {
+    border: none;
+    margin: 0px;
+    padding: 0px;
+    box-shadow: none;
+}
+
+/* Paned separator */
+.thunar paned > separator {
+    background-color: #1c1c1c;
+    min-width: 1px;
+    min-height: 1px;
+}
+
+.thunar paned > separator:hover,
+.thunar paned > separator:active {
+    background-color: #5c5c5c;
+}
+
+/* Top navigation toolbar & path bar (Image 1) */
+.thunar headerbar {
+    background-color: #000000;
+    color: #f2f2f2;
+    border-bottom: 1px solid #1c1c1c;
+}
+
+.thunar toolbar,
+.thunar #location-toolbar {
+    background-color: #000000;
+    border-bottom: 1px solid #1c1c1c;
+    padding: 3px 6px;
+    min-height: 32px;
+}
+
+.thunar toolbar button,
+.thunar .path-bar button,
+.thunar .location-button {
+    background-color: transparent;
+    background-image: none;
+    color: #cfcfcf;
+    border: 1px solid transparent;
+    padding: 3px 7px;
+    margin: 0px 2px;
+    min-height: 24px;
+    min-width: 30px;
+    transition: background-color 90ms linear, border-color 90ms linear, color 90ms linear;
+}
+
+.thunar toolbar button:hover,
+.thunar .path-bar button:hover,
+.thunar .location-button:hover {
+    background-color: #0d0d0d;
+    border-color: #3a3a3a;
+    color: #f2f2f2;
+}
+
+.thunar toolbar button:active,
+.thunar toolbar button:checked,
+.thunar .path-bar button:active,
+.thunar .path-bar button:checked,
+.thunar .location-button:checked {
+    background-color: #1c1c1c;
+    border-color: #f2f2f2;
+    color: #f2f2f2;
+}
+
+.thunar toolbar button:disabled,
+.thunar .path-bar button:disabled {
+    color: #5c5c5c;
+    border-color: transparent;
+    background-color: transparent;
+}
+
+/* Bordered search toggle button on the right of Image 1 toolbar */
+.thunar toolbar togglebutton {
+    background-color: #0a0a0a;
+    border: 1px solid #2e2e2e;
+    color: #f2f2f2;
+}
+
+.thunar toolbar togglebutton:hover {
+    background-color: #0f0f0f;
+    border-color: #8f8f8f;
+}
+
+.thunar toolbar togglebutton:checked {
+    background-color: #f2f2f2;
+    border-color: #f2f2f2;
+    color: #000000;
+}
+
+/* Location path entry (100% scale density) */
+.thunar toolbar entry,
+.thunar entry,
+.thunar .standard-view entry,
+.thunar treeview.view entry,
+.thunar iconview.view entry,
+.thunar ExoIconView entry {
+    background-color: #000000;
+    color: #f2f2f2;
+    caret-color: #f2f2f2;
+    border: 1px solid #1e1e1e;
+    padding: 2px 8px;
+    min-height: 22px;
+    font-size: 8.5pt;
+}
+
+.thunar entry:focus,
+.thunar toolbar entry:focus,
+.thunar .standard-view entry:focus {
+    background-color: #000000;
+    color: #f2f2f2;
+    border-color: #f2f2f2;
+}
+
+/* Selected item tile in Icon View / Compact View (Images 1, 2): solid #f2f2f2 tile + #000000 text */
+.thunar .standard-view .view:selected,
+.thunar .standard-view .view:selected:focus,
+.thunar .standard-view .view.cell:selected,
+.thunar .standard-view .view.cell:selected:focus,
+.thunar iconview.view:selected,
+.thunar iconview.view:selected:focus,
+.thunar ExoIconView.view:selected,
+.thunar ExoIconView.view:selected:focus {
+    background-color: #f2f2f2;
+    color: #000000;
+    font-weight: 700;
+    border: none;
+    border-radius: 0px;
+    outline: none;
+}
+
+.thunar .standard-view .view:selected:backdrop,
+.thunar .standard-view .view.cell:selected:backdrop,
+.thunar iconview.view:selected:backdrop,
+.thunar ExoIconView.view:selected:backdrop,
+.thunar .split-view-inactive-pane .view:selected,
+.thunar .split-view-inactive-pane ExoIconView.view:selected {
+    background-color: #e2e2e2;
+    color: #000000;
+    border: none;
+    border-radius: 0px;
+}
+
+/* Details / List View */
+.thunar .standard-view treeview.view:not(:selected):hover {
+    background-color: #0d0d0d;
+    color: #f2f2f2;
+}
+
+.thunar .standard-view treeview.view:selected,
+.thunar .standard-view treeview.view:selected:focus {
+    background-color: #f2f2f2;
+    color: #000000;
+    font-weight: 700;
+    border: none;
+}
+
+.thunar .standard-view treeview.view:selected:backdrop,
+.thunar .split-view-inactive-pane treeview.view:selected {
+    background-color: #1c1c1c;
+    color: #f2f2f2;
+}
+
+.thunar treeview.view header button {
+    background-color: #000000;
+    background-image: none;
+    color: #8f8f8f;
+    font-weight: 600;
+    padding: 5px 8px;
+    border-top: none;
+    border-left: none;
+    border-right: 1px solid #1c1c1c;
+    border-bottom: 1px solid #2e2e2e;
+}
+
+.thunar treeview.view header button:hover {
+    background-color: #0d0d0d;
+    color: #f2f2f2;
+}
+
+/* Left Sidebar: PLACES & DEVICES (100% compact scale density) */
+.thunar .sidebar,
+.thunar .shortcuts-pane,
+.thunar .shortcuts-pane treeview.view,
+.thunar thunar-shortcuts-view {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: none;
+    font-size: 8.5pt;
+}
+
+.thunar .shortcuts-pane treeview.view {
+    padding: 2px 0px;
+}
+
+.thunar .sidebar treeview.view:not(:selected):hover,
+.thunar .shortcuts-pane treeview.view:not(:selected):hover {
+    background-color: #0d0d0d;
+    color: #f2f2f2;
+}
+
+.thunar .sidebar treeview.view:selected,
+.thunar .sidebar treeview.view:selected:focus,
+.thunar .shortcuts-pane treeview.view:selected,
+.thunar .shortcuts-pane treeview.view:selected:focus {
+    background-color: #f2f2f2;
+    color: #000000;
+    font-weight: 700;
+    box-shadow: none;
+}
+
+.thunar .sidebar treeview.view:selected:backdrop,
+.thunar .shortcuts-pane treeview.view:selected:backdrop {
+    background-color: #dcdcdc;
+    color: #000000;
+    box-shadow: none;
+}
+
+/* Multi-tab header bar */
+.thunar notebook > header {
+    background-color: #000000;
+    border-bottom: 1px solid #1c1c1c;
+    padding: 0px;
+}
+
+.thunar notebook > header tab {
+    background-color: #000000;
+    color: #8f8f8f;
+    border-right: 1px solid #1c1c1c;
+    border-top: 2px solid transparent;
+    border-bottom: none;
+    padding: 5px 12px;
+    margin: 0px;
+}
+
+.thunar notebook > header tab:hover {
+    background-color: #0d0d0d;
+    color: #f2f2f2;
+}
+
+.thunar notebook > header tab:checked {
+    background-color: #0d0d0d;
+    color: #f2f2f2;
+    font-weight: 600;
+    border-top: 2px solid #f2f2f2;
+}
+
+/* Context menus & popovers inside Thunar */
+.thunar menu,
+.thunar .context-menu,
+.thunar popover,
+.thunar popover.background,
+menu.thunar-popup {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #3a3a3a;
+    padding: 3px;
+}
+
+.thunar menuitem,
+.thunar modelbutton.flat {
+    color: #f2f2f2;
+    padding: 5px 10px;
+}
+
+.thunar menuitem:hover,
+.thunar menuitem:selected,
+.thunar modelbutton.flat:hover,
+.thunar modelbutton.flat:focus {
+    background-color: #f2f2f2;
+    color: #000000;
+}
+
+.thunar menuitem:disabled,
+.thunar menuitem:disabled label {
+    color: #7a7a7a;
+}
+
+/* Bottom Statusbar (flush full-width dark strip with zero inner GtkFrame box/border) */
+.thunar statusbar {
+    background-color: #000000;
+    color: #8f8f8f;
+    border: none;
+    border-top: 1px solid #1c1c1c;
+    margin: 0px;
+    padding: 4px 10px;
+    min-height: 24px;
+    box-shadow: none;
+}
+
+.thunar statusbar > frame,
+.thunar statusbar frame,
+.thunar statusbar > frame > border,
+.thunar statusbar > frame > box,
+.thunar statusbar box {
+    border: none;
+    background-color: transparent;
+    background-image: none;
+    margin: 0px;
+    padding: 0px;
+    box-shadow: none;
+}
+
+.thunar statusbar label {
+    color: #8f8f8f;
+    font-size: 8.5pt;
+}
+
+/* Native Thunar fallback dialogs */
+.thunar dialog,
+.thunar messagedialog {
+    background-color: #0f0f0f;
+    color: #f2f2f2;
+    border: 1px solid #3a3a3a;
+}
+
+.thunar dialog button,
+.thunar messagedialog button {
+    background-color: #141414;
+    background-image: none;
+    color: #f2f2f2;
+    border: 1px solid #3a3a3a;
+    padding: 6px 14px;
+}
+
+.thunar dialog button.suggested-action,
+.thunar messagedialog button.suggested-action {
+    background-color: #f2f2f2;
+    color: #000000;
+    border-color: #f2f2f2;
+    font-weight: 700;
+}
+
+/* Custom Monochrome Modals: Permanent Delete (Image 4) & Rename (Image 5) */
+.thunar-custom-modal {
+    background-color: #0f0f0f;
+    color: #f2f2f2;
+    border: 1px solid #3a3a3a;
+}
+
+.thunar-custom-modal .tcm-header {
+    background-color: #0d0d0d;
+    border-bottom: 1px solid #1e1e1e;
+    padding: 12px 16px;
+}
+
+.thunar-custom-modal .tcm-title {
+    color: #f2f2f2;
+    font-size: 9.5pt;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+}
+
+.thunar-custom-modal .tcm-esc {
+    background-color: #0f0f0f;
+    background-image: none;
+    color: #8f8f8f;
+    border: 1px solid #3a3a3a;
+    padding: 2px 7px;
+    font-size: 7.5pt;
+    font-weight: 600;
+    min-height: 20px;
+}
+
+.thunar-custom-modal .tcm-esc:hover {
+    color: #f2f2f2;
+    border-color: #8f8f8f;
+}
+
+.thunar-custom-modal .tcm-body {
+    background-color: #0f0f0f;
+    padding: 16px;
+}
+
+.thunar-custom-modal .tcm-msg {
+    color: #f2f2f2;
+    font-size: 9.5pt;
+}
+
+.thunar-custom-modal .tcm-sub {
+    color: #8f8f8f;
+    font-size: 8.5pt;
+}
+
+.thunar-custom-modal .tcm-error {
+    color: #ff8a92;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+
+.thunar-custom-modal .tcm-field-label {
+    color: #8f8f8f;
+    font-size: 8pt;
+    font-weight: 700;
+    letter-spacing: 1.1px;
+}
+
+.thunar-custom-modal .tcm-list-frame {
+    background-color: #000000;
+    border-left: 2px solid #f2f2f2;
+    padding: 10px 12px;
+}
+
+.thunar-custom-modal .tcm-list-item {
+    color: #f2f2f2;
+    font-size: 9.5pt;
+}
+
+.thunar-custom-modal entry.tcm-entry {
+    background-color: #000000;
+    color: #f2f2f2;
+    caret-color: #f2f2f2;
+    border: 1px solid #f2f2f2;
+    padding: 8px 10px;
+    font-size: 10pt;
+    min-height: 24px;
+}
+
+.thunar-custom-modal entry.tcm-entry:focus {
+    background-color: #000000;
+    border: 1px solid #f2f2f2;
+    outline: none;
+}
+
+.thunar-custom-modal .tcm-footer {
+    background-color: #0f0f0f;
+    padding: 4px 16px 16px 16px;
+}
+
+.thunar-custom-modal .tcm-keycap {
+    background-color: #0d0d0d;
+    color: #8f8f8f;
+    border: 1px solid #3a3a3a;
+    padding: 3px 7px;
+    font-size: 7.5pt;
+    font-weight: 600;
+}
+
+.thunar-custom-modal .tcm-hint {
+    color: #8f8f8f;
+    font-size: 8.5pt;
+}
+
+.thunar-custom-modal button.tcm-cancel {
+    background-color: #141414;
+    background-image: none;
+    color: #f2f2f2;
+    border: 1px solid #3a3a3a;
+    padding: 7px 16px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+
+.thunar-custom-modal button.tcm-cancel:hover {
+    background-color: #1e1e1e;
+    border-color: #8f8f8f;
+}
+
+.thunar-custom-modal button.tcm-primary {
+    background-color: #f2f2f2;
+    background-image: none;
+    color: #000000;
+    border: 1px solid #f2f2f2;
+    padding: 7px 16px;
+    font-size: 9pt;
+    font-weight: 700;
+}
+
+.thunar-custom-modal button.tcm-primary:hover {
+    background-color: #ffffff;
+}
+
+.thunar-custom-modal button.tcm-primary:disabled {
+    background-color: #3a3a3a;
+    border-color: #3a3a3a;
+    color: #8f8f8f;
+}
+
+/* Native Thunar errors and prompts share the Rename/Delete modal shell.
+ * Explicit child colors keep the white primary button legible in GtkDialog. */
+.thunar-native-modal .dialog-vbox,
+.thunar-native-modal .dialog-action-box {
+    margin: 0px;
+    padding: 0px;
+    background-color: transparent;
+}
+
+.thunar-native-modal .tcm-footer {
+    margin: 0px;
+    padding: 4px 16px 16px;
+    border: none;
+}
+
+.thunar-native-modal button {
+    background-color: #141414;
+    background-image: none;
+    border: 1px solid #3a3a3a;
+    color: #f2f2f2;
+    border-radius: 0px;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+.thunar-native-modal .tcm-footer button {
+    min-width: 80px;
+    min-height: 22px;
+    padding: 7px 16px;
+}
+
+.thunar-native-modal button.tcm-primary,
+.thunar-native-modal button.tcm-primary label {
+    background-color: #f2f2f2;
+    color: #000000;
+    border-color: #f2f2f2;
+}
+
+.thunar-native-modal button.tcm-primary:hover,
+.thunar-native-modal button.tcm-primary:hover label {
+    background-color: #ffffff;
+}
+
+/* Scrollbar */
+.thunar scrollbar {
+    background-color: #000000;
+    border-left: 1px solid #141414;
+}
+
+.thunar scrollbar slider {
+    background-color: #5c5c5c;
+    min-width: 6px;
+    min-height: 24px;
+    margin: 0px;
+}
+
+.thunar scrollbar slider:hover,
+.thunar scrollbar slider:active {
+    background-color: #f2f2f2;
+}
+
+/* =========================================================================
+ * System-Wide GTK3 Brutalist-Monochrome Styling (Modals & Non-Excluded Apps)
+ * Excludes Mozilla/Firefox widget chrome (.mozilla / #MozillaGtkWidget)
+ * ========================================================================= */
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla):not(#MozillaGtkWidget),
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla):not(#MozillaGtkWidget) *,
+dialog:not(.thunar-custom-modal),
+dialog:not(.thunar-custom-modal) *,
+messagedialog,
+messagedialog *,
+filechooser,
+filechooser *,
+popover.background,
+popover.background *,
+menu:not(.thunar-popup),
+menu:not(.thunar-popup) *,
+tooltip,
+tooltip * {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    border-radius: 0px;
+    box-shadow: none;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla):not(#MozillaGtkWidget),
+dialog:not(.thunar-custom-modal),
+messagedialog {
+    background-color: #000000;
+    color: #f2f2f2;
+}
+
+dialog:not(.thunar-custom-modal),
+messagedialog {
+    border: 1px solid #3a3a3a;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) headerbar {
+    background-color: #000000;
+    background-image: none;
+    color: #f2f2f2;
+    border-bottom: 1px solid #1c1c1c;
+    min-height: 40px;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) headerbar button.close,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) headerbar button.maximize,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) headerbar button.minimize,
+headerbar button.titlebutton,
+.titlebar button.titlebutton {
+    min-width: 0px;
+    min-height: 0px;
+    padding: 0px;
+    margin: 0px;
+    border: none;
+    opacity: 0;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) .frame,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) scrolledwindow.frame {
+    border-color: #1c1c1c;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) paned > separator {
+    background-color: #1c1c1c;
+    min-width: 1px;
+    min-height: 1px;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) button,
+dialog:not(.thunar-custom-modal) button,
+messagedialog button {
+    background-color: #0d0d0d;
+    background-image: none;
+    color: #f2f2f2;
+    border: 1px solid #2e2e2e;
+    padding: 5px 12px;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) button:hover,
+dialog:not(.thunar-custom-modal) button:hover,
+messagedialog button:hover {
+    background-color: #141414;
+    border-color: #8f8f8f;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) button:checked,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) button.suggested-action,
+dialog:not(.thunar-custom-modal) button.suggested-action,
+messagedialog button.suggested-action {
+    background-color: #f2f2f2;
+    background-image: none;
+    color: #000000;
+    border-color: #f2f2f2;
+    font-weight: 700;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) button:disabled {
+    background-color: #000000;
+    color: #5c5c5c;
+    border-color: #141414;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) entry,
+dialog:not(.thunar-custom-modal) entry {
+    background-color: #000000;
+    color: #f2f2f2;
+    caret-color: #f2f2f2;
+    border: 1px solid #1e1e1e;
+    padding: 5px 8px;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) entry:focus,
+dialog:not(.thunar-custom-modal) entry:focus {
+    border-color: #f2f2f2;
+    background-color: #000000;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) treeview.view,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) list,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) list row,
+filechooser placessidebar,
+filechooser placessidebar list {
+    background-color: #000000;
+    color: #f2f2f2;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) treeview.view:selected,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) list row:selected,
+filechooser placessidebar row:selected {
+    background-color: #f2f2f2;
+    color: #000000;
+    font-weight: 700;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) notebook > header {
+    background-color: #000000;
+    border-bottom: 1px solid #1c1c1c;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) notebook > header tab {
+    background-color: #000000;
+    color: #8f8f8f;
+    border-right: 1px solid #1c1c1c;
+    border-top: 2px solid transparent;
+    padding: 6px 12px;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) notebook > header tab:checked {
+    background-color: #0d0d0d;
+    color: #f2f2f2;
+    border-top: 2px solid #f2f2f2;
+    font-weight: 600;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) switch {
+    background-color: #0f0f0f;
+    border: 1px solid #3a3a3a;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) switch:checked {
+    background-color: #f2f2f2;
+    border-color: #f2f2f2;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) switch slider {
+    background-color: #8f8f8f;
+    margin: 2px;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) switch:checked slider {
+    background-color: #000000;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) check,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) radio {
+    background-color: #000000;
+    border: 1px solid #5c5c5c;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) check:checked,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) radio:checked {
+    background-color: #f2f2f2;
+    color: #000000;
+    border-color: #f2f2f2;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) scale trough,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) progressbar trough {
+    background-color: #1c1c1c;
+    border: 1px solid #2e2e2e;
+    min-height: 5px;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) scale highlight,
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) progressbar progress {
+    background-color: #f2f2f2;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) scale slider {
+    background-color: #f2f2f2;
+    border: 1px solid #000000;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) scrollbar {
+    background-color: #000000;
+    border: none;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) scrollbar slider {
+    background-color: #5c5c5c;
+    min-width: 6px;
+    min-height: 24px;
+}
+
+window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) scrollbar slider:hover {
+    background-color: #f2f2f2;
+}
+
+menu:not(.thunar-popup),
+popover.background {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #3a3a3a;
+    padding: 3px;
+}
+
+menu:not(.thunar-popup) menuitem:hover,
+popover.background modelbutton:hover {
+    background-color: #f2f2f2;
+    color: #000000;
+}
+
+tooltip.background {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #3a3a3a;
+}

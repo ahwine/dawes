@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  GTK Settings (nwg-look)
+# @zunder.mode  command
+# @zunder.glyph 󰏘
+exec nwg-look

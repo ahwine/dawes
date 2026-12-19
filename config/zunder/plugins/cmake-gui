@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  CMake GUI
+# @zunder.mode  command
+# @zunder.glyph 󰣪
+exec cmake-gui

@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  Advanced Network Configuration
+# @zunder.mode  command
+# @zunder.glyph 󰛳
+exec nm-connection-editor

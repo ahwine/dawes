@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="56" height="56" viewBox="0 0 56 56" xmlns="http://www.w3.org/2000/svg">
+  <g shape-rendering="crispEdges">
+    <rect x="21" y="11" width="23" height="23" fill="none" stroke="#808080" stroke-width="2" />
+    <rect x="12" y="20" width="23" height="23" fill="#0d0d0d" stroke="#808080" stroke-width="2" />
+    <line x1="20" y1="43" x2="12" y2="51" stroke="#808080" stroke-width="2" />
+  </g>
+</svg>

@@ -1,0 +1,419 @@
+/* Static Monochrome GTK4 & Libadwaita Design System
+ * Note: Zunder (.panel, .switcher, entry.query) and Hyprland panels (.hypr-panel) are insulated from global window/control overrides. */
+@define-color window_bg_color #000000;
+@define-color window_fg_color #f2f2f2;
+@define-color view_bg_color #000000;
+@define-color view_fg_color #f2f2f2;
+@define-color headerbar_bg_color #000000;
+@define-color headerbar_fg_color #f2f2f2;
+@define-color headerbar_border_color #1c1c1c;
+@define-color headerbar_backdrop_color #000000;
+@define-color headerbar_shade_color rgba(0, 0, 0, 0.35);
+@define-color card_bg_color #0d0d0d;
+@define-color card_fg_color #f2f2f2;
+@define-color card_shade_color rgba(0, 0, 0, 0.35);
+@define-color dialog_bg_color #0d0d0d;
+@define-color dialog_fg_color #f2f2f2;
+@define-color popover_bg_color #000000;
+@define-color popover_fg_color #f2f2f2;
+@define-color shade_color rgba(0, 0, 0, 0.36);
+@define-color scrollbar_outline_color #1c1c1c;
+@define-color sidebar_bg_color #000000;
+@define-color sidebar_fg_color #f2f2f2;
+@define-color sidebar_backdrop_color #000000;
+@define-color sidebar_shade_color rgba(0, 0, 0, 0.35);
+@define-color secondary_sidebar_bg_color #000000;
+@define-color secondary_sidebar_fg_color #f2f2f2;
+@define-color secondary_sidebar_backdrop_color #000000;
+@define-color secondary_sidebar_shade_color rgba(0, 0, 0, 0.35);
+@define-color thumbnail_bg_color #0d0d0d;
+@define-color thumbnail_fg_color #f2f2f2;
+@define-color accent_color #f2f2f2;
+@define-color accent_bg_color #f2f2f2;
+@define-color accent_fg_color #000000;
+@define-color destructive_bg_color #f2f2f2;
+@define-color destructive_fg_color #000000;
+@define-color destructive_color #f2f2f2;
+@define-color theme_selected_bg_color #f2f2f2;
+@define-color theme_selected_fg_color #000000;
+@define-color theme_unfocused_selected_bg_color #1e1e1e;
+@define-color theme_unfocused_selected_fg_color #d6d6d6;
+
+/* GTK 4.16+ CSS custom properties for monochrome accent across non-CSD & CSD GTK4 apps (e.g. Pavucontrol) */
+:root {
+    --accent-color: #f2f2f2;
+    --accent-bg-color: #f2f2f2;
+    --accent-fg-color: #000000;
+    --accent-standalone-color: #f2f2f2;
+}
+
+/* Sharp 0px geometry & monospace typography across standard GTK4 windows (excludes Zunder & Hyprland panels) */
+window.csd:not(.hypr-panel),
+window.csd:not(.hypr-panel) *,
+dialog,
+dialog *,
+alertdialog,
+alertdialog *,
+popover,
+popover * {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    border-radius: 0px;
+    box-shadow: none;
+}
+
+window.csd:not(.hypr-panel) {
+    background-color: #000000;
+    color: #f2f2f2;
+    outline: none;
+}
+
+window.csd:not(.hypr-panel) headerbar {
+    background-color: #000000;
+    color: #f2f2f2;
+    border-bottom: 1px solid #1c1c1c;
+    min-height: 34px;
+    padding: 0px 4px;
+    box-shadow: none;
+}
+
+windowcontrols,
+headerbar windowcontrols,
+.titlebar windowcontrols,
+windowcontrols > button {
+    min-width: 0px;
+    min-height: 0px;
+    padding: 0px;
+    margin: 0px;
+    border: none;
+    opacity: 0;
+    -gtk-icon-size: 0px;
+}
+
+window.csd:not(.hypr-panel) headerbar button {
+    background-color: transparent;
+    background-image: none;
+    color: #cfcfcf;
+    border: 1px solid transparent;
+    min-height: 26px;
+    min-width: 26px;
+}
+
+window.csd:not(.hypr-panel) headerbar button:hover {
+    background-color: #0d0d0d;
+    border-color: #3a3a3a;
+    color: #f2f2f2;
+}
+
+window.csd:not(.hypr-panel) headerbar button:checked,
+window.csd:not(.hypr-panel) headerbar button:active {
+    background-color: #f2f2f2;
+    border-color: #f2f2f2;
+    color: #000000;
+}
+
+/* Standard GTK4 Controls & Modals (100% scale density) */
+window.csd:not(.hypr-panel) button:not(.flat):not(.image-button):not(.suggested-action):not(.loupe-open-btn),
+dialog button:not(.suggested-action),
+alertdialog button:not(.suggested-action):not(.default) {
+    background-color: #0d0d0d;
+    background-image: none;
+    color: #f2f2f2;
+    border: 1px solid #3a3a3a;
+    padding: 4px 10px;
+}
+
+window.csd:not(.hypr-panel) button:not(.flat):not(.image-button):not(.suggested-action):not(.loupe-open-btn):hover,
+dialog button:not(.suggested-action):hover,
+alertdialog button:not(.suggested-action):not(.default):hover {
+    background-color: #1c1c1c;
+    border-color: #8f8f8f;
+}
+
+window.csd:not(.hypr-panel) button.suggested-action,
+window.loupe-brutalist button.loupe-open-btn,
+window.loupe-brutalist button.suggested-action.loupe-open-btn,
+dialog button.suggested-action,
+alertdialog button.suggested-action,
+alertdialog button.default {
+    background-color: #f2f2f2;
+    background-image: none;
+    color: #000000;
+    border: 1px solid #f2f2f2;
+    font-weight: 700;
+}
+
+window.csd:not(.hypr-panel) button.suggested-action:hover,
+window.loupe-brutalist button.loupe-open-btn:hover,
+dialog button.suggested-action:hover {
+    background-color: #ffffff;
+    color: #000000;
+}
+
+window.csd:not(.hypr-panel) entry:not(.query),
+dialog entry,
+filechooser entry {
+    background-color: #000000;
+    color: #f2f2f2;
+    caret-color: #f2f2f2;
+    border: 1px solid #1e1e1e;
+    min-height: 28px;
+}
+
+window.csd:not(.hypr-panel) entry:not(.query):focus-within,
+dialog entry:focus-within,
+filechooser entry:focus-within {
+    border-color: #f2f2f2;
+    outline: none;
+}
+
+window.csd:not(.hypr-panel) listview > row:selected,
+window.csd:not(.hypr-panel) columnview > listview > row:selected,
+window.csd:not(.hypr-panel) listbox > row:selected,
+filechooser listview > row:selected {
+    background-color: #f2f2f2;
+    color: #000000;
+}
+
+window.csd:not(.hypr-panel) switch {
+    background-color: #141414;
+    border: 1px solid #3a3a3a;
+}
+
+window.csd:not(.hypr-panel) switch:checked {
+    background-color: #f2f2f2;
+    border-color: #f2f2f2;
+}
+
+window.csd:not(.hypr-panel) switch > slider {
+    background-color: #8f8f8f;
+    margin: 2px;
+}
+
+window.csd:not(.hypr-panel) switch:checked > slider {
+    background-color: #000000;
+}
+
+window.csd:not(.hypr-panel) checkbutton > check,
+window.csd:not(.hypr-panel) radiobutton > radio {
+    background-color: #000000;
+    border: 1px solid #5c5c5c;
+}
+
+window.csd:not(.hypr-panel) checkbutton > check:checked,
+window.csd:not(.hypr-panel) radiobutton > radio:checked {
+    background-color: #f2f2f2;
+    color: #000000;
+    border-color: #f2f2f2;
+}
+
+window.csd:not(.hypr-panel) scale > trough,
+window.csd:not(.hypr-panel) progressbar > trough,
+dialog scale > trough,
+dialog progressbar > trough {
+    background-color: #1c1c1c;
+    background-image: none;
+    border: 1px solid #2e2e2e;
+    min-height: 5px;
+}
+
+window.csd:not(.hypr-panel) scale > trough > highlight,
+window.csd:not(.hypr-panel) scale:hover > trough > highlight,
+window.csd:not(.hypr-panel) progressbar > trough > progress,
+dialog scale > trough > highlight,
+dialog progressbar > trough > progress {
+    background-color: #f2f2f2;
+    background-image: none;
+}
+
+window.csd:not(.hypr-panel) scale > trough > slider,
+window.csd:not(.hypr-panel) scale:hover > trough > slider,
+dialog scale > trough > slider {
+    background-color: #f2f2f2;
+    background-image: none;
+    border: 1px solid #000000;
+    min-width: 10px;
+    min-height: 16px;
+}
+
+window.csd:not(.hypr-panel) notebook > header > tabs > tab:checked,
+dialog notebook > header > tabs > tab:checked {
+    box-shadow: inset 0 -2px #f2f2f2;
+    color: #f2f2f2;
+    font-weight: 700;
+}
+
+window.csd:not(.hypr-panel) scrollbar {
+    background-color: #000000;
+}
+
+window.csd:not(.hypr-panel) scrollbar slider {
+    background-color: #5c5c5c;
+    min-width: 6px;
+    min-height: 24px;
+    margin: 0px;
+}
+
+window.csd:not(.hypr-panel) scrollbar slider:hover {
+    background-color: #f2f2f2;
+}
+
+/* Popover menus (Loupe ☰ menu, FileRoller, Pavucontrol, etc.) */
+popover > arrow {
+    min-width: 0px;
+    min-height: 0px;
+    opacity: 0;
+}
+
+popover.background > contents,
+popover.menu > contents {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #3a3a3a;
+    border-radius: 0px;
+    padding: 4px 0px;
+    box-shadow: none;
+}
+
+popover.menu modelbutton {
+    border-radius: 0px;
+    padding: 4px 12px;
+    margin: 0px;
+    color: #f2f2f2;
+    min-height: 24px;
+}
+
+popover.menu modelbutton accelerator {
+    color: #8f8f8f;
+    font-size: 8pt;
+}
+
+popover.menu modelbutton:hover,
+popover.menu modelbutton:focus,
+popover.menu modelbutton:selected {
+    background-color: #f2f2f2;
+    color: #000000;
+    font-weight: 700;
+}
+
+popover.menu modelbutton:hover accelerator,
+popover.menu modelbutton:focus accelerator,
+popover.menu modelbutton:selected accelerator {
+    color: #3a3a3a;
+}
+
+popover.menu modelbutton:disabled,
+popover.menu modelbutton:disabled label,
+popover.menu modelbutton:disabled accelerator {
+    color: #666666;
+    background-color: transparent;
+}
+
+popover.menu separator {
+    background-color: #1c1c1c;
+    min-height: 1px;
+    margin: 3px 0px;
+}
+
+popover.menu button.image-button.circular,
+popover.menu button.image-button {
+    border-radius: 0px;
+    border: 1px solid #363636;
+    background-color: #0d0d0d;
+    color: #cfcfcf;
+    min-width: 28px;
+    min-height: 28px;
+}
+
+popover.menu button.image-button:hover:not(:disabled) {
+    background-color: #f2f2f2;
+    border-color: #f2f2f2;
+    color: #000000;
+}
+
+popover.menu button.image-button:disabled {
+    border-color: #2e2e2e;
+    color: #666666;
+    opacity: 0.7;
+    background-color: transparent;
+}
+
+/* =========================================================================
+ * GNOME Image Viewer (Loupe) - Brutalist-Monochrome Image 1 Mockup
+ * ========================================================================= */
+window.loupe-brutalist headerbar button:disabled {
+    color: #707070;
+    opacity: 0.55;
+}
+window.loupe-brutalist {
+    background-color: #000000;
+}
+
+window.loupe-brutalist .image-view {
+    background-color: #000000;
+}
+
+window.loupe-brutalist statuspage {
+    background-color: #000000;
+}
+
+window.loupe-brutalist .loupe-dropzone {
+    background-color: #000000;
+    border: 1px dashed #3a3a3a;
+    padding: 34px 56px;
+}
+
+window.loupe-brutalist statuspage .title {
+    color: #f2f2f2;
+    font-size: 11pt;
+    font-weight: 700;
+    margin-top: 12px;
+    margin-bottom: 4px;
+}
+
+window.loupe-brutalist statuspage .description {
+    color: #8f8f8f;
+    font-size: 8.5pt;
+    margin-bottom: 16px;
+}
+
+window.loupe-brutalist button.loupe-open-btn {
+    background-color: #f2f2f2;
+    background-image: none;
+    color: #000000;
+    border: 1px solid #f2f2f2;
+    border-radius: 0px;
+    padding: 7px 14px;
+    min-height: 0px;
+}
+
+window.loupe-brutalist button.loupe-open-btn:hover {
+    background-color: #ffffff;
+    border-color: #ffffff;
+}
+
+window.loupe-brutalist button.loupe-open-btn .loupe-open-label {
+    color: #000000;
+    font-size: 8.5pt;
+    font-weight: 700;
+}
+
+window.loupe-brutalist button.loupe-open-btn .loupe-keycap {
+    background-color: #f2f2f2;
+    color: #5c5c5c;
+    border: 1px solid #8f8f8f;
+    padding: 1px 5px;
+    font-size: 7pt;
+    font-weight: 600;
+}
+
+window.loupe-brutalist .osd-box button {
+    background-color: #000000;
+    border: 1px solid #3a3a3a;
+    color: #f2f2f2;
+    border-radius: 0px;
+}
+
+window.loupe-brutalist .osd-box button:hover {
+    background-color: #f2f2f2;
+    color: #000000;
+}

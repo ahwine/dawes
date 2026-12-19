@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  Hardware Locality (lstopo)
+# @zunder.mode  command
+# @zunder.glyph 󰘚
+exec lstopo

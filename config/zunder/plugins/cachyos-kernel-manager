@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  CachyOS Kernel Manager
+# @zunder.mode  command
+# @zunder.glyph 󰒓
+exec cachyos-kernel-manager

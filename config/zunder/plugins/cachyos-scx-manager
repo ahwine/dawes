@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  CachyOS SchedExt GUI Manager (scx-manager)
+# @zunder.mode  command
+# @zunder.glyph 󰍛
+exec scx-manager

@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  NVIDIA X Server Settings
+# @zunder.mode  command
+# @zunder.glyph 󰢮
+exec /usr/bin/nvidia-settings

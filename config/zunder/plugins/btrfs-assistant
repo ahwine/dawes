@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  Btrfs Assistant
+# @zunder.mode  command
+# @zunder.glyph 󰋊
+exec btrfs-assistant

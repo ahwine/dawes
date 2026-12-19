@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  Thunar Preferences (File Manager Settings)
+# @zunder.mode  command
+# @zunder.glyph 󰉋
+exec thunar-settings

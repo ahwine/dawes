@@ -1,0 +1,8 @@
+/* OLED pure black palette for Waybar & synced Hyprland daemons */
+@define-color bg #000000;
+@define-color fg #ffffff;
+@define-color accent #ffffff;
+@define-color muted #a0a0a0;
+@define-color hover #0d0d0d;
+@define-color sel #181818;
+@define-color ghost #242424;

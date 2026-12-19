@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  CachyOS Hello
+# @zunder.mode  command
+# @zunder.glyph 󰣇
+exec /usr/bin/cachyos-hello

@@ -1,0 +1,10 @@
+/* Monochrome OLED theme for Zunder: pure #000000 black, crisp white, and balanced grays */
+@define-color bg     #000000;
+@define-color fg     #ffffff;
+@define-color muted  #a0a0a0;
+@define-color faint  #555555;
+@define-color ghost  #242424;
+@define-color accent #ffffff;
+@define-color green  #e0e0e0;
+@define-color sel    #181818;
+@define-color hover  #0d0d0d;

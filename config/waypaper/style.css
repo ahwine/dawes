@@ -1,0 +1,74 @@
+/* OLED pure black styling for Waypaper */
+* {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    font-size: 11px;
+    border-radius: 0px;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+window {
+    background-color: #000000;
+    color: #ffffff;
+    border: 1px solid #242424;
+}
+
+button {
+    background-color: #0d0d0d;
+    background-image: none;
+    color: #ffffff;
+    border: 1px solid #242424;
+    padding: 4px 8px;
+    margin: 1px;
+    transition: all 0.15s ease;
+}
+
+button:hover {
+    background-color: #181818;
+    border-color: #ffffff;
+}
+
+.highlighted-button {
+    background-color: #181818;
+    background-image: none;
+    border: 2px solid #ffffff;
+}
+
+entry {
+    background-color: #000000;
+    color: #ffffff;
+    border: 1px solid #242424;
+    padding: 3px 6px;
+    margin: 1px;
+}
+
+entry:focus {
+    border-color: #ffffff;
+}
+
+combobox button.combo {
+    background-color: #0d0d0d;
+    color: #ffffff;
+    border: 1px solid #242424;
+    padding: 3px 6px;
+}
+
+combobox button.combo:hover {
+    border-color: #ffffff;
+}
+
+combobox button.combo {
+    background-color: #0d0d0d;
+    color: #ffffff;
+    border: 1px solid #242424;
+}
+
+menu, .popup {
+    background-color: #000000;
+    color: #ffffff;
+    border: 1px solid #242424;
+}
+
+menuitem:hover {
+    background-color: #181818;
+}

@@ -1,0 +1,5 @@
+#!/bin/sh
+# @zunder.name  Hyprland Keybindings (hypr-binds)
+# @zunder.mode  command
+# @zunder.glyph 󰌌
+exec __HOME__/.local/bin/hypr-binds
