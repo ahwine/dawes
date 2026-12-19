@@ -1,0 +1,9 @@
+# AUR / Third-party components
+# HyprLua (Lua configuration engine for Hyprland)
+# See upstream installation instructions if not provided by your distro repo:
+hyprlua-git
+zunder-bin
+matugen-bin
+waypaper
+awww-git
+zsh-theme-powerlevel10k-git
