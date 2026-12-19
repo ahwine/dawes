@@ -1,0 +1,10 @@
+-- Hyprland Lua Configuration (based on coffebar/dotfiles)
+require("modules.env")
+require("modules.monitors")
+require("modules.core")
+require("modules.autostart")
+require("modules.rules")
+require("modules.binds")
+
+-- Optional machine-local overrides (monitors, GPU profile, per-host binds)
+pcall(require, "modules.local")

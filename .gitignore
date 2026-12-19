@@ -1,0 +1,23 @@
+# Build outputs
+*.o
+*.so
+*.pyc
+__pycache__/
+.build/
+src/modals/control-center
+src/modals/display-osd
+src/modals/emoji-picker
+src/modals/hypr-modal-mgr
+src/modals/media-player
+src/modals/notification-center
+src/modals/power-menu
+src/modals/waypaper-toggle
+src/modals/zunder
+src/thunar-diskbar/libthunar-diskbar.so
+src/zunder-block-cursor/libzunder-block-cursor.so
+
+# Local/runtime state
+*.bak
+*.swp
+.DS_Store
+config/hypr/modules/local.lua
