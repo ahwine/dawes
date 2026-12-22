@@ -373,8 +373,9 @@ hl.on("window.open", function(win)
 		if #hidden > 0 then
 			_G._flameshot_hidden = hidden
 		end
-		-- Hide overlay-layer clock popover & launcher so they cannot cover Flameshot's UI
-		os.execute("sh -c 'printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-clock-popover.sock >/dev/null 2>&1; zunder hide >/dev/null 2>&1' &")
+		-- Temporarily hide/suspend ALL Layer.OVERLAY surfaces AFTER Flameshot has captured the frame
+		-- so Flameshot is strictly the topmost unobstructed surface for dragging selections anywhere
+		os.execute("sh -c 'printf \"suspend\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-clock-popover.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-tray-bar.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-osd.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-display-osd.sock >/dev/null 2>&1; zunder hide >/dev/null 2>&1' &")
 		local act = hl.get_active_window()
 		if not act or tostring(act.address or "") ~= win_addr then
 			hl.dispatch(hl.dsp.focus({ window = win }))
@@ -410,6 +411,7 @@ end)
 hl.on("window.close", function(win)
 	local cls = (win and win.class) and tostring(win.class) or ""
 	if cls == "flameshot" or cls == "org.flameshot.Flameshot" then
+		os.execute("sh -c 'printf \"resume\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1' &")
 		if _G._flameshot_hidden then
 			local to_restore = _G._flameshot_hidden
 			_G._flameshot_hidden = nil

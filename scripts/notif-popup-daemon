@@ -563,14 +563,7 @@ def open_file_or_url(target: str) -> None:
 
 
 def is_mention_notification(app_name: str, summary: str, body: str, urgency: int, category: str) -> bool:
-    if urgency >= 2 or "mention" in (category or "").lower():
-        return True
-    blob = f"{summary} {body}".lower()
-    if "mentioned you" in blob or "@everyone" in blob or "@here" in blob:
-        return True
-    user = (os.environ.get("USER") or "").lower()
-    if user and f"@{user}" in blob:
-        return True
+    """Keep all notification popups consistently dark monochrome."""
     return False
 
 
@@ -1068,6 +1061,7 @@ class NotifPopupApp(Gtk.Application):
         self._next_nid = 1
         self._paused = False
         self._pause_level = 0
+        self._suspended = False
         self._bus: Gio.DBusConnection | None = None
         self._bus_owner_id = 0
         self._reg_ids: list[int] = []
@@ -1865,11 +1859,33 @@ window.notif-popup-win, window.notif-popup-win.background {{
         self.win.stack_box.append(slot)
         self._sync_slot_margins()
 
-        if not self.win.get_visible():
-            self.win.set_visible(True)
-        self.win.queue_resize()
-        card.trigger_enter_animation()
+        if not self._suspended:
+            if not self.win.get_visible():
+                self.win.set_visible(True)
+            self.win.queue_resize()
+            card.trigger_enter_animation()
+        else:
+            card.cancel_timer()
+            card.remove_css_class("entering")
         self._emit_counts_changed()
+
+    def set_suspended(self, suspended: bool) -> None:
+        if self._suspended == suspended:
+            return
+        self._suspended = suspended
+        if not self.win:
+            return
+        if suspended:
+            for c in self.cards:
+                c.cancel_timer()
+            self.win.set_visible(False)
+        else:
+            live = [c for c in self.cards if not c._closing]
+            if live:
+                self.win.set_visible(True)
+                self.win.queue_resize()
+                for c in live:
+                    c._arm_timeout()
 
     def _remove_card_now(self, card: NotifCard) -> None:
         if not self.win:
@@ -1949,6 +1965,10 @@ window.notif-popup-win, window.notif-popup-win.background {{
 
                 if msg in ("clear", "hide", "close-all"):
                     self.clear_all()
+                elif msg == "suspend":
+                    self.set_suspended(True)
+                elif msg == "resume":
+                    self.set_suspended(False)
                 elif msg == "demo-hover on":
                     for c in self.cards:
                         c.set_hover_visual(True, forced=True)

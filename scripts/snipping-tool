@@ -225,6 +225,14 @@ def prepare_hyprland_capture():
 def restore_hyprland_nowarps():
     """Fallback cleanup if Flameshot exits without triggering window.close."""
     try:
+        import socket as _sock
+        with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+            s.settimeout(0.1)
+            s.connect("/tmp/hypr-notif-popup.sock")
+            s.sendall(b"resume\n")
+    except Exception:
+        pass
+    try:
         lua = (
             "if _G._flameshot_prev_nowarps ~= nil then "
             "local prev = _G._flameshot_prev_nowarps; "

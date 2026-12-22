@@ -489,6 +489,19 @@ class OSDDaemon:
             if not any(item.get_visible() for item in self.revealers.values()):
                 self.win.hide()
 
+    def hide_immediate(self):
+        for row, tid in list(self.timers.items()):
+            GLib.source_remove(tid)
+        self.timers.clear()
+        for row, slide in self.revealers.items():
+            fade = slide.get_child()
+            slide.set_transition_duration(0)
+            fade.set_transition_duration(0)
+            fade.set_reveal_child(False)
+            slide.set_reveal_child(False)
+            slide.hide()
+        self.win.hide()
+
     # -------------------------------------------------------------
     # 1. Volume Slider
     # -------------------------------------------------------------
@@ -812,6 +825,8 @@ class OSDDaemon:
                 elif cmd in ("powermode", "power-mode", "power"):
                     mode = parts[1] if len(parts) >= 2 else "auto"
                     self.update_powermode(mode)
+                elif cmd in ("hide", "close"):
+                    self.hide_immediate()
                 elif cmd == "reload-theme":
                     self.apply_theme()
                 elif cmd == "quit":
