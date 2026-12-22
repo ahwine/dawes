@@ -34,15 +34,16 @@ Designed to work cleanly on any Linux machine (Intel, AMD, NVIDIA, desktop, or l
 ### Custom GTK4 Desktop Shell (`scripts/` + `src/modals/`)
 - **Single-active modal manager (`hypr-modal-mgr`)**: ensures at most one overlay is visible at any time (`SUPER + N` followed by `SUPER + A` closes the previous panel automatically). Instant C Unix-socket IPC triggers eliminate Python startup lag.
 - **Control Center (`SUPER + A`)**: Wi-Fi, Bluetooth, Airplane Mode, Night Light color temperature, Caffeine, Location, Power Mode, block-style Brightness & Volume sliders, and live CPU/RAM meters.
-- **Notification Center (`SUPER + N`) & Dunst**: unified notification history panel supporting both keyboard and pointer navigation (`Open` / `Delete` / `DND` / `Clear All`), persistent open state until explicitly dismissed or superseded, plus `agent-turn-notify` for cross-workspace completion alerts (Codex / Antigravity).
+- **Notification Center (`SUPER + N`) & Dunst**: unified notification history panel aligned cleanly with the Control Center (`404x524`, stable sizing with DND active), supporting both keyboard and pointer navigation (`Open` / `Delete` / `DND` / `Clear All`), persistent open state until explicitly dismissed or superseded, plus `agent-turn-notify` for cross-workspace completion alerts (Codex / Antigravity).
+- **Collapsible System Tray & Animated Notification Bell (`SUPER + B`)**: GTK4 Layer-Shell `StatusNotifierWatcher` tray drawer positioned flush left of CPU with per-app status badges (red dot for Discord/Telegram unread notifications, blinking red dot for OBS/Kooha recording, white dot for Spotify/VLC playback), right-click `Open | Exit` action strip, and a synchronized top-bar notification bell whose unread counter retracts smoothly into the bell on clear.
 - **Clock & Weather Popover**: interactive monthly calendar and Open-Meteo weather popover triggered from Waybar.
-- **Media Player Panel**: MPRIS controller with album art, progress bar, and playback controls.
+- **Media Player Panel & Screen Recording Indicator**: MPRIS controller with album art, progress bar, playback controls, and a live blinking `REC MM:SS` top-bar indicator (positioned beside the media pill when music is playing or flush right of workspaces when idle) for OBS Studio and CLI/GUI recorders.
 - **System & Display OSDs**: live on-screen indicators for Volume, Microphone Mute, Brightness, Caps Lock, Num Lock, Touchpad, and Multi-Monitor display switching (`SUPER + P`).
 - **Power Menu, Emoji Picker & Polkit Agent**: unified brutalist GTK4 dialogs matching the desktop theme.
 - **Capture & Device Utilities**: `snipping-tool`, `grim-screenshot`, `screen-recorder`, `battery-monitor`, `device-monitor`, `bt-agent-daemon`, and `wifi-portal-login`.
 
 ### Status Bar, Launcher & File Manager Enhancements
-- **Waybar (`config/waybar/`)**: sharp monochrome top bar with custom Python modules for Media, Wi-Fi, Bluetooth, Airplane Mode, Caffeine, and Battery (power icon intentionally omitted in favor of `SUPER + X`).
+- **Waybar (`config/waybar/`)**: sharp monochrome top bar with custom Python modules for Media, Wi-Fi, Bluetooth, Airplane Mode, Caffeine, Notification Bell spacer, and Battery (power icon intentionally omitted in favor of `SUPER + X`).
 - **Zunder Launcher (`config/zunder/` + `src/zunder-block-cursor/`)**: monochrome launcher theme paired with a custom `LD_PRELOAD` GTK4/Pango hook that renders a thin translucent vertical caret with idle blinking. Includes an optional clipboard-search optimization patch (`optional/zunder-patches/`).
 - **Thunar Enhanced (`config/Thunar/` + `src/thunar-diskbar/`)**: custom GTK3 `LD_PRELOAD` hook adding a disk-usage status bar, direct clipboard image pasting, and sequential dialog ordering so file-conflict prompts (`Confirm to replace files`) appear cleanly before the progress window.
 
@@ -130,6 +131,7 @@ Log out of your current session and sign in to **Hyprland** (or run `hyprctl rel
 | `SUPER + Z` | Open Firefox |
 | `SUPER + A` | Toggle Control Center |
 | `SUPER + N` | Toggle Notification Center |
+| `SUPER + B` | Toggle System Tray |
 | `SUPER + X` | Toggle Power Menu |
 | `SUPER + V` | Open Clipboard History (Zunder) |
 | `SUPER + .` | Toggle Emoji Picker |
@@ -137,11 +139,12 @@ Log out of your current session and sign in to **Hyprland** (or run `hyprctl rel
 | `SUPER + SHIFT + M` | Toggle Media Player panel |
 | `SUPER + P` | Display Switcher OSD |
 | `SUPER + SHIFT + S` / `Print` | Snipping Tool |
-| `SUPER + SHIFT + R` | Screen Recorder |
+| `SUPER + SHIFT + R` | Open OBS Studio |
 | `SUPER + L` | Lock screen (Hyprlock) |
 | `SUPER + C` | Close active window |
 | `SUPER + Space` | Toggle floating window |
 | `SUPER + F` | Toggle fullscreen |
+| `SUPER + ALT + P` | Toggle pseudo-tiling |
 | `SUPER + 1..5` | Switch workspace |
 | `SUPER + SHIFT + 1..5` | Move window to workspace and follow |
 | `SUPER + R` | Enter window resize submap (`H/J/K/L` or arrows) |

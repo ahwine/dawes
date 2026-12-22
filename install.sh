@@ -150,6 +150,7 @@ enable_user_services() {
             notification-center-daemon.service \
             power-menu-daemon.service \
             media-player-daemon.service \
+            tray-bar-daemon.service \
             emoji-picker-daemon.service \
             display-osd.service \
             hypr-osd.service \

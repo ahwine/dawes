@@ -13,6 +13,7 @@ hl.bind(mainMod .. " + period", hl.dsp.exec_cmd(localBin .. "/emoji-picker toggl
 -- Applications & Tools
 hl.bind(mainMod .. " + A", hl.dsp.exec_cmd(localBin .. "/control-center toggle"))
 hl.bind(mainMod .. " + N", hl.dsp.exec_cmd(localBin .. "/notification-center toggle"))
+hl.bind(mainMod .. " + B", hl.dsp.exec_cmd(localBin .. "/tray-toggle"))
 hl.bind(mainMod .. " + X", hl.dsp.exec_cmd(localBin .. "/power-menu toggle"))
 hl.bind(mainMod .. " + W", hl.dsp.exec_cmd(localBin .. "/waypaper-toggle"))
 hl.bind(mainMod .. " + M", hl.dsp.exec_cmd(localBin .. "/subtui-toggle"))
@@ -51,7 +52,7 @@ hl.bind(mainMod .. " + F", function()
 end)
 -- In-Window Fullscreen (fullscreen inside the window's own tiled/floating box only; keeps other windows visible)
 hl.bind(mainMod .. " + SHIFT + F", hl.dsp.exec_cmd(localBin .. "/hypr-window-fullscreen"))
-hl.bind(mainMod .. " + B", hl.dsp.window.pseudo())
+hl.bind(mainMod .. " + ALT + P", hl.dsp.window.pseudo())
 hl.bind(mainMod .. " + ALT + J", hl.dsp.layout("togglesplit"))
 
 -- Move Active Window (Layout swap - Arrow keys)

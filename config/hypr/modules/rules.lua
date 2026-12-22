@@ -551,6 +551,13 @@ hl.layer_rule({
 	blur = false,
 })
 
+hl.layer_rule({
+	name = "tray-notif-instant",
+	match = { namespace = "^hypr-(tray-bar|tray-menu|notif-bar)$" },
+	no_anim = true,
+	blur = false,
+})
+
 hl.window_rule({
 	name = "fix-xwayland-drags",
 	match = { class = "^$", title = "^$", xwayland = true, float = true, fullscreen = false, pin = false },
