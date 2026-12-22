@@ -1,0 +1,2071 @@
+#!/usr/bin/env python3
+"""Hyprland Top-Bar Collapsible System Tray Drawer & Animated Notification Bell Daemon."""
+
+import ctypes
+ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cairo
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk4LayerShell, Pango, PangoCairo
+
+SOCK_PATH = "/tmp/hypr-tray-bar.sock"
+NOTIF_SPACER_SOCK = "/tmp/hypr-notif-spacer.sock"
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+BAT_WIDTH_FILE = RUNTIME_DIR / "hypr-battery-bar-width"
+REC_STATE_FILE = RUNTIME_DIR / "hypr-rec-state.json"
+MEDIA_STATE_FILE = RUNTIME_DIR / "hypr-media-bar-info.json"
+
+BAR_HEIGHT = 30
+CELL_W = 35
+EMPTY_DRAWER_W = 78
+MAX_SURFACE_W = 460
+NOTIF_MAX_SURFACE_W = 72
+POPUP_W = 112
+POPUP_BRIDGE_H = 3
+POPUP_BOX_H = 30
+POPUP_TOTAL_H = POPUP_BRIDGE_H + POPUP_BOX_H
+
+NOTIF_SLIDE_DURATION = 0.48
+
+# Exact measured Waybar right-side fixed cell widths:
+# CPU (70) + Memory (70) + 6 icon cells (6 * 35 = 210) + Notification bell base (35) = 385px
+WAYBAR_FIXED_RIGHT_W = 350
+NOTIF_BASE_W = 35
+
+SNI_WATCHER_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierWatcher">
+    <method name="RegisterStatusNotifierItem">
+      <arg name="service" type="s" direction="in"/>
+    </method>
+    <method name="RegisterStatusNotifierHost">
+      <arg name="service" type="s" direction="in"/>
+    </method>
+    <property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+    <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+    <property name="ProtocolVersion" type="i" access="read"/>
+    <signal name="StatusNotifierItemRegistered">
+      <arg name="service" type="s"/>
+    </signal>
+    <signal name="StatusNotifierItemUnregistered">
+      <arg name="service" type="s"/>
+    </signal>
+    <signal name="StatusNotifierHostRegistered"/>
+  </interface>
+</node>
+"""
+
+KNOWN_APPS = {
+    "spotify": {
+        "label": "Spotify",
+        "comms": ("spotify",),
+        "classes": ("spotify",),
+        "launch": ["spotify"],
+        "order": 10,
+    },
+    "discord": {
+        "label": "Discord",
+        "comms": ("discord", "vesktop", "webcord"),
+        "classes": ("discord", "vesktop", "webcord"),
+        "launch": ["discord"],
+        "order": 20,
+    },
+    "obs": {
+        "label": "OBS Studio",
+        "comms": ("obs", "obs-studio"),
+        "classes": ("com.obsproject.studio", "obs"),
+        "launch": ["obs"],
+        "order": 30,
+    },
+    "telegram": {
+        "label": "Telegram",
+        "comms": ("telegram-deskto", "telegram-desktop", "ayugram-desktop"),
+        "classes": ("org.telegram.desktop", "telegramdesktop"),
+        "launch": ["telegram-desktop"],
+        "order": 40,
+    },
+    "flameshot": {
+        "label": "Flameshot",
+        "comms": ("flameshot",),
+        "classes": ("flameshot",),
+        "launch": ["flameshot", "gui"],
+        "order": 50,
+    },
+    "steam": {
+        "label": "Steam",
+        "comms": ("steam",),
+        "classes": ("steam",),
+        "launch": ["steam"],
+        "order": 60,
+    },
+    "lutris": {
+        "label": "Lutris",
+        "comms": ("lutris",),
+        "classes": ("net.lutris.lutris", "lutris"),
+        "launch": ["lutris"],
+        "order": 70,
+    },
+    "kooha": {
+        "label": "Kooha",
+        "comms": ("kooha",),
+        "classes": ("io.github.seadve.kooha", "kooha"),
+        "launch": ["kooha"],
+        "order": 80,
+    },
+    "vlc": {
+        "label": "VLC",
+        "comms": ("vlc",),
+        "classes": ("vlc",),
+        "launch": ["vlc"],
+        "order": 90,
+    },
+    "qbittorrent": {
+        "label": "qBittorrent",
+        "comms": ("qbittorrent",),
+        "classes": ("org.qbittorrent.qbittorrent", "qbittorrent"),
+        "launch": ["qbittorrent"],
+        "order": 95,
+    },
+}
+
+OTHER_MODAL_SOCKS = (
+    "/tmp/hypr-control-center.sock",
+    "/tmp/hypr-notification-center.sock",
+    "/tmp/hypr-power-menu.sock",
+    "/tmp/hypr-waypaper.sock",
+    "/tmp/hypr-emoji-picker.sock",
+    "/tmp/hypr-display-osd.sock",
+    "/tmp/hypr-media-player.sock",
+)
+
+
+@dataclass
+class TrayItem:
+    key: str
+    slug: str
+    title: str
+    sni_bus: str = ""
+    sni_path: str = ""
+    sni_menu: str = ""
+    icon_name: str = ""
+    status: str = "Active"
+    pids: list[int] = field(default_factory=list)
+    badge: str = ""  # "", "red-solid", "red-blink", "white-solid"
+    order: int = 100
+
+
+def set_accessible_label(widget: Gtk.Widget, label: str) -> None:
+    widget.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, label)])
+
+
+def close_other_modals() -> None:
+    def _worker():
+        for sp in OTHER_MODAL_SOCKS:
+            if not os.path.exists(sp):
+                continue
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.08)
+                    s.connect(sp)
+                    s.sendall(b"hide\n")
+            except OSError:
+                pass
+        try:
+            subprocess.Popen(["/usr/bin/zunder", "hide"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def read_int_file(path: Path, default: int) -> int:
+    try:
+        return int(path.read_text().strip())
+    except Exception:
+        return default
+
+
+def read_rec_state() -> tuple[bool, str]:
+    try:
+        data = json.loads(REC_STATE_FILE.read_text())
+        return bool(data.get("active")), str(data.get("app") or "").lower()
+    except Exception:
+        return False, ""
+
+
+def read_playing_media_slug() -> str:
+    try:
+        data = json.loads(MEDIA_STATE_FILE.read_text())
+        classes = [str(c).lower() for c in (data.get("class") or [])]
+        if "playing" not in classes:
+            return ""
+        for slug in ("spotify", "vlc"):
+            if slug in classes:
+                return slug
+    except Exception:
+        pass
+    return ""
+
+
+def detect_dunst_app_badges() -> set[str]:
+    """Return canonical app slugs that currently have unread Dunst notifications."""
+    badged: set[str] = set()
+    try:
+        raw = subprocess.check_output(["dunstctl", "history"], text=True, timeout=0.8)
+        payload = json.loads(raw)
+        entries = (payload.get("data") or [[]])[0]
+        for entry in entries:
+            app_obj = entry.get("appname")
+            app = str(app_obj.get("data", "") if isinstance(app_obj, dict) else (app_obj or "")).lower()
+            if not app:
+                continue
+            for slug in ("discord", "telegram", "steam", "qbittorrent"):
+                if slug in app or (slug == "discord" and ("vesktop" in app or "webcord" in app)):
+                    badged.add(slug)
+    except Exception:
+        pass
+    return badged
+
+
+_UNREAD_TITLE_RE = re.compile(r"^(?:\(\d+\)|[•●\*])\s*")
+
+
+def detect_window_unread_badges(clients: list[dict]) -> set[str]:
+    """Detect unread message indicators like '(1)' or '•' in Discord/Telegram window titles."""
+    badged: set[str] = set()
+    for c in clients:
+        cls = str(c.get("class") or "").lower()
+        title = str(c.get("title") or "").strip()
+        if not title or not _UNREAD_TITLE_RE.match(title):
+            continue
+        if any(k in cls for k in ("discord", "vesktop", "webcord")):
+            badged.add("discord")
+        elif any(k in cls for k in ("telegram", "ayugram")):
+            badged.add("telegram")
+    return badged
+
+
+def query_dunst_state() -> tuple[int, bool]:
+    paused = False
+    count = 0
+    try:
+        out = subprocess.check_output(["dunstctl", "is-paused"], text=True, timeout=0.8).strip().lower()
+        paused = (out == "true")
+    except Exception:
+        pass
+    try:
+        raw = subprocess.check_output(["dunstctl", "count"], text=True, timeout=0.8)
+        vals = {}
+        for line in raw.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                try:
+                    vals[k.strip().lower()] = int(v.strip())
+                except ValueError:
+                    pass
+        count = vals.get("history", 0) + vals.get("currently displayed", 0) + vals.get("waiting", 0)
+    except Exception:
+        pass
+    return max(0, count), paused
+
+
+def get_waybar_pid_bg() -> str:
+    try:
+        return subprocess.check_output(["pgrep", "-xo", "waybar"], text=True, timeout=0.4).strip()
+    except Exception:
+        return ""
+
+
+def canonical_slug(raw_id: str, title: str = "", icon_name: str = "") -> str:
+    hay = f"{raw_id} {title} {icon_name}".lower()
+    for slug in KNOWN_APPS:
+        if slug in hay:
+            return slug
+    if "vesktop" in hay or "webcord" in hay:
+        return "discord"
+    if "ayugram" in hay:
+        return "telegram"
+    return "generic"
+
+
+def make_bell_svg(kind: str, size: int = 28) -> str:
+    if kind == "dnd":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<path d="M6 17V9h2V6h8v3h2v8M4 17h16M10 21h4" fill="none" stroke="#5a5a5a" stroke-width="2" stroke-linecap="square"/>'
+            f'<path d="M3 3l18 18" fill="none" stroke="#5a5a5a" stroke-width="2" stroke-linecap="square"/>'
+            f'</svg>'
+        )
+    color = "#f2f2f2" if kind == "unread" else "#cfcfcf"
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+        f'<path d="M6 17V9h2V6h8v3h2v8M4 17h16M10 21h4" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="square"/>'
+        f'</svg>'
+    )
+
+
+def make_chevron_right_svg(color: str, size: int = 42) -> str:
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+        f'<path d="M9 6l6 6-6 6" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="square"/>'
+        f'</svg>'
+    )
+
+
+def make_app_svg(slug: str, color: str, size: int = 32) -> str:
+    if slug == "spotify":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<defs><mask id="m"><rect width="24" height="24" fill="#ffffff"/>'
+            f'<path d="M6.2 9.3c3.8-1.1 8-.7 11.7 1.2" stroke="#000000" stroke-width="1.9" fill="none" stroke-linecap="round"/>'
+            f'<path d="M6.8 12.6c3.2-.9 6.6-.5 9.5 1.1" stroke="#000000" stroke-width="1.6" fill="none" stroke-linecap="round"/>'
+            f'<path d="M7.4 15.6c2.6-.7 5.2-.4 7.4.8" stroke="#000000" stroke-width="1.4" fill="none" stroke-linecap="round"/>'
+            f'</mask></defs>'
+            f'<circle cx="12" cy="12" r="10" fill="{color}" mask="url(#m)"/>'
+            f'</svg>'
+        )
+    if slug == "discord":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<defs><mask id="m"><rect width="24" height="24" fill="#ffffff"/>'
+            f'<ellipse cx="9.2" cy="12" rx="1.5" ry="1.8" fill="#000000"/>'
+            f'<ellipse cx="14.8" cy="12" rx="1.5" ry="1.8" fill="#000000"/>'
+            f'</mask></defs>'
+            f'<path d="M5.2 6.6C6.6 5.6 8.2 5 9.8 4.7L10.3 5.6C11.4 5.5 12.6 5.5 13.7 5.6L14.2 4.7'
+            f'C15.8 5 17.4 5.6 18.8 6.6C20.7 9.4 21.3 12.6 21 15.9C19.5 17 17.9 17.7 16.3 18.1'
+            f'L15.3 16.6C15.9 16.4 16.4 16.1 16.9 15.8L16.5 15.5C13.7 16.8 10.3 16.8 7.5 15.5'
+            f'L7.1 15.8C7.6 16.1 8.1 16.4 8.7 16.6L7.7 18.1C6.1 17.7 4.5 17 3 15.9'
+            f'C2.7 12.6 3.3 9.4 5.2 6.6Z" fill="{color}" mask="url(#m)"/>'
+            f'</svg>'
+        )
+    if slug == "obs":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<defs><mask id="m"><rect width="24" height="24" fill="#ffffff"/>'
+            f'<g stroke="#000000" stroke-width="3.2" fill="none">'
+            f'<path d="M12 6A6 6 0 0 1 17.2 9"/>'
+            f'<path d="M12 6A6 6 0 0 1 17.2 9" transform="rotate(120 12 12)"/>'
+            f'<path d="M12 6A6 6 0 0 1 17.2 9" transform="rotate(240 12 12)"/>'
+            f'</g></mask></defs>'
+            f'<circle cx="12" cy="12" r="10" fill="{color}" mask="url(#m)"/>'
+            f'</svg>'
+        )
+    if slug == "telegram":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<defs><mask id="m"><rect width="24" height="24" fill="#ffffff"/>'
+            f'<path d="M5.5 11.6L17.8 6.8C18.4 6.6 18.9 6.9 18.7 7.8L16.6 17.6C16.5 18.3 16 18.5 15.4 18.2'
+            f'L12.2 15.8L10.7 17.3C10.5 17.5 10.4 17.6 10.1 17.6L10.3 14.4L16.1 9.1'
+            f'C16.4 8.9 16 8.7 15.7 8.9L8.5 13.4L5.4 12.4C4.7 12.2 4.7 11.7 5.5 11.6Z" fill="#000000"/>'
+            f'</mask></defs>'
+            f'<circle cx="12" cy="12" r="10" fill="{color}" mask="url(#m)"/>'
+            f'</svg>'
+        )
+    if slug == "flameshot":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<path d="M12.5 3C10 6.8 6 9.5 6 14.2A6 6 0 0 0 18 14.2C18 11.1 16.1 8.8 14.5 7.2'
+            f'C14.3 9.2 13.1 10.3 12 10.7C12.8 8.3 13.3 5.5 12.5 3Z" fill="{color}"/>'
+            f'</svg>'
+        )
+    if slug == "steam":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<defs><mask id="m"><rect width="24" height="24" fill="#ffffff"/>'
+            f'<circle cx="14.8" cy="9.2" r="2.2" fill="#000000"/>'
+            f'<circle cx="9.2" cy="15.2" r="1.6" fill="#000000"/>'
+            f'<path d="M3 13.5L9.2 15.2L14.8 9.2" stroke="#000000" stroke-width="2.1" fill="none"/>'
+            f'</mask></defs>'
+            f'<circle cx="12" cy="12" r="10" fill="{color}" mask="url(#m)"/>'
+            f'</svg>'
+        )
+    if slug == "lutris":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<rect x="3" y="7" width="18" height="10" fill="none" stroke="{color}" stroke-width="2"/>'
+            f'<path d="M7 10v4M5 12h4" stroke="{color}" stroke-width="2"/>'
+            f'<rect x="14.5" y="10" width="2" height="2" fill="{color}"/>'
+            f'<rect x="17" y="12" width="2" height="2" fill="{color}"/>'
+            f'</svg>'
+        )
+    if slug == "kooha":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<rect x="3" y="6" width="13" height="12" fill="none" stroke="{color}" stroke-width="2"/>'
+            f'<polygon points="16,10 21,7 21,17 16,14" fill="{color}"/>'
+            f'<rect x="7.5" y="10" width="4" height="4" fill="{color}"/>'
+            f'</svg>'
+        )
+    if slug == "vlc":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24" fill="{color}">'
+            f'<polygon points="12,3 8,17 16,17"/><rect x="5" y="18.5" width="14" height="2.5"/>'
+            f'</svg>'
+        )
+    if slug == "qbittorrent":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+            f'<circle cx="12" cy="12" r="9.5" fill="none" stroke="{color}" stroke-width="2"/>'
+            f'<path d="M12 7v8M8.5 12.5L12 16l3.5-3.5" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="square"/>'
+            f'</svg>'
+        )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24">'
+        f'<rect x="4" y="4" width="16" height="16" fill="none" stroke="{color}" stroke-width="2"/>'
+        f'<rect x="9" y="9" width="6" height="6" fill="{color}"/>'
+        f'</svg>'
+    )
+
+
+def svg_to_surface(svg_str: str, size: int) -> cairo.ImageSurface:
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg_str.encode("utf-8"))
+    loader.close()
+    pb = loader.get_pixbuf()
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    ctx = cairo.Context(surf)
+    if pb.get_width() != size or pb.get_height() != size:
+        ctx.scale(size / max(1, pb.get_width()), size / max(1, pb.get_height()))
+    Gdk.cairo_set_source_pixbuf(ctx, pb, 0, 0)
+    ctx.paint()
+    return surf
+
+
+def scan_known_proc_apps() -> dict[str, list[int]]:
+    found: dict[str, list[tuple[int, bool]]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return {}
+
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as f:
+                comm = f.read().strip().lower()
+        except OSError:
+            continue
+
+        matched_slug = ""
+        for slug, meta in KNOWN_APPS.items():
+            if comm in meta["comms"]:
+                matched_slug = slug
+                break
+        if not matched_slug:
+            continue
+
+        is_helper = False
+        try:
+            raw_cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", errors="ignore")
+            if "--type=" in raw_cmd or "crashpad" in raw_cmd:
+                is_helper = True
+        except OSError:
+            pass
+        found.setdefault(matched_slug, []).append((pid, is_helper))
+
+    result: dict[str, list[int]] = {}
+    for slug, pairs in found.items():
+        mains = [p for p, h in sorted(pairs) if not h]
+        result[slug] = mains if mains else [sorted(pairs)[0][0]]
+    return result
+
+
+def get_hyprland_clients() -> list[dict]:
+    try:
+        out = subprocess.check_output(["hyprctl", "-j", "clients"], text=True, timeout=0.6)
+        return json.loads(out)
+    except Exception:
+        return []
+
+
+def focus_or_open_item(bus: Gio.DBusConnection | None, item: TrayItem) -> None:
+    meta = KNOWN_APPS.get(item.slug, {})
+    classes = tuple(c.lower() for c in meta.get("classes", ()))
+    pid_set = set(item.pids)
+
+    for c in get_hyprland_clients():
+        cls = str(c.get("class") or "").lower()
+        cpid = int(c.get("pid") or -1)
+        if (pid_set and cpid in pid_set) or (classes and any(cl in cls for cl in classes)):
+            addr = c.get("address")
+            if addr:
+                subprocess.run(
+                    ["hyprctl", "eval", f'hl.dispatch(hl.dsp.focus({{ window = "address:{addr}" }}))'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.8,
+                )
+                return
+
+    activated = False
+    if bus and item.sni_bus and item.sni_path:
+        try:
+            bus.call_sync(
+                item.sni_bus,
+                item.sni_path,
+                "org.kde.StatusNotifierItem",
+                "Activate",
+                GLib.Variant("(ii)", (0, 0)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                500,
+                None,
+            )
+            activated = True
+        except Exception:
+            pass
+
+    if activated:
+        time.sleep(0.18)
+        for c in get_hyprland_clients():
+            cls = str(c.get("class") or "").lower()
+            cpid = int(c.get("pid") or -1)
+            if (pid_set and cpid in pid_set) or (classes and any(cl in cls for cl in classes)):
+                addr = c.get("address")
+                if addr:
+                    subprocess.run(
+                        ["hyprctl", "eval", f'hl.dispatch(hl.dsp.focus({{ window = "address:{addr}" }}))'],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=0.8,
+                    )
+                    return
+
+    launch = meta.get("launch")
+    if launch:
+        try:
+            subprocess.Popen(launch, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+
+
+def exit_item(item: TrayItem) -> None:
+    targets = set(item.pids)
+    meta = KNOWN_APPS.get(item.slug)
+    if meta:
+        proc_map = scan_known_proc_apps()
+        targets.update(proc_map.get(item.slug, []))
+
+    if targets:
+        for pid in sorted(targets):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        return
+
+    classes = tuple(c.lower() for c in (meta or {}).get("classes", ()))
+    for c in get_hyprland_clients():
+        cls = str(c.get("class") or "").lower()
+        if classes and any(cl in cls for cl in classes):
+            addr = c.get("address")
+            if addr:
+                subprocess.run(
+                    ["hyprctl", "eval", f'hl.dispatch(hl.dsp.window.close("address:{addr}"))'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.8,
+                )
+
+
+class TrayToggleCell(Gtk.DrawingArea):
+    """35x30 crisp instant toggle cell (> when closed, < when open)."""
+
+    def __init__(self, on_click):
+        super().__init__()
+        self._on_click = on_click
+        self._opened = False
+        self._hovered = False
+        self._pressed = False
+        self._surf_dim = svg_to_surface(make_chevron_right_svg("#cfcfcf", 42), 42)
+        self._surf_lit = svg_to_surface(make_chevron_right_svg("#f2f2f2", 42), 42)
+
+        self.set_size_request(CELL_W, BAR_HEIGHT)
+        self.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(self, "Toggle system tray drawer")
+        self.set_draw_func(self._draw)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_enter)
+        motion.connect("leave", self._on_leave)
+        self.add_controller(motion)
+
+        click = Gtk.GestureClick()
+        click.set_button(1)
+        click.connect("pressed", self._on_press)
+        click.connect("released", self._on_release)
+        click.connect("cancel", self._on_cancel)
+        self.add_controller(click)
+
+    def set_opened(self, opened: bool) -> None:
+        if opened != self._opened:
+            self._opened = opened
+            self.queue_draw()
+
+    def _on_enter(self, *_):
+        self._hovered = True
+        self.queue_draw()
+
+    def _on_leave(self, *_):
+        self._hovered = False
+        self._pressed = False
+        self.queue_draw()
+
+    def _on_press(self, *_):
+        self._pressed = True
+        self.queue_draw()
+
+    def _on_release(self, gesture, n_press, x, y):
+        was = self._pressed
+        self._pressed = False
+        self.queue_draw()
+        if was and 0 <= x <= self.get_width() and 0 <= y <= self.get_height():
+            self._on_click()
+
+    def _on_cancel(self, *_):
+        self._pressed = False
+        self.queue_draw()
+
+    def _draw(self, area, cr, width, height):
+        if self._hovered or self._pressed:
+            cr.set_source_rgb(20 / 255.0, 20 / 255.0, 20 / 255.0)
+        else:
+            cr.set_source_rgb(10 / 255.0, 10 / 255.0, 10 / 255.0)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        # Left 1px divider + bottom 1px divider (#242424)
+        cr.set_source_rgb(36 / 255.0, 36 / 255.0, 36 / 255.0)
+        cr.rectangle(0, 0, 1, height)
+        cr.rectangle(0, height - 1, width, 1)
+        cr.fill()
+
+        surf = self._surf_lit if (self._hovered or self._pressed) else self._surf_dim
+        cr.save()
+        cr.translate((width + 1) / 2.0, (height - 1) / 2.0)
+        if self._opened:
+            cr.scale(-1.0, 1.0)
+        cr.scale(14.0 / 42.0, 14.0 / 42.0)
+        cr.set_source_surface(surf, -21.0, -21.0)
+        cr.paint()
+        cr.restore()
+
+
+class TrayItemCell(Gtk.DrawingArea):
+    """35x30 monochrome tray icon cell matching user's brutalist SVG spec."""
+
+    def __init__(self, item: TrayItem, index: int, surface_cache: dict, on_open, on_context):
+        super().__init__()
+        self.item = item
+        self.index = index
+        self._cache = surface_cache
+        self._on_open = on_open
+        self._on_context = on_context
+        self._hovered = False
+        self._selected = False
+        self._blink_alpha = 1.0
+
+        self.set_size_request(CELL_W, BAR_HEIGHT)
+        self.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        self.set_tooltip_text(item.title)
+        set_accessible_label(self, f"{item.title} tray icon")
+        self.set_draw_func(self._draw)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_enter)
+        motion.connect("leave", self._on_leave)
+        self.add_controller(motion)
+
+        click_l = Gtk.GestureClick()
+        click_l.set_button(1)
+        click_l.connect("released", self._on_left_release)
+        self.add_controller(click_l)
+
+        click_r = Gtk.GestureClick()
+        click_r.set_button(3)
+        click_r.connect("pressed", self._on_right_press)
+        self.add_controller(click_r)
+
+    def set_selected(self, selected: bool) -> None:
+        if selected != self._selected:
+            self._selected = selected
+            self.queue_draw()
+
+    def set_blink_alpha(self, alpha: float) -> None:
+        if self.item.badge == "red-blink" and abs(alpha - self._blink_alpha) > 1e-3:
+            self._blink_alpha = alpha
+            self.queue_draw()
+
+    def _on_enter(self, *_):
+        self._hovered = True
+        self.queue_draw()
+
+    def _on_leave(self, *_):
+        self._hovered = False
+        self.queue_draw()
+
+    def _on_left_release(self, gesture, n_press, x, y):
+        if 0 <= x <= self.get_width() and 0 <= y <= self.get_height():
+            self._on_open(self.item)
+
+    def _on_right_press(self, gesture, n_press, x, y):
+        self._on_context(self.item, self.index)
+
+    def _get_icon_surface(self, slug: str, color: str) -> cairo.ImageSurface:
+        k = (slug, color)
+        surf = self._cache.get(k)
+        if surf is None:
+            surf = svg_to_surface(make_app_svg(slug, color, 32), 32)
+            self._cache[k] = surf
+        return surf
+
+    def _draw(self, area, cr, width, height):
+        if self._hovered and not self._selected:
+            cr.set_source_rgb(20 / 255.0, 20 / 255.0, 20 / 255.0)
+        else:
+            cr.set_source_rgb(10 / 255.0, 10 / 255.0, 10 / 255.0)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        cr.set_source_rgb(36 / 255.0, 36 / 255.0, 36 / 255.0)
+        cr.rectangle(0, 0, 1, height)
+        cr.rectangle(0, height - 1, width, 1)
+        cr.fill()
+
+        if self._selected:
+            cr.set_source_rgb(242 / 255.0, 242 / 255.0, 242 / 255.0)
+            cr.set_line_width(1.0)
+            cr.rectangle(0.5, 0.5, width - 1.0, height - 2.0)
+            cr.stroke()
+
+        icon_col = "#f2f2f2" if (self._hovered or self._selected) else "#cfcfcf"
+        surf = self._get_icon_surface(self.item.slug, icon_col)
+        cr.save()
+        cr.translate(10.0, 6.5)
+        cr.scale(0.5, 0.5)
+        cr.set_source_surface(surf, 0, 0)
+        cr.paint()
+        cr.restore()
+
+        if self.item.badge == "red-solid":
+            cr.set_source_rgb(1.0, 77 / 255.0, 77 / 255.0)
+            cr.rectangle(23.0, 6.0, 5.0, 5.0)
+            cr.fill()
+        elif self.item.badge == "red-blink":
+            cr.set_source_rgba(1.0, 77 / 255.0, 77 / 255.0, self._blink_alpha)
+            cr.rectangle(23.0, 6.0, 5.0, 5.0)
+            cr.fill()
+        elif self.item.badge == "white-solid":
+            cr.set_source_rgb(242 / 255.0, 242 / 255.0, 242 / 255.0)
+            cr.rectangle(24.0, 6.0, 4.0, 4.0)
+            cr.fill()
+
+
+class TrayContextMenu(Gtk.Window):
+    """Horizontal 2-button context strip [ Open | Exit ] with invisible 3px top hover bridge."""
+
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.app = app
+        self._item: TrayItem | None = None
+        self._shown_at = 0.0
+        self._was_active = False
+        self._pointer_inside = False
+        self._hide_check_id = 0
+        self._kbd_idx = -1
+
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_default_size(POPUP_W, POPUP_TOTAL_H)
+        self.set_size_request(POPUP_W, POPUP_TOTAL_H)
+        self.set_css_classes(["tray-menu-win"])
+
+        Gtk4LayerShell.init_for_window(self)
+        Gtk4LayerShell.set_namespace(self, "hypr-tray-menu")
+        Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.RIGHT, True)
+        Gtk4LayerShell.set_exclusive_zone(self, -1)
+        Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
+        # Flush with bottom of 30px top bar; 3px transparent top padding prevents focus-follows-mouse gap
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.TOP, BAR_HEIGHT)
+
+        wrapper = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        wrapper.set_css_classes(["tray-menu-bridge"])
+        wrapper.set_size_request(POPUP_W, POPUP_TOTAL_H)
+        self.set_child(wrapper)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        box.set_css_classes(["tray-menu-box"])
+        box.set_margin_top(POPUP_BRIDGE_H)
+        box.set_size_request(POPUP_W, POPUP_BOX_H)
+        wrapper.append(box)
+
+        self.btn_open = Gtk.Button(label="Open")
+        self.btn_open.set_css_classes(["tray-menu-btn", "tray-menu-open"])
+        self.btn_open.set_size_request(55, 28)
+        self.btn_open.set_focusable(False)
+        self.btn_open.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(self.btn_open, "Open application")
+        self.btn_open.connect("clicked", self._on_open_clicked)
+
+        self.btn_exit = Gtk.Button(label="Exit")
+        self.btn_exit.set_css_classes(["tray-menu-btn", "tray-menu-exit"])
+        self.btn_exit.set_size_request(55, 28)
+        self.btn_exit.set_focusable(False)
+        self.btn_exit.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(self.btn_exit, "Exit application")
+        self.btn_exit.connect("clicked", self._on_exit_clicked)
+
+        box.append(self.btn_open)
+        box.append(self.btn_exit)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_enter)
+        motion.connect("leave", self._on_leave)
+        wrapper.add_controller(motion)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self.connect("notify::is-active", self._on_active_notify)
+        self.connect("close-request", lambda *_: (self.hide_menu(), True)[1])
+
+    def _set_kbd_idx(self, idx: int) -> None:
+        self._kbd_idx = idx
+        if idx == 0:
+            self.btn_open.add_css_class("kbd-selected")
+            self.btn_exit.remove_css_class("kbd-selected")
+        elif idx == 1:
+            self.btn_exit.add_css_class("kbd-selected")
+            self.btn_open.remove_css_class("kbd-selected")
+        else:
+            self.btn_open.remove_css_class("kbd-selected")
+            self.btn_exit.remove_css_class("kbd-selected")
+
+    def _on_enter(self, *_):
+        self._pointer_inside = True
+        self._set_kbd_idx(-1)
+        if self._hide_check_id:
+            GLib.source_remove(self._hide_check_id)
+            self._hide_check_id = 0
+
+    def _on_leave(self, *_):
+        self._pointer_inside = False
+
+    def reposition(self, index: int, total: int, tray_right_margin: int) -> None:
+        cell_left_from_right = tray_right_margin + (total - index) * CELL_W
+        popup_right_margin = max(6, cell_left_from_right - POPUP_W)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.RIGHT, popup_right_margin)
+
+    def show_for_item(self, item: TrayItem, index: int, total: int, tray_right_margin: int) -> None:
+        self._item = item
+        self._shown_at = time.monotonic()
+        self._was_active = False
+        self._set_kbd_idx(-1)
+        if self._hide_check_id:
+            GLib.source_remove(self._hide_check_id)
+            self._hide_check_id = 0
+
+        if self.app.bar_window:
+            self.app.bar_window.set_tooltips_enabled(False)
+
+        self.reposition(index, total, tray_right_margin)
+
+        set_accessible_label(self.btn_open, f"Open {item.title}")
+        set_accessible_label(self.btn_exit, f"Exit {item.title}")
+        self.set_visible(True)
+        self.present()
+        close_other_modals()
+        GLib.idle_add(lambda: (self.reposition(index, total, tray_right_margin), self.set_focus(None), False)[2])
+
+    def hide_menu(self) -> None:
+        if self._hide_check_id:
+            GLib.source_remove(self._hide_check_id)
+            self._hide_check_id = 0
+        self._item = None
+        self._was_active = False
+        self._pointer_inside = False
+        self._set_kbd_idx(-1)
+        if self.get_visible():
+            self.set_visible(False)
+        if self.app.bar_window:
+            self.app.bar_window.clear_selection()
+            self.app.bar_window.set_tooltips_enabled(True)
+
+    def _on_active_notify(self, *_):
+        if not self.get_visible():
+            return
+        if self.is_active():
+            self._was_active = True
+            if self._hide_check_id:
+                GLib.source_remove(self._hide_check_id)
+                self._hide_check_id = 0
+        elif self._was_active and (time.monotonic() - self._shown_at) > 0.28:
+            if not self._hide_check_id:
+                self._hide_check_id = GLib.timeout_add(90, self._maybe_auto_hide)
+
+    def _maybe_auto_hide(self) -> bool:
+        self._hide_check_id = 0
+        if not self.get_visible() or self.is_active():
+            return False
+        bar_hovered = bool(self.app.bar_window and self.app.bar_window._pointer_inside)
+        if not self._pointer_inside and not bar_hovered:
+            self.hide_menu()
+        return False
+
+    def _on_key_pressed(self, ctrl, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            self.hide_menu()
+            return True
+        if keyval in (Gdk.KEY_Right, Gdk.KEY_Tab):
+            self._set_kbd_idx(1 if self._kbd_idx != 1 else 0)
+            return True
+        if keyval == Gdk.KEY_Left:
+            self._set_kbd_idx(0)
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+            if self._kbd_idx == 1:
+                self._on_exit_clicked()
+            else:
+                self._on_open_clicked()
+            return True
+        return False
+
+    def _on_open_clicked(self, *_):
+        item = self._item
+        self.hide_menu()
+        if item:
+            self.app.open_item(item)
+
+    def _on_exit_clicked(self, *_):
+        item = self._item
+        self.hide_menu()
+        if item:
+            self.app.exit_item(item)
+
+
+class TrayBarWindow(Gtk.Window):
+    """Top-bar right-anchored collapsible system tray (instant crisp toggle + per-app badges)."""
+
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.app = app
+        self._items: list[TrayItem] = []
+        self._cells: list[TrayItemCell] = []
+        self._selected_key = ""
+        self._surface_cache: dict = {}
+        self._pointer_inside = False
+
+        self._opened = False
+        self._last_vis_w = -1
+        self._blink_id = 0
+        self._blink_lit = True
+
+        self._bat_w = read_int_file(BAT_WIDTH_FILE, 82)
+        self._notif_extra_w = 0
+        self._right_margin = self._compute_margin()
+
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_default_size(MAX_SURFACE_W, BAR_HEIGHT)
+        self.set_size_request(MAX_SURFACE_W, BAR_HEIGHT)
+        self.set_css_classes(["tray-bar-win"])
+
+        Gtk4LayerShell.init_for_window(self)
+        Gtk4LayerShell.set_namespace(self, "hypr-tray-bar")
+        Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.TOP)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.RIGHT, True)
+        Gtk4LayerShell.set_exclusive_zone(self, -1)
+        Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.NONE)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.TOP, 0)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.RIGHT, self._right_margin)
+
+        self.root = Gtk.Fixed()
+        self.root.set_size_request(MAX_SURFACE_W, BAR_HEIGHT)
+        self.set_child(self.root)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_bar_enter)
+        motion.connect("leave", self._on_bar_leave)
+        self.root.add_controller(motion)
+
+        self.toggle_cell = TrayToggleCell(self.toggle_drawer)
+        self.root.put(self.toggle_cell, MAX_SURFACE_W - CELL_W, 0)
+
+        self.empty_lbl = Gtk.Label(label="No apps")
+        self.empty_lbl.set_css_classes(["tray-empty-cell"])
+        self.empty_lbl.set_size_request(EMPTY_DRAWER_W, BAR_HEIGHT)
+        self.empty_lbl.set_visible(False)
+        self.root.put(self.empty_lbl, MAX_SURFACE_W - EMPTY_DRAWER_W, 0)
+
+        self.connect("realize", lambda *_: self._apply_layout())
+        self.set_visible(True)
+
+    def _on_bar_enter(self, *_):
+        self._pointer_inside = True
+
+    def _on_bar_leave(self, *_):
+        self._pointer_inside = False
+
+    def _compute_margin(self) -> int:
+        return WAYBAR_FIXED_RIGHT_W + NOTIF_BASE_W + self._notif_extra_w + self._bat_w
+
+    def set_battery_width(self, bat_w: int) -> None:
+        if bat_w != self._bat_w:
+            self._bat_w = bat_w
+            self._apply_margin()
+
+    def set_notif_extra_w(self, extra_w: int) -> None:
+        if extra_w != self._notif_extra_w:
+            self._notif_extra_w = extra_w
+            self._apply_margin()
+
+    def _apply_margin(self) -> None:
+        new_m = self._compute_margin()
+        if new_m != self._right_margin:
+            self._right_margin = new_m
+            Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.RIGHT, self._right_margin)
+            if self.app.menu_window and self.app.menu_window.get_visible():
+                self.app.menu_window.hide_menu()
+
+    def raise_above_waybar(self) -> None:
+        self.set_visible(False)
+        self.set_visible(True)
+        self._last_vis_w = -1
+        self._apply_layout()
+
+    def _full_drawer_width(self) -> int:
+        if not self._items:
+            return EMPTY_DRAWER_W
+        return min(MAX_SURFACE_W - CELL_W, len(self._items) * CELL_W)
+
+    def set_tooltips_enabled(self, enabled: bool) -> None:
+        for c in self._cells:
+            c.set_has_tooltip(enabled)
+
+    def _sync_blink_timer(self) -> None:
+        has_blinker = any(it.badge == "red-blink" for it in self._items)
+        if has_blinker and not self._blink_id:
+            self._blink_lit = True
+            self._blink_id = GLib.timeout_add(650, self._on_badge_blink)
+        elif not has_blinker and self._blink_id:
+            GLib.source_remove(self._blink_id)
+            self._blink_id = 0
+
+    def _on_badge_blink(self) -> bool:
+        if not any(it.badge == "red-blink" for it in self._items):
+            self._blink_id = 0
+            return False
+        settings = Gtk.Settings.get_default()
+        anim_ok = True if settings is None else bool(settings.get_property("gtk-enable-animations"))
+        self._blink_lit = True if not anim_ok else (not self._blink_lit)
+        alpha = 1.0 if self._blink_lit else 0.14
+        for c in self._cells:
+            c.set_blink_alpha(alpha)
+        return True
+
+    def set_items(self, items: list[TrayItem]) -> None:
+        self._items = items
+        for old_cell in self._cells:
+            self.root.remove(old_cell)
+        self._cells.clear()
+
+        menu_open = bool(self.app.menu_window and self.app.menu_window.get_visible())
+        selected_idx = -1
+        total = len(items)
+        for idx, item in enumerate(items):
+            cell = TrayItemCell(
+                item,
+                idx,
+                self._surface_cache,
+                on_open=self._on_cell_open,
+                on_context=self._on_cell_context,
+            )
+            if menu_open:
+                cell.set_has_tooltip(False)
+            if item.key == self._selected_key:
+                cell.set_selected(True)
+                selected_idx = idx
+            x_pos = MAX_SURFACE_W - (total - idx) * CELL_W
+            cell.set_visible(self._opened)
+            self.root.put(cell, x_pos, 0)
+            self._cells.append(cell)
+
+        if menu_open and self.app.menu_window:
+            if selected_idx >= 0:
+                self.app.menu_window.reposition(selected_idx, total, self._right_margin)
+            else:
+                self.app.menu_window.hide_menu()
+
+        self._sync_blink_timer()
+        tip = f"System Tray ({total} app{'s' if total != 1 else ''})" if total else "System Tray (no background apps)"
+        self.toggle_cell.set_tooltip_text(tip)
+        self._last_vis_w = -1
+        self._apply_layout()
+
+    def _on_cell_open(self, item: TrayItem) -> None:
+        if self.app.menu_window:
+            self.app.menu_window.hide_menu()
+        self.app.open_item(item)
+
+    def _on_cell_context(self, item: TrayItem, idx: int) -> None:
+        if self.app.menu_window and self.app.menu_window.get_visible() and self._selected_key == item.key:
+            self.app.menu_window.hide_menu()
+            return
+        self._selected_key = item.key
+        for c in self._cells:
+            c.set_selected(c.item.key == item.key)
+        if self.app.menu_window:
+            self.app.menu_window.show_for_item(item, idx, len(self._items), self._right_margin)
+
+    def open_context_by_index(self, idx: int) -> None:
+        if not self._opened:
+            self.set_drawer_open(True, instant=True)
+        if 0 <= idx < len(self._items):
+            self._on_cell_context(self._items[idx], idx)
+
+    def clear_selection(self) -> None:
+        self._selected_key = ""
+        for c in self._cells:
+            c.set_selected(False)
+
+    def toggle_drawer(self) -> None:
+        self.set_drawer_open(not self._opened)
+
+    def set_drawer_open(self, opened: bool, instant: bool = True) -> None:
+        if self.app.menu_window and self.app.menu_window.get_visible():
+            self.app.menu_window.hide_menu()
+        self._opened = opened
+        self._apply_layout()
+
+    def _apply_layout(self) -> None:
+        self.toggle_cell.set_opened(self._opened)
+        total = len(self._cells)
+        drawer_w = self._full_drawer_width() if self._opened else 0
+        vis_w = CELL_W + drawer_w
+
+        self.root.move(self.toggle_cell, MAX_SURFACE_W - vis_w, 0)
+        self.empty_lbl.set_visible(self._opened and total == 0)
+        for idx, cell in enumerate(self._cells):
+            cell.set_visible(self._opened)
+            if self._opened:
+                self.root.move(cell, MAX_SURFACE_W - (total - idx) * CELL_W, 0)
+
+        self.root.queue_allocate()
+        self.queue_draw()
+
+        if vis_w != self._last_vis_w:
+            self._last_vis_w = vis_w
+            surf = self.get_surface()
+            if surf is not None:
+                surf.set_input_region(
+                    cairo.Region(cairo.RectangleInt(MAX_SURFACE_W - vis_w, 0, vis_w, BAR_HEIGHT))
+                )
+
+
+class NotifBarWindow(Gtk.Window):
+    """Top-bar Notification Bell + Smooth Sliding Count Drawer synchronized with Waybar spacer."""
+
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.app = app
+        self._bat_w = read_int_file(BAT_WIDTH_FILE, 82)
+        self._hovered = False
+        self._count = 0
+        self._paused = False
+        self._display_text = ""
+        self._full_extra_w = 24
+        self._current_extra_w = 0
+
+        self._progress = 0.0
+        self._target = 0.0
+        self._anim_start_prog = 0.0
+        self._anim_start_ts = 0.0
+        self._anim_dir = 0
+        self._tick_cb_id = 0
+        self._last_vis_w = -1
+        self._last_sent_spacer = -1
+
+        self._dgram = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self._dgram.setblocking(False)
+
+        self._bell_surfs = {
+            "empty": svg_to_surface(make_bell_svg("empty", 28), 28),
+            "unread": svg_to_surface(make_bell_svg("unread", 28), 28),
+            "dnd": svg_to_surface(make_bell_svg("dnd", 28), 28),
+        }
+
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_default_size(NOTIF_MAX_SURFACE_W, BAR_HEIGHT)
+        self.set_size_request(NOTIF_MAX_SURFACE_W, BAR_HEIGHT)
+        self.set_css_classes(["notif-bar-win"])
+
+        Gtk4LayerShell.init_for_window(self)
+        Gtk4LayerShell.set_namespace(self, "hypr-notif-bar")
+        Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.TOP)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.RIGHT, True)
+        Gtk4LayerShell.set_exclusive_zone(self, -1)
+        Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.NONE)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.TOP, 0)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.RIGHT, self._bat_w)
+
+        self.outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.outer.set_halign(Gtk.Align.END)
+        self.outer.set_valign(Gtk.Align.START)
+        self.outer.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(self.outer, "Notifications")
+        self.set_child(self.outer)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_enter)
+        motion.connect("leave", self._on_leave)
+        self.outer.add_controller(motion)
+
+        click_l = Gtk.GestureClick()
+        click_l.set_button(1)
+        click_l.connect("released", self._on_left_click)
+        self.outer.add_controller(click_l)
+
+        click_r = Gtk.GestureClick()
+        click_r.set_button(3)
+        click_r.connect("released", self._on_right_click)
+        self.outer.add_controller(click_r)
+
+        # Bell cell (35x30)
+        self.bell_area = Gtk.DrawingArea()
+        self.bell_area.set_size_request(NOTIF_BASE_W, BAR_HEIGHT)
+        self.bell_area.set_draw_func(self._draw_bell)
+        self.outer.append(self.bell_area)
+
+        # Clipped Count Drawer (0 -> 24 or 28px) retracting smoothly into the bell
+        self.count_clip = Gtk.Fixed()
+        self.count_clip.set_overflow(Gtk.Overflow.HIDDEN)
+        self.count_clip.set_halign(Gtk.Align.START)
+        self.count_clip.set_visible(False)
+
+        self.count_area = Gtk.DrawingArea()
+        self.count_area.set_size_request(28, BAR_HEIGHT)
+        self.count_area.set_draw_func(self._draw_count)
+        self.count_clip.put(self.count_area, 0, 0)
+        self.outer.append(self.count_clip)
+
+        self.connect("realize", lambda *_: self._apply_progress(self._progress))
+        self.set_visible(True)
+
+    def _on_enter(self, *_):
+        self._hovered = True
+        self.bell_area.queue_draw()
+        self.count_area.queue_draw()
+
+    def _on_leave(self, *_):
+        self._hovered = False
+        self.bell_area.queue_draw()
+        self.count_area.queue_draw()
+
+    def _on_left_click(self, gesture, n_press, x, y):
+        try:
+            subprocess.Popen(
+                [os.path.expanduser("~/.local/bin/notification-center"), "toggle"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
+
+    def _on_right_click(self, gesture, n_press, x, y):
+        def _toggle():
+            subprocess.run(["dunstctl", "set-paused", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.app.refresh_notifications_async()
+        threading.Thread(target=_toggle, daemon=True).start()
+
+    def set_battery_width(self, bat_w: int) -> None:
+        if bat_w != self._bat_w:
+            self._bat_w = bat_w
+            Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.RIGHT, self._bat_w)
+
+    def raise_above_waybar(self) -> None:
+        self.set_visible(False)
+        self.set_visible(True)
+        self._last_vis_w = -1
+        self._apply_progress(self._progress)
+
+    def _send_spacer_w(self, extra_w: int) -> None:
+        if extra_w == self._last_sent_spacer:
+            return
+        self._last_sent_spacer = extra_w
+        try:
+            self._dgram.sendto(f"{extra_w}\n".encode("ascii"), NOTIF_SPACER_SOCK)
+        except OSError:
+            pass
+
+    def update_state(self, count: int, paused: bool, instant: bool = False) -> None:
+        count = max(0, int(count))
+        self._count = count
+        self._paused = paused
+
+        if count > 0:
+            self._display_text = str(count)
+            self._full_extra_w = 24 if count < 100 else 28
+            self.count_area.set_size_request(self._full_extra_w, BAR_HEIGHT)
+
+        if paused:
+            tip = f"Do Not Disturb ({count} notifications)\nLeft-click: Notification Center · Right-click: Resume"
+        elif count > 0:
+            tip = f"{count} Notification{'s' if count != 1 else ''}\nLeft-click: Notification Center · Right-click: DND"
+        else:
+            tip = "No Notifications\nLeft-click: Notification Center · Right-click: DND"
+        self.outer.set_tooltip_text(tip)
+        set_accessible_label(self.outer, f"{count} notifications" if count else "No notifications")
+
+        self.bell_area.queue_draw()
+        self.count_area.queue_draw()
+
+        target = 1.0 if count > 0 else 0.0
+        settings = Gtk.Settings.get_default()
+        anim_ok = (not instant) and (True if settings is None else bool(settings.get_property("gtk-enable-animations")))
+
+        if not anim_ok:
+            if self._tick_cb_id:
+                self.remove_tick_callback(self._tick_cb_id)
+                self._tick_cb_id = 0
+            self._progress = target
+            self._target = target
+            self._anim_dir = 0
+            if target <= 0.0:
+                self._display_text = ""
+            self._apply_progress(target)
+            return
+
+        if abs(target - self._target) > 1e-3 or (self._tick_cb_id == 0 and abs(target - self._progress) > 1e-3):
+            self._target = target
+            self._anim_start_prog = self._progress
+            self._anim_start_ts = time.monotonic()
+            self._anim_dir = 1 if target > self._progress else -1
+            if not self._tick_cb_id:
+                self._tick_cb_id = self.add_tick_callback(self._on_frame_tick)
+        elif target >= 1.0 and self._tick_cb_id == 0:
+            self._apply_progress(1.0)
+
+    def _on_frame_tick(self, widget, frame_clock) -> bool:
+        now = time.monotonic()
+        span = abs(self._target - self._anim_start_prog)
+        dur = max(0.18, NOTIF_SLIDE_DURATION * max(0.35, span))
+        raw_t = min(1.0, max(0.0, (now - self._anim_start_ts) / dur))
+
+        if self._anim_dir > 0:
+            eased = 1.0 - (1.0 - raw_t) ** 3
+        else:
+            eased = raw_t * raw_t * (3.0 - 2.0 * raw_t)
+
+        self._progress = self._anim_start_prog + (self._target - self._anim_start_prog) * eased
+        self._apply_progress(self._progress)
+
+        if raw_t >= 1.0:
+            self._progress = self._target
+            self._anim_dir = 0
+            self._tick_cb_id = 0
+            if self._target <= 0.0:
+                self._display_text = ""
+            self._apply_progress(self._target)
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def _apply_progress(self, prog: float) -> None:
+        prog = max(0.0, min(1.0, prog))
+        extra_w = int(round(self._full_extra_w * prog))
+        self._current_extra_w = extra_w
+
+        if extra_w > 0:
+            self.count_clip.set_visible(True)
+            self.count_clip.set_size_request(extra_w, BAR_HEIGHT)
+            # Slide count text smoothly left into the bell as extra_w shrinks to 0
+            self.count_clip.move(self.count_area, extra_w - self._full_extra_w, 0)
+        else:
+            self.count_clip.set_visible(False)
+
+        self._send_spacer_w(extra_w)
+        if self.app.bar_window:
+            self.app.bar_window.set_notif_extra_w(extra_w)
+
+        vis_w = NOTIF_BASE_W + extra_w
+        if vis_w != self._last_vis_w:
+            self._last_vis_w = vis_w
+            surf = self.get_surface()
+            if surf is not None:
+                surf.set_input_region(
+                    cairo.Region(cairo.RectangleInt(NOTIF_MAX_SURFACE_W - vis_w, 0, vis_w, BAR_HEIGHT))
+                )
+
+    def _draw_bell(self, area, cr, width, height):
+        if self._hovered:
+            cr.set_source_rgb(20 / 255.0, 20 / 255.0, 20 / 255.0)
+        else:
+            cr.set_source_rgb(10 / 255.0, 10 / 255.0, 10 / 255.0)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        cr.set_source_rgb(36 / 255.0, 36 / 255.0, 36 / 255.0)
+        cr.rectangle(0, 0, 1, height)
+        cr.rectangle(0, height - 1, width, 1)
+        cr.fill()
+
+        if self._paused:
+            surf = self._bell_surfs["dnd"]
+        elif self._count > 0 or self._current_extra_w > 0:
+            surf = self._bell_surfs["unread"]
+        else:
+            surf = self._bell_surfs["empty"]
+
+        cr.save()
+        cr.translate(11.0, 7.5)
+        cr.scale(0.5, 0.5)
+        cr.set_source_surface(surf, 0, 0)
+        cr.paint()
+        cr.restore()
+
+    def _draw_count(self, area, cr, width, height):
+        if self._hovered:
+            cr.set_source_rgb(20 / 255.0, 20 / 255.0, 20 / 255.0)
+        else:
+            cr.set_source_rgb(10 / 255.0, 10 / 255.0, 10 / 255.0)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        cr.set_source_rgb(36 / 255.0, 36 / 255.0, 36 / 255.0)
+        cr.rectangle(0, height - 1, width, 1)
+        cr.fill()
+
+        if not self._display_text:
+            return
+
+        layout = PangoCairo.create_layout(cr)
+        desc = Pango.FontDescription.from_string("JetBrainsMono Nerd Font 12px")
+        desc.set_weight(Pango.Weight.NORMAL if self._paused else Pango.Weight.BOLD)
+        layout.set_font_description(desc)
+        layout.set_text(self._display_text, -1)
+        _, ink = layout.get_pixel_extents()
+        tw, th = layout.get_pixel_size()
+
+        if self._paused:
+            cr.set_source_rgb(138 / 255.0, 138 / 255.0, 138 / 255.0)
+        else:
+            cr.set_source_rgb(242 / 255.0, 242 / 255.0, 242 / 255.0)
+
+        x = max(0.0, (width - 8.0 - tw) / 2.0)
+        y = (height - 1.0 - th) / 2.0
+        cr.move_to(x, y)
+        PangoCairo.show_layout(cr, layout)
+
+
+class TrayBarApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="org.cachyos.traybar",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.bus: Gio.DBusConnection | None = None
+        self.bar_window: TrayBarWindow | None = None
+        self.notif_window: NotifBarWindow | None = None
+        self.menu_window: TrayContextMenu | None = None
+        self._sni_items: dict[str, dict] = {}
+        self._sni_lock = threading.Lock()
+        self._last_snapshot = None
+        self._demo_items: list[TrayItem] | None = None
+        self._notif_demo: tuple[int, bool] | None = None
+        self._last_waybar_pid = ""
+        self._notif_initialized = False
+
+    def _build_css(self) -> str:
+        return """
+* {
+    font-family: 'JetBrainsMono Nerd Font', 'JetBrains Mono', monospace;
+    border-radius: 0px;
+}
+
+window.tray-bar-win, window.tray-bar-win.background,
+window.notif-bar-win, window.notif-bar-win.background {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}
+
+.tray-empty-cell {
+    background-color: #0a0a0a;
+    color: #8a8a8a;
+    font-size: 11px;
+    border-left: 1px solid #242424;
+    border-bottom: 1px solid #242424;
+    padding: 0 10px;
+}
+
+window.tray-menu-win, window.tray-menu-win.background,
+.tray-menu-bridge {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}
+
+.tray-menu-box {
+    background-color: #0e0e0e;
+    border: 1px solid #3a3a3a;
+}
+
+.tray-menu-btn {
+    background-color: #0e0e0e;
+    color: #cfcfcf;
+    font-size: 11px;
+    font-weight: 400;
+    border: none;
+    padding: 0;
+    min-width: 54px;
+    min-height: 28px;
+    box-shadow: none;
+}
+
+.tray-menu-open {
+    border-right: 1px solid #2a2a2a;
+}
+
+.tray-menu-btn:hover,
+.tray-menu-btn:active,
+.tray-menu-btn.kbd-selected {
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+    font-weight: 700;
+    outline: none;
+}
+
+tooltip, tooltip.background {
+    background-color: #000000;
+    color: #f2f2f2;
+    border: 1px solid #242424;
+    box-shadow: none;
+}
+
+tooltip > box {
+    background-color: #000000;
+    border: none;
+    box-shadow: none;
+}
+
+tooltip label {
+    color: #f2f2f2;
+    padding: 4px 8px;
+}
+"""
+
+    def do_activate(self):
+        provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_USER + 100,
+        )
+        provider.load_from_data(self._build_css().encode("utf-8"))
+
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.menu_window = TrayContextMenu(self)
+        self.bar_window = TrayBarWindow(self)
+        self.notif_window = NotifBarWindow(self)
+
+        self._register_sni_watcher()
+        self._subscribe_dunst_signals()
+        self._start_control_socket()
+        self._refresh_async()
+        self.refresh_notifications_async(instant=True)
+        GLib.timeout_add(2000, self._on_poll_timer)
+        self.hold()
+
+    def _subscribe_dunst_signals(self) -> None:
+        def _on_dunst_event(*_args):
+            self.refresh_notifications_async()
+            self._refresh_async()
+
+        self.bus.signal_subscribe(
+            None,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            "/org/freedesktop/Notifications",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            _on_dunst_event,
+        )
+        self.bus.signal_subscribe(
+            None,
+            "org.freedesktop.Notifications",
+            "NotificationClosed",
+            "/org/freedesktop/Notifications",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            _on_dunst_event,
+        )
+
+    def _register_sni_watcher(self) -> None:
+        node = Gio.DBusNodeInfo.new_for_xml(SNI_WATCHER_XML)
+        iface = node.interfaces[0]
+
+        def handle_method(conn, sender, obj_path, iface_name, method_name, params, invocation):
+            if method_name == "RegisterStatusNotifierItem":
+                arg = params.unpack()[0]
+                if arg.startswith("/"):
+                    bus_name, path = sender, arg
+                else:
+                    bus_name, path = arg, "/StatusNotifierItem"
+                sni_key = f"{bus_name}{path}"
+                with self._sni_lock:
+                    self._sni_items[sni_key] = {
+                        "bus": bus_name,
+                        "path": path,
+                        "id": "",
+                        "title": "",
+                        "status": "Active",
+                        "icon": "",
+                        "menu": "",
+                        "pid": None,
+                    }
+                invocation.return_value(None)
+                try:
+                    conn.emit_signal(
+                        None,
+                        "/StatusNotifierWatcher",
+                        "org.kde.StatusNotifierWatcher",
+                        "StatusNotifierItemRegistered",
+                        GLib.Variant("(s)", (sni_key,)),
+                    )
+                except Exception:
+                    pass
+                threading.Thread(target=self._inspect_sni_item, args=(sni_key, bus_name, path), daemon=True).start()
+            elif method_name == "RegisterStatusNotifierHost":
+                invocation.return_value(None)
+                try:
+                    conn.emit_signal(
+                        None,
+                        "/StatusNotifierWatcher",
+                        "org.kde.StatusNotifierWatcher",
+                        "StatusNotifierHostRegistered",
+                        None,
+                    )
+                except Exception:
+                    pass
+            else:
+                invocation.return_value(None)
+
+        def handle_get_prop(conn, sender, obj_path, iface_name, prop_name):
+            if prop_name == "RegisteredStatusNotifierItems":
+                with self._sni_lock:
+                    return GLib.Variant("as", list(self._sni_items.keys()))
+            if prop_name == "IsStatusNotifierHostRegistered":
+                return GLib.Variant("b", True)
+            if prop_name == "ProtocolVersion":
+                return GLib.Variant("i", 0)
+            return None
+
+        self.bus.register_object(
+            "/StatusNotifierWatcher",
+            iface,
+            handle_method,
+            handle_get_prop,
+            None,
+        )
+
+        self._name_owner_id = Gio.bus_own_name_on_connection(
+            self.bus,
+            "org.kde.StatusNotifierWatcher",
+            Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT | Gio.BusNameOwnerFlags.REPLACE,
+            self._on_name_acquired,
+            None,
+        )
+
+        self.bus.signal_subscribe(
+            "org.freedesktop.DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            "/org/freedesktop/DBus",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_dbus_name_owner_changed,
+        )
+
+        self.bus.signal_subscribe(
+            None,
+            "org.kde.StatusNotifierItem",
+            "NewStatus",
+            None,
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_sni_status_changed,
+        )
+
+    def _on_name_acquired(self, conn, name):
+        try:
+            conn.emit_signal(
+                None,
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "StatusNotifierHostRegistered",
+                None,
+            )
+        except Exception:
+            pass
+
+    def _on_dbus_name_owner_changed(self, conn, sender, obj, iface, sig, params):
+        name, old_owner, new_owner = params.unpack()
+        if not new_owner:
+            removed = []
+            with self._sni_lock:
+                for k in list(self._sni_items.keys()):
+                    if self._sni_items[k]["bus"] in (name, old_owner):
+                        removed.append(k)
+                        del self._sni_items[k]
+            if removed:
+                for k in removed:
+                    try:
+                        self.bus.emit_signal(
+                            None,
+                            "/StatusNotifierWatcher",
+                            "org.kde.StatusNotifierWatcher",
+                            "StatusNotifierItemUnregistered",
+                            GLib.Variant("(s)", (k,)),
+                        )
+                    except Exception:
+                        pass
+                self._refresh_async()
+
+    def _on_sni_status_changed(self, conn, sender, obj, iface, sig, params):
+        new_status = str(params.unpack()[0])
+        changed = False
+        with self._sni_lock:
+            for meta in self._sni_items.values():
+                if meta["bus"] == sender and meta["path"] == obj:
+                    if meta["status"] != new_status:
+                        meta["status"] = new_status
+                        changed = True
+        if changed:
+            self._refresh_async()
+
+    def _inspect_sni_item(self, sni_key: str, bus_name: str, obj_path: str) -> None:
+        info = {"id": "", "title": "", "status": "Active", "icon": "", "menu": "", "pid": None}
+        try:
+            res = self.bus.call_sync(
+                bus_name,
+                obj_path,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                GLib.Variant("(s)", ("org.kde.StatusNotifierItem",)),
+                GLib.VariantType("(a{sv})"),
+                Gio.DBusCallFlags.NONE,
+                600,
+                None,
+            )
+            props = res.unpack()[0]
+            info["id"] = str(props.get("Id") or "")
+            info["title"] = str(props.get("Title") or "")
+            info["status"] = str(props.get("Status") or "Active")
+            info["icon"] = str(props.get("IconName") or "")
+            info["menu"] = str(props.get("Menu") or "")
+        except Exception:
+            pass
+
+        try:
+            pid_res = self.bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                GLib.Variant("(s)", (bus_name,)),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                400,
+                None,
+            )
+            info["pid"] = int(pid_res.unpack()[0])
+        except Exception:
+            pass
+
+        with self._sni_lock:
+            if sni_key in self._sni_items:
+                self._sni_items[sni_key].update(info)
+        self._refresh_async()
+
+    def _on_poll_timer(self) -> bool:
+        self._refresh_async()
+        self.refresh_notifications_async(instant=False)
+        threading.Thread(target=self._poll_bg_health, daemon=True).start()
+        return True
+
+    def _poll_bg_health(self) -> None:
+        bat_w = read_int_file(BAT_WIDTH_FILE, 82)
+        wpid = get_waybar_pid_bg()
+        GLib.idle_add(self._apply_bg_health, bat_w, wpid)
+
+    def _apply_bg_health(self, bat_w: int, wpid: str) -> bool:
+        if self.notif_window:
+            self.notif_window.set_battery_width(bat_w)
+        if self.bar_window:
+            self.bar_window.set_battery_width(bat_w)
+        if wpid:
+            if self._last_waybar_pid and wpid != self._last_waybar_pid:
+                if self.notif_window:
+                    self.notif_window.raise_above_waybar()
+                if self.bar_window:
+                    self.bar_window.raise_above_waybar()
+            self._last_waybar_pid = wpid
+        return False
+
+    def refresh_notifications_async(self, instant: bool = False) -> None:
+        if self._notif_demo is not None:
+            cnt, paused = self._notif_demo
+            GLib.idle_add(self._apply_notif_state, cnt, paused, instant)
+            return
+
+        def _worker():
+            cnt, paused = query_dunst_state()
+            GLib.idle_add(self._apply_notif_state, cnt, paused, instant)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_notif_state(self, count: int, paused: bool, instant: bool) -> bool:
+        if self.notif_window:
+            use_instant = instant or (not self._notif_initialized)
+            self._notif_initialized = True
+            self.notif_window.update_state(count, paused, instant=use_instant)
+        return False
+
+    def _refresh_async(self) -> None:
+        if self._demo_items is not None:
+            GLib.idle_add(self._apply_items, list(self._demo_items))
+            return
+        threading.Thread(target=self._collect_items_worker, daemon=True).start()
+
+    def _resolve_badge(
+        self,
+        slug: str,
+        status: str,
+        icon_name: str,
+        rec_active: bool,
+        rec_app: str,
+        unread_slugs: set[str],
+        playing_slug: str,
+    ) -> str:
+        # 1. Recording apps (OBS / Kooha): blinking red dot
+        if rec_active and slug in ("obs", "kooha") and slug == rec_app:
+            return "red-blink"
+        # 2. Unread notifications / mentions (Discord, Telegram, or SNI attention)
+        low_icon = (icon_name or "").lower()
+        sni_unread = (status == "NeedsAttention") or any(
+            k in low_icon for k in ("unread", "mention", "badge", "attention", "new-message")
+        )
+        if sni_unread or (slug in unread_slugs):
+            return "red-solid"
+        # 3. Active music playback (Spotify / VLC): subtle crisp white dot
+        if playing_slug and slug == playing_slug:
+            return "white-solid"
+        return ""
+
+    def _collect_items_worker(self) -> None:
+        rec_active, rec_app = read_rec_state()
+        playing_slug = read_playing_media_slug()
+        clients = get_hyprland_clients()
+        unread_slugs = detect_dunst_app_badges() | detect_window_unread_badges(clients)
+        proc_map = scan_known_proc_apps()
+        merged: dict[str, TrayItem] = {}
+
+        with self._sni_lock:
+            sni_copy = list(self._sni_items.items())
+
+        for sni_key, meta in sni_copy:
+            raw_id = meta.get("id") or ""
+            title = meta.get("title") or raw_id or "App"
+            icon_name = meta.get("icon") or ""
+            slug = canonical_slug(raw_id, title, icon_name)
+            status = meta.get("status") or "Active"
+            pid = meta.get("pid")
+
+            if slug in KNOWN_APPS:
+                canonical_key = f"app:{slug}"
+                disp_title = KNOWN_APPS[slug]["label"]
+                order = KNOWN_APPS[slug]["order"]
+            else:
+                canonical_key = f"sni:{sni_key}"
+                disp_title = title.strip() or "Background App"
+                order = 120
+
+            pids = list(proc_map.get(slug, [])) if slug in KNOWN_APPS else []
+            if pid and pid not in pids:
+                pids.append(pid)
+
+            badge = self._resolve_badge(slug, status, icon_name, rec_active, rec_app, unread_slugs, playing_slug)
+            merged[canonical_key] = TrayItem(
+                key=canonical_key,
+                slug=slug,
+                title=disp_title,
+                sni_bus=meta.get("bus") or "",
+                sni_path=meta.get("path") or "",
+                sni_menu=meta.get("menu") or "",
+                icon_name=icon_name,
+                status=status,
+                pids=pids,
+                badge=badge,
+                order=order,
+            )
+
+        for slug, pids in proc_map.items():
+            canonical_key = f"app:{slug}"
+            if canonical_key in merged:
+                continue
+            meta = KNOWN_APPS[slug]
+            badge = self._resolve_badge(slug, "Active", "", rec_active, rec_app, unread_slugs, playing_slug)
+            merged[canonical_key] = TrayItem(
+                key=canonical_key,
+                slug=slug,
+                title=meta["label"],
+                pids=pids,
+                badge=badge,
+                order=meta["order"],
+            )
+
+        items = sorted(merged.values(), key=lambda it: (it.order, it.title.lower()))
+        GLib.idle_add(self._apply_items, items)
+
+    def _apply_items(self, items: list[TrayItem]) -> bool:
+        snap = [(it.key, it.slug, it.title, it.badge, it.sni_bus) for it in items]
+        if snap != self._last_snapshot:
+            self._last_snapshot = snap
+            if self.bar_window:
+                self.bar_window.set_items(items)
+        return False
+
+    def open_item(self, item: TrayItem) -> None:
+        threading.Thread(target=focus_or_open_item, args=(self.bus, item), daemon=True).start()
+
+    def exit_item(self, item: TrayItem) -> None:
+        def _do_exit():
+            exit_item(item)
+            time.sleep(0.3)
+            self._refresh_async()
+            time.sleep(0.7)
+            self._refresh_async()
+
+        threading.Thread(target=_do_exit, daemon=True).start()
+
+    def _start_control_socket(self) -> None:
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except OSError:
+                pass
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(SOCK_PATH)
+        self._srv.listen(16)
+        self._srv.setblocking(False)
+
+        def on_readable(source, cond):
+            while True:
+                try:
+                    conn, _ = self._srv.accept()
+                except (BlockingIOError, OSError):
+                    break
+                msg = ""
+                try:
+                    conn.settimeout(0.1)
+                    data = conn.recv(1024)
+                    msg = data.decode("utf-8", errors="ignore").strip()
+                    if msg in ("is_visible", "status"):
+                        vis = bool(self.menu_window and self.menu_window.get_visible())
+                        conn.sendall(b"true\n" if vis else b"false\n")
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+                if msg in ("hide", "close"):
+                    if self.menu_window:
+                        self.menu_window.hide_menu()
+                elif msg == "reposition":
+                    bat_w = read_int_file(BAT_WIDTH_FILE, 82)
+                    if self.notif_window:
+                        self.notif_window.set_battery_width(bat_w)
+                    if self.bar_window:
+                        self.bar_window.set_battery_width(bat_w)
+                elif msg == "notif-refresh":
+                    self.refresh_notifications_async(instant=False)
+                    self._refresh_async()
+                elif msg == "rec-update":
+                    self._refresh_async()
+                elif msg == "toggle":
+                    if self.bar_window:
+                        self.bar_window.toggle_drawer()
+                elif msg == "open":
+                    if self.bar_window:
+                        self.bar_window.set_drawer_open(True)
+                elif msg == "collapse":
+                    if self.bar_window:
+                        self.bar_window.set_drawer_open(False)
+                elif msg.startswith("demo-menu"):
+                    parts = msg.split()
+                    idx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                    if self.bar_window:
+                        self.bar_window.open_context_by_index(idx)
+                elif msg.startswith("notif-demo"):
+                    parts = msg.split()
+                    if len(parts) > 1 and parts[1] == "off":
+                        self._notif_demo = None
+                        self.refresh_notifications_async(instant=False)
+                    elif len(parts) > 1 and parts[1].isdigit():
+                        self._notif_demo = (int(parts[1]), False)
+                        self.refresh_notifications_async(instant=False)
+                elif msg == "demo-items on":
+                    self._demo_items = [
+                        TrayItem(key="demo:spotify", slug="spotify", title="Spotify", badge="white-solid", order=10),
+                        TrayItem(key="demo:discord", slug="discord", title="Discord", badge="red-solid", order=20),
+                        TrayItem(key="demo:obs", slug="obs", title="OBS Studio", badge="red-blink", order=30),
+                        TrayItem(key="demo:telegram", slug="telegram", title="Telegram", order=40),
+                    ]
+                    self._last_snapshot = None
+                    self._refresh_async()
+                elif msg == "demo-items off":
+                    self._demo_items = None
+                    self._last_snapshot = None
+                    if self.menu_window:
+                        self.menu_window.hide_menu()
+                    self._refresh_async()
+            return True
+
+        GLib.io_add_watch(self._srv.fileno(), GLib.IOCondition.IN, on_readable)
+
+
+def main() -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    app = TrayBarApp()
+    return app.run([])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

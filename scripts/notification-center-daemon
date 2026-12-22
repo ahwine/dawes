@@ -114,6 +114,7 @@ def close_other_modals() -> None:
             "/tmp/hypr-display-osd.sock",
             "/tmp/hypr-media-player.sock",
             "/tmp/hypr-clock-popover.sock",
+            "/tmp/hypr-tray-bar.sock",
         )
         for sp in sockets:
             sock = Path(sp)
@@ -501,6 +502,7 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
         super().__init__(application=app)
         self.add_css_class("hypr-panel")
         self.set_title("Notification Center")
+        self.set_decorated(False)
         self.set_default_size(404, 524)
         self.set_size_request(404, 524)
         self.set_resizable(False)
@@ -557,10 +559,12 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
         self.dnd_banner.set_css_classes(["dnd-banner"])
         lbl_dnd_icon = Gtk.Label(label="󰂛")
         lbl_dnd_text = Gtk.Label(
-            label="Do Not Disturb is active. Popups are paused.",
+            label="Do Not Disturb active · Popups paused",
             xalign=0,
         )
         lbl_dnd_text.set_css_classes(["dnd-text"])
+        lbl_dnd_text.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl_dnd_text.set_single_line_mode(True)
         lbl_dnd_text.set_hexpand(True)
         btn_resume = Gtk.Button(label="Resume")
         btn_resume.set_css_classes(["banner-btn"])
@@ -770,15 +774,33 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
                 return True
         return False
 
+    def _notify_bar_refresh(self) -> None:
+        def _worker() -> None:
+            sock = Path("/tmp/hypr-tray-bar.sock")
+            if sock.exists():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.08)
+                        s.connect(str(sock))
+                        s.sendall(b"notif-refresh\n")
+                except Exception:
+                    pass
+            try:
+                subprocess.Popen(["pkill", "-RTMIN+14", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
+
     def on_dnd_clicked(self, _btn) -> None:
         new_state = not get_dunst_paused()
         set_dunst_paused(new_state)
         self.update_dnd_ui(new_state)
+        self._notify_bar_refresh()
 
     def update_dnd_ui(self, paused: bool) -> None:
         self.dnd_banner.set_visible(paused)
         if paused:
-            self.btn_dnd.set_label("󰂛 DND On")
+            self.btn_dnd.set_label("󰂛 DND")
             self.btn_dnd.add_css_class("hdr-btn-active")
         else:
             self.btn_dnd.set_label("󰂚 DND")
@@ -789,16 +811,19 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
         run_cmd(["dunstctl", "history-clear"])
         self.selected_idx = -1
         self.refresh_ui(preserve_index=False)
+        self._notify_bar_refresh()
 
     def on_dismiss_one(self, nid: int) -> None:
         if nid:
             run_cmd(["dunstctl", "history-rm", str(nid)])
         self.refresh_ui(preserve_index=True)
+        self._notify_bar_refresh()
 
     def on_card_clicked(self, item: dict) -> None:
         nid = item.get("id")
         if nid:
             run_cmd(["dunstctl", "history-rm", str(nid)])
+        self._notify_bar_refresh()
         self.hide_panel()
         threading.Thread(target=execute_notification_target, args=(item,), daemon=True).start()
 
@@ -1121,6 +1146,9 @@ scrolledwindow, viewport {{
     font-size: 11px;
     font-weight: 600;
     padding: 4px 10px;
+}}
+.hdr-btn {{
+    min-width: 52px;
 }}
 .hdr-close-btn {{
     padding: 4px 8px;

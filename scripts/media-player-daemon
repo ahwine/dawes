@@ -31,8 +31,96 @@ BAR_SOCK_PATH = "/tmp/hypr-media-bar.sock"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 
 SLIDE_DURATION = 1.05  # Slow, deliberate slide & spin tempo (seconds)
-BAR_MAX_SURFACE_W = 580
+BAR_MAX_SURFACE_W = 720
 BAR_HEIGHT = 30
+REC_STATE_FILE = RUNTIME_DIR / "hypr-rec-state.json"
+TRAY_SOCK_PATH = "/tmp/hypr-tray-bar.sock"
+REC_VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".gif", ".flv", ".avi", ".ts", ".m4v")
+REC_CLI_PROCS = ("wf-recorder", "wl-screenrec", "gpu-screen-reco", "gpu-screen-recorder")
+
+
+def detect_active_recording() -> tuple[bool, str, int | None]:
+    """Detect active screen recording from CLI recorders or GUI recorders writing video output."""
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False, "", None
+
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as f:
+                comm = f.read().strip().lower()
+        except OSError:
+            continue
+
+        if comm in REC_CLI_PROCS:
+            return True, comm, pid
+
+        if comm in ("kooha", "obs", "obs-studio"):
+            app_id = "obs" if "obs" in comm else "kooha"
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(f"{fd_dir}/{fd}").lower()
+                except OSError:
+                    continue
+                if not target.endswith(REC_VIDEO_EXTS):
+                    continue
+                if "/.config/" in target or "/.cache/" in target or "/usr/" in target:
+                    continue
+                try:
+                    with open(f"/proc/{pid}/fdinfo/{fd}", "r", encoding="utf-8", errors="ignore") as fi:
+                        for line in fi:
+                            if line.startswith("flags:"):
+                                flags = int(line.split(":", 1)[1].strip(), 8)
+                                if (flags & 3) != 0:
+                                    return True, app_id, pid
+                                break
+                except (OSError, ValueError):
+                    continue
+
+        if comm == "ffmpeg":
+            try:
+                raw_cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", errors="ignore").lower()
+            except OSError:
+                continue
+            if any(k in raw_cmd for k in ("x11grab", "kmsgrab", "pipewire")):
+                return True, "ffmpeg", pid
+
+    return False, "", None
+
+
+def stop_or_focus_recorder(app_id: str, pid: int | None) -> None:
+    if app_id in REC_CLI_PROCS and pid:
+        try:
+            os.kill(pid, signal.SIGINT)
+            return
+        except OSError:
+            pass
+    try:
+        clients = json.loads(subprocess.check_output(["hyprctl", "-j", "clients"], text=True, timeout=0.8))
+        for c in clients:
+            cls = str(c.get("class") or "").lower()
+            title = str(c.get("title") or "").lower()
+            if (app_id and (app_id in cls or app_id in title)) or ("obs" in cls and app_id == "obs"):
+                addr = c.get("address")
+                if addr:
+                    subprocess.run(
+                        ["hyprctl", "eval", f'hl.dispatch(hl.dsp.focus({{ window = "address:{addr}" }}))'],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=0.8,
+                    )
+                    return
+    except Exception:
+        pass
 
 OTHER_MODAL_SOCKS = (
     "/tmp/hypr-control-center.sock",
@@ -359,6 +447,36 @@ class MediaBarWindow(Gtk.Window):
         self.drawer_clip.put(self.drawer_inner, 0, 0)
         outer.append(self.drawer_clip)
 
+        # Cell 3: Screen recording indicator [ ■ REC MM:SS ] (right of media, or right of workspaces when idle)
+        self.rec_btn = Gtk.Button()
+        self.rec_btn.set_css_classes(["bar-rec-btn"])
+        self.rec_btn.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        self.rec_btn.set_visible(False)
+        self.rec_btn.set_tooltip_text("Recording active - Click to stop or focus recorder")
+        set_accessible_label(self.rec_btn, "Screen recording active")
+        self.rec_btn.connect("clicked", lambda _b: self._on_rec_clicked())
+
+        rec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        rec_row.set_valign(Gtk.Align.CENTER)
+        self._rec_dot_alpha = 1.0
+        self.rec_dot = Gtk.DrawingArea()
+        self.rec_dot.set_size_request(8, 8)
+        self.rec_dot.set_valign(Gtk.Align.CENTER)
+        self.rec_dot.set_draw_func(self._draw_rec_dot)
+        self.rec_lbl = Gtk.Label(label="REC 00:00")
+        self.rec_lbl.set_css_classes(["bar-rec-lbl"])
+        self.rec_lbl.set_valign(Gtk.Align.CENTER)
+        rec_row.append(self.rec_dot)
+        rec_row.append(self.rec_lbl)
+        self.rec_btn.set_child(rec_row)
+        outer.append(self.rec_btn)
+
+        self._rec_active = False
+        self._rec_app = ""
+        self._rec_pid = None
+        self._rec_blink_id = 0
+        self._rec_dot_lit = True
+
         self._progress = 0.0
         self._target = 0.0
         self._anim_start_prog = 0.0
@@ -458,6 +576,70 @@ class MediaBarWindow(Gtk.Window):
         if not self._tick_cb_id:
             self._tick_cb_id = self.add_tick_callback(self._on_frame_tick)
 
+    def _draw_rec_dot(self, area, cr, width, height):
+        cr.set_source_rgba(1.0, 77 / 255.0, 77 / 255.0, self._rec_dot_alpha)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+    def _on_rec_blink(self) -> bool:
+        if not self._rec_active:
+            self._rec_blink_id = 0
+            return False
+        settings = Gtk.Settings.get_default()
+        anim_ok = True if settings is None else bool(settings.get_property("gtk-enable-animations"))
+        if not anim_ok:
+            self._rec_dot_alpha = 1.0
+        else:
+            self._rec_dot_lit = not self._rec_dot_lit
+            self._rec_dot_alpha = 1.0 if self._rec_dot_lit else 0.14
+        self.rec_dot.queue_draw()
+        return True
+
+    def _on_rec_clicked(self) -> None:
+        if not self._rec_active or self._rec_app == "demo":
+            return
+        threading.Thread(
+            target=stop_or_focus_recorder,
+            args=(self._rec_app, self._rec_pid),
+            daemon=True,
+        ).start()
+
+    def set_recording_state(self, active: bool, app_id: str, pid: int | None, elapsed_sec: int) -> None:
+        was_active = self._rec_active
+        self._rec_active = active
+        self._rec_app = app_id
+        self._rec_pid = pid
+
+        if active:
+            sec = max(0, int(elapsed_sec))
+            h, rem = divmod(sec, 3600)
+            m, s = divmod(rem, 60)
+            t_str = f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+            self.rec_lbl.set_text(f"REC {t_str}")
+            self.rec_btn.set_tooltip_text(f"Recording active ({t_str}) - Click to stop or focus recorder")
+            set_accessible_label(self.rec_btn, f"Screen recording active, {t_str}")
+            if not was_active:
+                self._rec_dot_lit = True
+                self._rec_dot_alpha = 1.0
+                self.rec_dot.queue_draw()
+                if not self._rec_blink_id:
+                    self._rec_blink_id = GLib.timeout_add(700, self._on_rec_blink)
+                self.ensure_above_waybar()
+                self.sync_anchor_x()
+                if not self.get_visible():
+                    self.set_visible(True)
+            self.rec_btn.set_visible(True)
+            self._apply_progress(self._progress, 0.0)
+        else:
+            if self._rec_blink_id:
+                GLib.source_remove(self._rec_blink_id)
+                self._rec_blink_id = 0
+            if was_active:
+                self.rec_btn.set_visible(False)
+                self._apply_progress(self._progress, 0.0)
+                if self._progress <= 0.001 and self._target <= 0.0 and self._anim_dir == 0:
+                    self.set_visible(False)
+
     def _on_frame_tick(self, widget, frame_clock) -> bool:
         now = time.monotonic()
         span = abs(self._target - self._anim_start_prog)
@@ -481,7 +663,7 @@ class MediaBarWindow(Gtk.Window):
             self._anim_dir = 0
             self._tick_cb_id = 0
             self._apply_progress(self._target, 0.0)
-            if self._target <= 0.0:
+            if self._target <= 0.0 and not self._rec_active:
                 self.set_visible(False)
             return GLib.SOURCE_REMOVE
         return GLib.SOURCE_CONTINUE
@@ -513,7 +695,14 @@ class MediaBarWindow(Gtk.Window):
 
         self.logo_cell.set_angle(angle)
 
-        vis_w = icon_w + drawer_w
+        rec_w = 0
+        if self._rec_active:
+            has_media = (icon_w + drawer_w) > 0
+            self.rec_btn.set_css_classes(["bar-rec-btn", "has-media"] if has_media else ["bar-rec-btn"])
+            min_r, nat_r, _, _ = self.rec_btn.measure(Gtk.Orientation.HORIZONTAL, -1)
+            rec_w = max(96, int(min_r), int(nat_r))
+
+        vis_w = icon_w + drawer_w + rec_w
         if vis_w != self._last_visible_w:
             self._last_visible_w = vis_w
             surf = self.get_surface()
@@ -1058,6 +1247,11 @@ class MediaPlayerApp(Gtk.Application):
         self._bar_clients: list[socket.socket] = []
         self._last_toggle_ts = 0.0
         self._tick_id = 0
+        self._rec_demo = False
+        self._rec_demo_start = 0.0
+        self._rec_seen_key = None
+        self._rec_seen_start = 0.0
+        self._last_rec_state_json = ""
 
     def _build_css(self) -> str:
         return """
@@ -1117,6 +1311,32 @@ window.media-bar-win, window.media-bar-win.background {
 .bar-ctrl-btn:hover,
 .bar-ctrl-btn:active {
     background-color: #f2f2f2;
+}
+
+.bar-rec-btn {
+    background-color: #0a0a0a;
+    border: none;
+    border-left: 1px solid #242424;
+    border-right: 1px solid #242424;
+    border-bottom: 1px solid #242424;
+    padding: 0 10px;
+    min-height: 29px;
+    box-shadow: none;
+}
+
+.bar-rec-btn.has-media {
+    border-left: none;
+}
+
+.bar-rec-btn:hover,
+.bar-rec-btn:active {
+    background-color: #141414;
+}
+
+.bar-rec-lbl {
+    color: #f2f2f2;
+    font-size: 12px;
+    font-weight: 700;
 }
 
 tooltip, tooltip.background {
@@ -1281,7 +1501,52 @@ box:focus, box:focus-visible, box:focus-within {
         self._start_bar_socket()
         self._start_control_socket()
         self.sync_state(force_position=True)
+        self._poll_recording()
+        GLib.timeout_add_seconds(1, self._poll_recording)
         self.hold()
+
+    def _notify_tray_rec_state(self, active: bool, app_id: str) -> None:
+        raw = json.dumps({"active": active, "app": app_id})
+        if raw == self._last_rec_state_json:
+            return
+        self._last_rec_state_json = raw
+        try:
+            self._atomic_write(REC_STATE_FILE, raw.encode("utf-8"))
+        except OSError:
+            pass
+        if os.path.exists(TRAY_SOCK_PATH):
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.08)
+                    s.connect(TRAY_SOCK_PATH)
+                    s.sendall(b"rec-update\n")
+            except OSError:
+                pass
+
+    def _poll_recording(self) -> bool:
+        if self._rec_demo:
+            elapsed = int(max(0.0, time.monotonic() - self._rec_demo_start)) + 134
+            if self.bar_window:
+                self.bar_window.set_recording_state(True, "demo", None, elapsed)
+            self._notify_tray_rec_state(True, "obs")
+            return True
+
+        active, app_id, pid = detect_active_recording()
+        if active:
+            key = (app_id, pid)
+            if key != self._rec_seen_key:
+                self._rec_seen_key = key
+                self._rec_seen_start = time.monotonic()
+            elapsed = int(max(0.0, time.monotonic() - self._rec_seen_start))
+            if self.bar_window:
+                self.bar_window.set_recording_state(True, app_id, pid, elapsed)
+            self._notify_tray_rec_state(True, app_id)
+        else:
+            self._rec_seen_key = None
+            if self.bar_window:
+                self.bar_window.set_recording_state(False, "", None, 0)
+            self._notify_tray_rec_state(False, "")
+        return True
 
     def _start_hyprland_ws_watcher(self) -> None:
         sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
@@ -1609,6 +1874,13 @@ box:focus, box:focus-visible, box:focus-within {
                     self.player_action("PlayPause")
                 elif msg == "next":
                     self.player_action("Next")
+                elif msg == "rec-demo on":
+                    self._rec_demo = True
+                    self._rec_demo_start = time.monotonic()
+                    self._poll_recording()
+                elif msg == "rec-demo off":
+                    self._rec_demo = False
+                    self._poll_recording()
             return True
 
         GLib.io_add_watch(self._srv.fileno(), GLib.IOCondition.IN, on_readable)

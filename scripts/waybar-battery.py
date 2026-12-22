@@ -7,10 +7,37 @@ import json
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 
 SYSFS_POWER = "/sys/class/power_supply"
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+BAT_WIDTH_FILE = os.path.join(RUNTIME_DIR, "hypr-battery-bar-width")
+TRAY_SOCK = "/tmp/hypr-tray-bar.sock"
+
+
+def _sync_tray_battery_width(is_charging: bool) -> None:
+    width_px = 99 if is_charging else 82
+    try:
+        prev = ""
+        if os.path.isfile(BAT_WIDTH_FILE):
+            prev = open(BAT_WIDTH_FILE).read().strip()
+        if prev != str(width_px):
+            tmp = BAT_WIDTH_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(str(width_px))
+            os.replace(tmp, BAT_WIDTH_FILE)
+            if os.path.exists(TRAY_SOCK):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(0.1)
+                try:
+                    s.connect(TRAY_SOCK)
+                    s.sendall(b"reposition\n")
+                finally:
+                    s.close()
+    except Exception:
+        pass
 
 
 def _read_str(path: str, default: str = "") -> str:
@@ -109,6 +136,7 @@ def read_payload() -> dict:
 
 def emit(payload: dict) -> bool:
     try:
+        _sync_tray_battery_width("charging" in (payload.get("class") or []))
         sys.stdout.write(json.dumps(payload) + "\n")
         sys.stdout.flush()
         return True

@@ -262,6 +262,7 @@ window#waybar.top-bar {
 #custom-wifi,
 #pulseaudio,
 #backlight,
+#custom-notifications,
 #custom-battery {
     border-left: 1px solid #242424;
     padding: 0 10px;
@@ -281,13 +282,15 @@ window#waybar.top-bar {
 #custom-wifi:hover,
 #pulseaudio:hover,
 #backlight:hover,
+#custom-notifications:hover,
 #custom-battery:hover {
     background-color: #141414;
 }
 
-/* Text cells: icon on the left, value on the right */
+/* Text cells: icon on the left, fixed-width value on the right (prevents layout jitter) */
 #cpu,
 #memory {
+    min-width: 28px;
     padding: 0 10px 0 31px;
     background-position: 10px center;
     background-size: 14px 14px;
@@ -368,8 +371,53 @@ window#waybar.top-bar {
     background-image: url("__HOME__/.config/waybar/icons/ui/brightness.svg");
 }
 
+/* Notification bell + animated count spacer (rendered smoothly by hypr-notif-bar overlay) */
+#custom-notifications {
+    border-left: 1px solid #242424;
+    padding: 0;
+    margin: 0;
+    min-width: 34px;
+    background-color: transparent;
+    transition: none;
+}
+
+#custom-notifications:hover {
+    background-color: transparent;
+}
+
+#custom-notifications.w-0 { padding-right: 0px; }
+#custom-notifications.w-1 { padding-right: 1px; }
+#custom-notifications.w-2 { padding-right: 2px; }
+#custom-notifications.w-3 { padding-right: 3px; }
+#custom-notifications.w-4 { padding-right: 4px; }
+#custom-notifications.w-5 { padding-right: 5px; }
+#custom-notifications.w-6 { padding-right: 6px; }
+#custom-notifications.w-7 { padding-right: 7px; }
+#custom-notifications.w-8 { padding-right: 8px; }
+#custom-notifications.w-9 { padding-right: 9px; }
+#custom-notifications.w-10 { padding-right: 10px; }
+#custom-notifications.w-11 { padding-right: 11px; }
+#custom-notifications.w-12 { padding-right: 12px; }
+#custom-notifications.w-13 { padding-right: 13px; }
+#custom-notifications.w-14 { padding-right: 14px; }
+#custom-notifications.w-15 { padding-right: 15px; }
+#custom-notifications.w-16 { padding-right: 16px; }
+#custom-notifications.w-17 { padding-right: 17px; }
+#custom-notifications.w-18 { padding-right: 18px; }
+#custom-notifications.w-19 { padding-right: 19px; }
+#custom-notifications.w-20 { padding-right: 20px; }
+#custom-notifications.w-21 { padding-right: 21px; }
+#custom-notifications.w-22 { padding-right: 22px; }
+#custom-notifications.w-23 { padding-right: 23px; }
+#custom-notifications.w-24 { padding-right: 24px; }
+#custom-notifications.w-25 { padding-right: 25px; }
+#custom-notifications.w-26 { padding-right: 26px; }
+#custom-notifications.w-27 { padding-right: 27px; }
+#custom-notifications.w-28 { padding-right: 28px; }
+
 /* Battery: 26x12 continuous horizontal progress SVG on the left, percentage in the middle, bolt on the right when charging */
 #custom-battery {
+    min-width: 28px;
     padding: 0 10px 0 43px;
     background-position: 10px center;
     background-size: 26px 12px;

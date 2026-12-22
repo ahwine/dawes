@@ -25,6 +25,7 @@
       "custom/wifi",
       "pulseaudio",
       "backlight",
+      "custom/notifications",
       "custom/battery"
     ],
     "hyprland/workspaces": {
@@ -176,6 +177,12 @@
       "tooltip-format": "Brightness: {percent}%",
       "scroll-step": 5,
       "on-click": "$HOME/.local/bin/control-center display"
+    },
+    "custom/notifications": {
+      "exec": "$HOME/.local/bin/waybar-notifications.py",
+      "return-type": "json",
+      "format": "\u200b",
+      "tooltip": false
     },
     "custom/battery": {
       "exec": "$HOME/.local/bin/waybar-battery.py",

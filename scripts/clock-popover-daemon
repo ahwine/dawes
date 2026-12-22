@@ -678,7 +678,7 @@ class WeatherStore:
                 sunset = sunset_raw.split("T")[-1][:5] if "T" in sunset_raw else "--:--"
 
                 result = {
-                    "city": str(city or "SURABAYA").upper(),
+                    "city": str(city or "LONDON").upper(),
                     "lat": lat,
                     "lon": lon,
                     "mode": loc["mode"],
@@ -998,7 +998,7 @@ class ClockPopoverApp(Gtk.Application):
         wx_btn.connect("clicked", self._on_weather_click_refresh)
 
         wx_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.lbl_wx_loc = Gtk.Label(label="NOW · SURABAYA", xalign=0.0)
+        self.lbl_wx_loc = Gtk.Label(label="NOW · LONDON", xalign=0.0)
         self.lbl_wx_loc.add_css_class("wx-loc")
         wx_box.append(self.lbl_wx_loc)
 
