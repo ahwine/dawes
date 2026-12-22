@@ -37,6 +37,8 @@ OTHER_MODALS = (
     "/tmp/hypr-waypaper.sock",
     "/tmp/hypr-emoji-picker.sock",
     "/tmp/hypr-media-player.sock",
+    "/tmp/hypr-clock-popover.sock",
+    "/tmp/hypr-tray-bar.sock",
 )
 
 MODE_SPECS = (

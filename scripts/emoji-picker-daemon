@@ -148,6 +148,8 @@ def close_other_modals():
             "/tmp/hypr-waypaper.sock",
             "/tmp/hypr-display-osd.sock",
             "/tmp/hypr-media-player.sock",
+            "/tmp/hypr-clock-popover.sock",
+            "/tmp/hypr-tray-bar.sock",
         ):
             sock = Path(sp)
             if sock.exists():
@@ -660,6 +662,7 @@ class EmojiPickerWindow(Gtk.ApplicationWindow):
         self._capture_prev_window()
         self._shown_at = time.monotonic()
         self._became_active_at = 0.0
+        self._auto_hidden_at = 0.0
         self._was_active = False
         self._shift_held = False
         self.search_entry.set_text("")
@@ -694,6 +697,7 @@ class EmojiPickerWindow(Gtk.ApplicationWindow):
             and (now - self._shown_at) > 0.45
             and (now - self._became_active_at) > 0.45
         ):
+            self._auto_hidden_at = now
             self.hide_panel()
 
 
@@ -934,7 +938,7 @@ scrollbar slider:hover {{
                     self._last_toggle_ts = now
                     if self.window.get_visible():
                         self.window.hide_panel()
-                    else:
+                    elif (now - getattr(self.window, "_auto_hidden_at", 0.0)) >= 0.22:
                         self.window.show_menu()
                 elif msg == "show":
                     self.window.show_menu()

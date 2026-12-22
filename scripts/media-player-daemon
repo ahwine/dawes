@@ -335,6 +335,8 @@ OTHER_MODAL_SOCKS = (
     "/tmp/hypr-waypaper.sock",
     "/tmp/hypr-emoji-picker.sock",
     "/tmp/hypr-display-osd.sock",
+    "/tmp/hypr-clock-popover.sock",
+    "/tmp/hypr-tray-bar.sock",
 )
 
 

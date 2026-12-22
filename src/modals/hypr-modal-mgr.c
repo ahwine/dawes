@@ -117,6 +117,7 @@ static int any_modal_open(int *zunder_open_out) {
     if (check_socket_visible("/tmp/hypr-emoji-picker.sock")) return 1;
     if (check_socket_visible("/tmp/hypr-display-osd.sock")) return 1;
     if (check_socket_visible("/tmp/hypr-media-player.sock")) return 1;
+    if (check_socket_visible("/tmp/hypr-clock-popover.sock")) return 1;
     if (check_socket_visible("/tmp/hypr-tray-bar.sock")) return 1;
     int z = is_zunder_open();
     if (zunder_open_out) *zunder_open_out = z;
@@ -132,6 +133,7 @@ static void close_all(int hide_z) {
     send_hide("/tmp/hypr-emoji-picker.sock");
     send_hide("/tmp/hypr-display-osd.sock");
     send_hide("/tmp/hypr-media-player.sock");
+    send_hide("/tmp/hypr-clock-popover.sock");
     send_hide("/tmp/hypr-tray-bar.sock");
     if (hide_z) {
         hide_zunder();

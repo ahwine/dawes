@@ -51,6 +51,31 @@ hl.window_rule({
 	border_size = 1,
 })
 
+-- Discord Updater / OpenAsar Splash ONLY (strictly match updater/splash initial title, never the main window)
+hl.window_rule({
+	name = "discord-updater-splash",
+	match = {
+		class = "^(discord|Discord|updater_bootstrap)$",
+		initial_title = "^(Discord Updater|OpenAsar.*)$",
+	},
+	float = true,
+	center = true,
+	size = "300 350",
+})
+
+-- Discord Main Window: always auto-tiled with clean gaps, never shrinks/floats on SUPER+F un-fullscreen
+hl.window_rule({
+	name = "discord-main-tile",
+	match = {
+		class = "^(discord|Discord)$",
+		initial_title = "^( - Discord|.* - Discord)$",
+	},
+	tile = true,
+	fullscreen_state = "0 0",
+	sync_fullscreen = false,
+	suppress_event = "maximize",
+})
+
 -- Flameshot Screenshot & Annotation Tool (highest visual priority: real fullscreen above bars/windows)
 hl.window_rule({
 	name = "flameshot-overlay",

@@ -7,7 +7,7 @@ hl.bind(mainMod .. " + Q", hl.dsp.exec_cmd("kitty"))
 -- Modal Coordinator & App Launcher (Tap Super directly: closes any open modal, or toggles launcher)
 hl.bind(mainMod .. " + Super_L", hl.dsp.exec_cmd(localBin .. "/super-action"), { release = true })
 hl.bind(mainMod .. " + Super_R", hl.dsp.exec_cmd(localBin .. "/super-action"), { release = true })
-hl.bind(mainMod .. " + V", hl.dsp.exec_cmd(localBin .. "/zunder show 'clip '"))
+hl.bind(mainMod .. " + V", hl.dsp.exec_cmd(localBin .. "/zunder toggle 'clip '"))
 hl.bind(mainMod .. " + period", hl.dsp.exec_cmd(localBin .. "/emoji-picker toggle"))
 
 -- Applications & Tools
@@ -140,9 +140,10 @@ for i = 1, 9 do
 	hl.bind(mainMod .. " + ALT + " .. key, move_window_silent(i))
 end
 
--- Mouse window drag & resize
+-- Mouse window drag & resize (SUPER+SHIFT+LeftClick for easy 1-finger touchpad resize)
 hl.bind(mainMod .. " + mouse:272", hl.dsp.window.drag(), { mouse = true })
 hl.bind(mainMod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
+hl.bind(mainMod .. " + SHIFT + mouse:272", hl.dsp.window.resize(), { mouse = true })
 
 -- Audio & Media keys
 hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd(localBin .. "/dunstvol.sh down"), { repeating = true })
@@ -186,9 +187,9 @@ end
 hl.bind("XF86Launch1", hl.dsp.exec_cmd(localBin .. "/damx-toggle --nitro-key"))
 
 -- Display Switcher OSD (Fn + F7 emits Super+P or XF86Display)
-hl.bind(mainMod .. " + P", hl.dsp.exec_cmd(localBin .. "/display-osd cycle-or-show"))
-hl.bind("XF86Display", hl.dsp.exec_cmd(localBin .. "/display-osd cycle-or-show"))
-hl.bind("XF86Video", hl.dsp.exec_cmd(localBin .. "/display-osd cycle-or-show"))
+hl.bind(mainMod .. " + P", hl.dsp.exec_cmd(localBin .. "/display-osd toggle"))
+hl.bind("XF86Display", hl.dsp.exec_cmd(localBin .. "/display-osd toggle"))
+hl.bind("XF86Video", hl.dsp.exec_cmd(localBin .. "/display-osd toggle"))
 
 -- Lock screen (Fn + F8 emits Super+L or XF86ScreenSaver/XF86LogOff)
 hl.bind(mainMod .. " + L", hl.dsp.exec_cmd(localBin .. "/lock"))

@@ -3,7 +3,7 @@
 Hyprland Top-Bar Center Clock & Hover Popover Daemon (GTK4 + Gtk4LayerShell).
 
 Provides two reliable Wayland-native hover/click popovers anchored under the top bar:
-  - Hovering Date ("Thu 03 Dec"): Monthly Calendar + Live Weather (London default, keeps using last GPS when GPS is off)
+  - Hovering Date ("Thu 03 Dec"): Monthly Calendar + Live Weather (Surabaya default, keeps using last GPS when GPS is off)
   - Hovering Time ("17:10"):      24-Hour Local Time + 20-Segment Day Progress + Sunrise/Sunset/Week
 
 Zero polling idle CPU (pure Wayland wl_pointer EventControllerMotion + 1s tick only when visible).
@@ -158,9 +158,9 @@ def _query_pointer_zone() -> str | None:
 DEFAULT_LOCATION = {
     "enabled": True,
     "mode": "fixed",
-    "city": "London",
-    "lat": 51.5074,
-    "lon": -0.1278,
+    "city": "Surabaya",
+    "lat": -7.2575,
+    "lon": 112.7521,
 }
 
 WMO_CONDITIONS = {
@@ -439,13 +439,13 @@ def _read_location_config() -> dict:
                 cfg["enabled"] = bool(loc.get("enabled", True))
                 cfg["mode"] = str(loc.get("mode", "fixed"))
                 if cfg["mode"] == "fixed":
-                    cfg["city"] = str(loc.get("city") or "London")
-                    cfg["lat"] = float(loc.get("lat", 51.5074))
-                    cfg["lon"] = float(loc.get("lon", -0.1278))
+                    cfg["city"] = str(loc.get("city") or "Surabaya")
+                    cfg["lat"] = float(loc.get("lat", -7.2575))
+                    cfg["lon"] = float(loc.get("lon", 112.7521))
                 else:
-                    cfg["city"] = str(loc.get("auto_city") or loc.get("city") or "London")
-                    cfg["lat"] = float(loc.get("auto_lat", loc.get("lat", 51.5074)))
-                    cfg["lon"] = float(loc.get("auto_lon", loc.get("lon", -0.1278)))
+                    cfg["city"] = str(loc.get("auto_city") or loc.get("city") or "Surabaya")
+                    cfg["lat"] = float(loc.get("auto_lat", loc.get("lat", -7.2575)))
+                    cfg["lon"] = float(loc.get("auto_lon", loc.get("lon", 112.7521)))
     except Exception:
         pass
     return cfg
@@ -678,7 +678,7 @@ class WeatherStore:
                 sunset = sunset_raw.split("T")[-1][:5] if "T" in sunset_raw else "--:--"
 
                 result = {
-                    "city": str(city or "LONDON").upper(),
+                    "city": str(city or "SURABAYA").upper(),
                     "lat": lat,
                     "lon": lon,
                     "mode": loc["mode"],
@@ -998,7 +998,7 @@ class ClockPopoverApp(Gtk.Application):
         wx_btn.connect("clicked", self._on_weather_click_refresh)
 
         wx_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.lbl_wx_loc = Gtk.Label(label="NOW · LONDON", xalign=0.0)
+        self.lbl_wx_loc = Gtk.Label(label="NOW · SURABAYA", xalign=0.0)
         self.lbl_wx_loc.add_css_class("wx-loc")
         wx_box.append(self.lbl_wx_loc)
 
@@ -1525,6 +1525,14 @@ class ClockPopoverApp(Gtk.Application):
                 try:
                     conn, _ = srv.accept()
                     data = conn.recv(256).decode("utf-8", errors="ignore").strip()
+                    if data in ("is_visible", "status"):
+                        try:
+                            vis = bool(self.pop_win and self.pop_win.get_visible())
+                            conn.sendall(b"true\n" if vis else b"false\n")
+                        except Exception:
+                            pass
+                        conn.close()
+                        continue
                     conn.close()
                     if data:
                         GLib.idle_add(self._handle_ipc, data)

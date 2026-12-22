@@ -71,6 +71,58 @@ index 0000000..86a6280
 +        install -Dm644 "assets/icons/zunder-$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/zunder.png"
 +    done
 +}
+diff --git a/src/actions.rs b/src/actions.rs
+index c8c48f1..8869464 100644
+--- a/src/actions.rs
++++ b/src/actions.rs
+@@ -91,10 +91,17 @@ pub fn menu(item: &Item, windows: &[Client], favorite: bool, query: &str) -> Vec
+         add(&extra.title, glyph, "", extra.action.clone());
+     }
+ 
+-    if !item.id.is_empty() {
++    let is_clip = item.pin.is_some() || item.id.starts_with(crate::providers::clipboard::PINNED);
++    if !item.id.is_empty() || is_clip {
+         let set = |key: &str| Action::Set { key: key.into(), value: None };
+-        add(if favorite { "Remove from favorites" } else { "Add to favorites" }, "\u{f005}", "^F", set(FAVORITE));
+-        add("Set a global shortcut", "\u{f11c}", "^B", set(KEYBIND));
++        if is_clip {
++            add(if favorite { "Unpin clip" } else { "Pin clip" }, "\u{f08d}", "^F", set(FAVORITE));
++        } else {
++            add(if favorite { "Remove from favorites" } else { "Add to favorites" }, "\u{f005}", "^F", set(FAVORITE));
++        }
++        if !item.id.is_empty() {
++            add("Set a global shortcut", "\u{f11c}", "^B", set(KEYBIND));
++        }
+     }
+     if !matches!(item.action, Action::Focus(_)) && !item.title.is_empty() {
+         add("Copy title", "\u{f0c5}", "", Action::Copy(item.title.clone()));
+@@ -168,4 +175,26 @@ mod tests {
+         let item = Item { title: "x".into(), actions: vec![extra], ..Default::default() };
+         assert!(titles(&menu(&item, &[], false, "")).contains(&"Copy id"));
+     }
++
++    #[test]
++    fn clipboard_entries_expose_pin_and_unpin_actions() {
++        let history_clip = Item {
++            title: "copied snippet".into(),
++            pin: Some("12\tcopied snippet".into()),
++            action: Action::Run("printf '12\\tcopied snippet' | cliphist decode | wl-copy".into()),
++            ..Default::default()
++        };
++        let t = menu(&history_clip, &[], false, "");
++        assert!(titles(&t).contains(&"Pin clip"));
++        assert!(!titles(&t).contains(&"Set a global shortcut"));
++
++        let pinned_clip = Item {
++            id: "clip:0123456789abcdef".into(),
++            title: "copied snippet".into(),
++            action: Action::Copy("copied snippet".into()),
++            ..Default::default()
++        };
++        let t2 = menu(&pinned_clip, &[], true, "");
++        assert!(titles(&t2).contains(&"Unpin clip"));
++    }
+ }
 diff --git a/src/clipboard_bulk.rs b/src/clipboard_bulk.rs
 new file mode 100644
 index 0000000..847255e
@@ -358,8 +410,64 @@ index 7f11a98..992aa74 100644
              tray: true,
              clipboard_history: true,
              win_v: true,
+diff --git a/src/engine.rs b/src/engine.rs
+index a87a58f..1b1ffa1 100644
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -185,7 +185,18 @@ impl Engine {
+                 .items
+                 .iter()
+                 .filter(|i| i.id.starts_with(crate::providers::clipboard::PINNED))
+-                .filter(|i| rest.is_empty() || self.matcher.fuzzy_match(&i.title, rest).is_some())
++                .filter(|i| {
++                    if rest.is_empty() {
++                        return true;
++                    }
++                    if self.matcher.fuzzy_match(&i.title, rest).is_some() {
++                        return true;
++                    }
++                    match &i.action {
++                        crate::item::Action::Copy(text) => self.matcher.fuzzy_match(text, rest).is_some(),
++                        _ => false,
++                    }
++                })
+                 .map(|i| {
+                     // the full clip in the preview pane, like the history entries below
+                     let mut i = i.clone();
+@@ -200,15 +211,28 @@ impl Engine {
+                 sections.insert(0, Section { title: "Pinned".into(), items: pinned, busy: false });
+             }
+         }
+-        if query.is_empty() && !switch && !self.favorites.items.is_empty() {
+-            sections.insert(0, Section { title: "Favorites".into(), items: self.favorites.items.clone(), busy: false });
++        if query.is_empty() && !switch {
++            let home_favs: Vec<Item> = self
++                .favorites
++                .items
++                .iter()
++                .filter(|i| !i.id.starts_with(crate::providers::clipboard::PINNED))
++                .cloned()
++                .collect();
++            if !home_favs.is_empty() {
++                sections.insert(0, Section { title: "Favorites".into(), items: home_favs, busy: false });
++            }
+         }
+         for item in sections.iter_mut().flat_map(|s| s.items.iter_mut()) {
+             if let Some(combo) = self.binds.combo_for(&item.id) {
+                 item.hint = combo.to_owned();
+             }
+             if self.favorites.contains(&item.id) {
+-                item.hint = format!("★ {}", item.hint);
++                if item.id.starts_with(crate::providers::clipboard::PINNED) {
++                    item.hint = "\u{f08d} pinned".into();
++                } else {
++                    item.hint = format!("★ {}", item.hint);
++                }
+             }
+         }
+         (sections, jobs)
 diff --git a/src/main.rs b/src/main.rs
-index 86d2130..4b4b7cf 100644
+index 86d2130..0bfa6bc 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -4,6 +4,7 @@
@@ -370,6 +478,14 @@ index 86d2130..4b4b7cf 100644
  // Linux keeps its history in cliphist; the tests run everywhere
  #[cfg(any(not(target_os = "linux"), test))]
  #[cfg_attr(target_os = "linux", allow(dead_code))]
+@@ -129,6 +130,7 @@ fn main() -> ExitCode {
+                 ("settings", None) => "open-settings".to_owned(),
+                 ("changelog", _) => "open-changelog".to_owned(),
+                 ("run", Some(key)) => format!("run {key}"),
++                ("toggle", Some(query)) => format!("toggle {query}"),
+                 ("show", Some(query)) => format!("show {query}"),
+                 _ => cmd.to_owned(),
+             };
 diff --git a/src/providers/apps.rs b/src/providers/apps.rs
 index 8bbe272..20ccfb3 100644
 --- a/src/providers/apps.rs
@@ -1046,7 +1162,7 @@ index f7db029..15c6361 100644
 +
 +window.zunder.clipboard-transferring { background: transparent; box-shadow: none; }
 diff --git a/src/ui.rs b/src/ui.rs
-index e5c8473..ced2daf 100644
+index e5c8473..865aed2 100644
 --- a/src/ui.rs
 +++ b/src/ui.rs
 @@ -1,5 +1,7 @@
@@ -1289,7 +1405,7 @@ index e5c8473..ced2daf 100644
              let target = if ui.state.borrow().strip { ui.switcher.clone() } else { ui.panel.clone() };
              let p = ui.window.compute_point(&target, &graphene::Point::new(x as f32, y as f32));
              if p.is_some_and(|p| !target.contains(f64::from(p.x()), f64::from(p.y()))) {
-@@ -598,7 +695,19 @@ impl Ui {
+@@ -598,7 +695,29 @@ impl Ui {
      }
  
      fn command(self: &Rc<Self>, cmd: &str) {
@@ -1307,10 +1423,20 @@ index e5c8473..ced2daf 100644
 +            }
 +        }
 +        let visible = self.window.is_visible() && !was_dragging;
++        if let Some(query) = cmd.strip_prefix("toggle ") {
++            let cur = self.entry.text();
++            if should_toggle_close(visible, self.state.borrow().switch, cur.as_str(), query) {
++                self.hide();
++            } else {
++                self.show_with(false, query);
++                self.entry.set_position(-1);
++            }
++            return;
++        }
          if let Some(query) = cmd.strip_prefix("show ") {
              self.show_with(false, query);
              self.entry.set_position(-1);
-@@ -675,6 +784,7 @@ impl Ui {
+@@ -675,6 +794,7 @@ impl Ui {
              s.strip = switch;
              s.had_focus = false;
              s.menu = None;
@@ -1318,7 +1444,7 @@ index e5c8473..ced2daf 100644
              s.windows = windows::list();
              timing("windows", started);
              crate::providers::setup::reset();
-@@ -699,7 +809,9 @@ impl Ui {
+@@ -699,7 +819,9 @@ impl Ui {
          self.fit_panel(switch && previews);
          self.scroll.set_min_content_height(height);
          self.scroll.set_max_content_height(height);
@@ -1328,7 +1454,7 @@ index e5c8473..ced2daf 100644
          // a new text searches by itself (the entry's changed signal): search only once
          if self.entry.text() == query {
              self.refresh();
-@@ -740,11 +852,16 @@ impl Ui {
+@@ -740,11 +862,16 @@ impl Ui {
      fn hide(&self) {
          {
              let mut s = self.state.borrow_mut();
@@ -1345,7 +1471,7 @@ index e5c8473..ced2daf 100644
          self.window.set_visible(false);
      }
  
-@@ -779,9 +896,10 @@ impl Ui {
+@@ -779,12 +906,13 @@ impl Ui {
      }
  
      /// Show `sections`. `keep` holds the selection and scroll (late results merging in).
@@ -1356,8 +1482,12 @@ index e5c8473..ced2daf 100644
 +            self.clear_clipboard_selection();
              let first = {
                  let s = self.state.borrow();
-                 usize::from(s.switch && s.menu.is_none() && s.items.len() > 1 && self.entry.text().is_empty())
-@@ -796,7 +914,12 @@ impl Ui {
+-                usize::from(s.switch && s.menu.is_none() && s.items.len() > 1 && self.entry.text().is_empty())
++                initial_selection(s.switch, s.menu.is_some(), &self.entry.text(), &s.items)
+             };
+             let column = {
+                 let s = self.state.borrow();
+@@ -796,7 +924,12 @@ impl Ui {
              self.select(first);
              return;
          }
@@ -1371,7 +1501,7 @@ index e5c8473..ced2daf 100644
          self.state.borrow_mut().sections = sections.clone();
          let t = std::time::Instant::now();
          self.list.remove_all();
-@@ -825,6 +948,9 @@ impl Ui {
+@@ -825,6 +958,9 @@ impl Ui {
              for item in rest {
                  let t = std::time::Instant::now();
                  let (row, marker) = item_row(&item);
@@ -1381,7 +1511,17 @@ index e5c8473..ced2daf 100644
                  self.list.append(&row);
                  if timing_on() && t.elapsed() > Duration::from_millis(5) {
                      timing(&format!("    row {:?}", item.title.chars().take(24).collect::<String>()), t);
-@@ -1038,6 +1164,7 @@ impl Ui {
+@@ -850,8 +986,7 @@ impl Ui {
+             let mut s = self.state.borrow_mut();
+             s.items = items;
+             s.rows = rows;
+-            // ALT+TAB lands on the previous window, like every other switcher
+-            usize::from(s.switch && s.menu.is_none() && count > 1 && self.entry.text().is_empty())
++            initial_selection(s.switch, s.menu.is_some(), &self.entry.text(), &s.items)
+         };
+         let t = std::time::Instant::now();
+         if keep {
+@@ -1038,6 +1173,7 @@ impl Ui {
          }
          drop(s);
          self.show_preview();
@@ -1389,7 +1529,7 @@ index e5c8473..ced2daf 100644
      }
  
      /// The list keeps the configured width; the preview column gets exactly the extra space.
-@@ -1050,6 +1177,8 @@ impl Ui {
+@@ -1050,6 +1186,8 @@ impl Ui {
          self.panel.set_size_request(if column { width + preview } else { width }, -1);
          self.state.borrow_mut().preview_column = column;
          if !column {
@@ -1398,7 +1538,7 @@ index e5c8473..ced2daf 100644
              self.preview.pane.set_visible(false);
              // a hidden text view still lays out what it holds (a long clip took 450 ms to select
              // the next row on Windows): let go of it
-@@ -1061,6 +1190,31 @@ impl Ui {
+@@ -1061,6 +1199,31 @@ impl Ui {
          if self.state.borrow().switch { SWITCH_PREVIEW_WIDTH } else { PREVIEW_WIDTH }
      }
  
@@ -1430,7 +1570,7 @@ index e5c8473..ced2daf 100644
      fn show_preview(&self) {
          let t = std::time::Instant::now();
          self.show_preview_now();
-@@ -1068,61 +1222,142 @@ impl Ui {
+@@ -1068,61 +1231,142 @@ impl Ui {
      }
  
      fn show_preview_now(&self) {
@@ -1614,7 +1754,7 @@ index e5c8473..ced2daf 100644
          let Some(item) = self.state.borrow().items.get(i).cloned() else { return };
          if let crate::item::Action::Set { key, .. } = &item.action
              && let Some(target) = self.state.borrow().menu.as_ref().map(|m| m.item.clone())
-@@ -1204,17 +1439,55 @@ impl Preview {
+@@ -1204,17 +1448,55 @@ impl Preview {
          pane.append(&text_scroll);
          pane.append(&title);
          pane.append(&meta);
@@ -1675,7 +1815,39 @@ index e5c8473..ced2daf 100644
  }
  
  /// `1920×1080 · png · 2.4 MB`
-@@ -1588,7 +1861,7 @@ impl Ui {
+@@ -1472,11 +1754,29 @@ impl Ui {
+             self.status.set_text("can't favorite this one");
+             return;
+         };
++        let is_clip = item.id.starts_with(crate::providers::clipboard::PINNED);
+         let added = self.state.borrow_mut().engine.favorites.toggle(&item);
++        if is_clip && !added {
++            if let crate::item::Action::CopyImage(path) = &item.action {
++                let clips_dir = store::data_dir().join("clips");
++                if Path::new(path).starts_with(&clips_dir) {
++                    let _ = std::fs::remove_file(path);
++                }
++            }
++        }
+         let selected = self.state.borrow().selected;
+         self.refresh();
+-        self.select(selected);
+-        self.status.set_text(if added { "★ added to favorites" } else { "removed from favorites" });
++        let count = self.state.borrow().items.len();
++        if count > 0 {
++            self.select(selected.min(count - 1));
++        }
++        self.status.set_text(if is_clip {
++            if added { "\u{f08d} pinned clip" } else { "unpinned clip" }
++        } else if added {
++            "★ added to favorites"
++        } else {
++            "removed from favorites"
++        });
+     }
+ 
+     fn start_recording(&self) {
+@@ -1588,7 +1888,7 @@ impl Ui {
          }
      }
  
@@ -1684,9 +1856,91 @@ index e5c8473..ced2daf 100644
          let (item, windows) = {
              let s = self.state.borrow();
              let Some(menu) = &s.menu else { return };
+@@ -1899,11 +2199,55 @@ fn item_row(item: &Item) -> (gtk::ListBoxRow, gtk::Label) {
+     (gtk::ListBoxRow::builder().child(&b).build(), marker)
+ }
+ 
++/// Decide whether `zunder toggle <query>` should close the already-open launcher
++/// (same mode active, e.g. pressing SUPER+V while Clipboard History is open) or switch/open it.
++fn should_toggle_close(visible: bool, switch: bool, current_query: &str, target_query: &str) -> bool {
++    if !visible || switch {
++        return false;
++    }
++    let target = target_query.trim();
++    if target.is_empty() {
++        return true;
++    }
++    let cur = current_query.trim_start();
++    cur == target || cur.starts_with(&format!("{target} "))
++}
++
++/// Initial row highlighted after a render:
++/// - ALT+TAB lands on the previous window (index 1).
++/// - Opening Clipboard History (`clip` / `clip `) lands on the newest non-pinned entry below `Pinned`,
++///   so pinned clips stay at the top without stealing default Enter unless explicitly selected.
++fn initial_selection(switch: bool, in_menu: bool, query: &str, items: &[Item]) -> usize {
++    if switch && !in_menu && items.len() > 1 && query.is_empty() {
++        return 1;
++    }
++    if !switch && !in_menu && query.trim() == "clip" {
++        if let Some(first_recent) =
++            items.iter().position(|i| !i.id.starts_with(crate::providers::clipboard::PINNED))
++        {
++            return first_recent;
++        }
++    }
++    0
++}
++
+ #[cfg(test)]
+ mod tests {
+-    use super::{combo, gdk};
++    use super::{Item, combo, gdk, initial_selection, should_toggle_close};
+     use gdk::ModifierType as M;
+ 
++    #[test]
++    fn toggle_query_closes_when_same_mode_is_already_open() {
++        assert!(should_toggle_close(true, false, "clip ", "clip "));
++        assert!(should_toggle_close(true, false, "clip", "clip "));
++        assert!(should_toggle_close(true, false, "clip search term", "clip "));
++        // Different mode or closed -> open/switch instead of closing
++        assert!(!should_toggle_close(false, false, "clip ", "clip "));
++        assert!(!should_toggle_close(true, false, "", "clip "));
++        assert!(!should_toggle_close(true, false, "firefox", "clip "));
++        assert!(!should_toggle_close(true, true, "clip ", "clip "));
++    }
++
+     #[test]
+     fn builds_hyprland_combos() {
+         assert_eq!(combo(gdk::Key::f, M::SUPER_MASK).as_deref(), Some("SUPER + F"));
+@@ -1914,4 +2258,24 @@ mod tests {
+         assert_eq!(combo(gdk::Key::A, M::SHIFT_MASK), None);
+         assert_eq!(combo(gdk::Key::Super_L, M::SUPER_MASK), None);
+     }
++
++    #[test]
++    fn clipboard_initial_selection_skips_pinned_to_newest_entry() {
++        let pinned_a = Item { id: "clip:aaaaaaaaaaaaaaaa".into(), title: "pinned 1".into(), ..Default::default() };
++        let pinned_b = Item { id: "clip:bbbbbbbbbbbbbbbb".into(), title: "pinned 2".into(), ..Default::default() };
++        let recent_1 = Item { title: "latest copied".into(), pin: Some("99\tlatest copied".into()), ..Default::default() };
++        let recent_2 = Item { title: "older copied".into(), pin: Some("98\tolder copied".into()), ..Default::default() };
++
++        let mixed = vec![pinned_a.clone(), pinned_b.clone(), recent_1.clone(), recent_2.clone()];
++        assert_eq!(initial_selection(false, false, "clip ", &mixed), 2);
++        assert_eq!(initial_selection(false, false, "clip", &mixed), 2);
++        // Searching inside clipboard history selects the top search match
++        assert_eq!(initial_selection(false, false, "clip pinned", &mixed), 0);
++        // No pinned entries -> selects newest (index 0)
++        assert_eq!(initial_selection(false, false, "clip ", &[recent_1, recent_2]), 0);
++        // Only pinned entries -> falls back cleanly to index 0
++        assert_eq!(initial_selection(false, false, "clip ", &[pinned_a, pinned_b]), 0);
++        // ALT+TAB switcher still lands on previous window (index 1)
++        assert_eq!(initial_selection(true, false, "", &mixed), 1);
++    }
+ }
 diff --git a/src/ui/clipboard.rs b/src/ui/clipboard.rs
 new file mode 100644
-index 0000000..7313494
+index 0000000..feeaaae
 --- /dev/null
 +++ b/src/ui/clipboard.rs
 @@ -0,0 +1,527 @@
@@ -1733,7 +1987,7 @@ index 0000000..7313494
 +}
 +
 +pub(super) fn interrupts_drag(cmd: &str) -> bool {
-+    matches!(cmd, "toggle" | "hide" | "show") || cmd.starts_with("show ")
++    matches!(cmd, "toggle" | "hide" | "show") || cmd.starts_with("show ") || cmd.starts_with("toggle ")
 +}
 +
 +impl Ui {
@@ -1783,7 +2037,7 @@ index 0000000..7313494
 +            self.status.set_text(&format!("{count} selected"));
 +        } else if self.clipboard_mode() {
 +            self.status
-+                .set_text(&format!("{items_len} results · ⇧↑↓ select"));
++                .set_text(&format!("{items_len} results · ^F pin · ⇧↑↓ select"));
 +        }
 +    }
 +
@@ -2157,7 +2411,7 @@ index 0000000..7313494
 +
 +    #[test]
 +    fn explicit_shortcuts_can_recover_an_unacknowledged_drag() {
-+        for command in ["toggle", "show", "show clip ", "hide"] {
++        for command in ["toggle", "toggle clip ", "show", "show clip ", "hide"] {
 +            assert!(interrupts_drag(command));
 +        }
 +        for command in ["alt-up", "reload", "reload-binds"] {

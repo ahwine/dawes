@@ -45,7 +45,7 @@ def get_theme_colors():
 
 def close_other_modals():
     def _worker():
-        for sp in ("/tmp/hypr-control-center.sock", "/tmp/hypr-notification-center.sock", "/tmp/hypr-waypaper.sock", "/tmp/hypr-emoji-picker.sock", "/tmp/hypr-display-osd.sock", "/tmp/hypr-media-player.sock"):
+        for sp in ("/tmp/hypr-control-center.sock", "/tmp/hypr-notification-center.sock", "/tmp/hypr-waypaper.sock", "/tmp/hypr-emoji-picker.sock", "/tmp/hypr-display-osd.sock", "/tmp/hypr-media-player.sock", "/tmp/hypr-clock-popover.sock", "/tmp/hypr-tray-bar.sock"):
             sock = Path(sp)
             if sock.exists():
                 try:
