@@ -1,0 +1,1410 @@
+#!/usr/bin/env python3
+"""Brutalist Monochrome Notification Popup Daemon (GTK4 Layer-Shell + DBus Monitor)."""
+
+import ctypes
+ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+
+import html
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk4LayerShell, Pango
+
+SOCK_PATH = "/tmp/hypr-notif-popup.sock"
+DUNST_ICONS_DIR = Path.home() / ".config/dunst/icons"
+CARD_WIDTH = 400
+CARD_GAP = 12
+MARGIN_TOP = 42
+MARGIN_RIGHT = 14
+MAX_VISIBLE_CARDS = 4
+DEFAULT_TIMEOUT_MS = 6000
+POST_HOVER_TIMEOUT_MS = 2500
+EXIT_SLIDE_MS = 210
+EXIT_COLLAPSE_MS = 150
+
+MEDIA_EXTS = (
+    ".png", ".jpg", ".jpeg", ".webp",
+    ".mp4", ".mkv", ".webm", ".mov", ".gif", ".flv", ".avi", ".ts", ".m4v",
+)
+SCREENSHOT_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".gif", ".flv", ".avi", ".ts", ".m4v")
+
+
+def set_accessible_label(widget: Gtk.Widget, label: str) -> None:
+    widget.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, label)])
+
+
+def animations_enabled() -> bool:
+    settings = Gtk.Settings.get_default()
+    if settings is None:
+        return True
+    try:
+        return bool(settings.get_property("gtk-enable-animations"))
+    except Exception:
+        return True
+
+
+def clean_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = html.unescape(cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^\s*#{1,6}\s+", "", cleaned)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = cleaned.replace("—", "-").replace("–", "-")
+    lines = [" ".join(ln.split()) for ln in cleaned.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def svg_texture(svg_str: str) -> Gdk.Texture:
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg_str.encode("utf-8"))
+    loader.close()
+    return Gdk.Texture.new_for_pixbuf(loader.get_pixbuf())
+
+
+def close_icon_svg(color: str) -> str:
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 12 12">'
+        f'<path d="M2 2L10 10M10 2L2 10" fill="none" stroke="{color}" '
+        f'stroke-width="2" stroke-linecap="square"/>'
+        f'</svg>'
+    )
+
+
+def app_header_svg(app_name: str, color: str, category: str = "") -> str:
+    low = (app_name or "").lower()
+    cat = (category or "").lower()
+    if "discord" in low or "vesktop" in low:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24">'
+            f'<defs><mask id="m"><rect width="24" height="24" fill="#ffffff"/>'
+            f'<ellipse cx="9.2" cy="12" rx="1.5" ry="1.8" fill="#000000"/>'
+            f'<ellipse cx="14.8" cy="12" rx="1.5" ry="1.8" fill="#000000"/>'
+            f'</mask></defs>'
+            f'<path d="M5.2 6.6C6.6 5.6 8.2 5 9.8 4.7L10.3 5.6C11.4 5.5 12.6 5.5 13.7 5.6L14.2 4.7'
+            f'C15.8 5 17.4 5.6 18.8 6.6C20.7 9.4 21.3 12.6 21 15.9C19.5 17 17.9 17.7 16.3 18.1'
+            f'L15.3 16.6C15.9 16.4 16.4 16.1 16.9 15.8L16.5 15.5C13.7 16.8 10.3 16.8 7.5 15.5'
+            f'L7.1 15.8C7.6 16.1 8.1 16.4 8.7 16.6L7.7 18.1C6.1 17.7 4.5 17 3 15.9'
+            f'C2.7 12.6 3.3 9.4 5.2 6.6Z" fill="{color}" mask="url(#m)"/>'
+            f'</svg>'
+        )
+    if "spotify" in low:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24">'
+            f'<defs><mask id="m"><rect width="24" height="24" fill="#ffffff"/>'
+            f'<path d="M6.2 9.3c3.8-1.1 8-.7 11.7 1.2" stroke="#000000" stroke-width="1.9" fill="none" stroke-linecap="round"/>'
+            f'<path d="M6.8 12.6c3.2-.9 6.6-.5 9.5 1.1" stroke="#000000" stroke-width="1.6" fill="none" stroke-linecap="round"/>'
+            f'<path d="M7.4 15.6c2.6-.7 5.2-.4 7.4.8" stroke="#000000" stroke-width="1.4" fill="none" stroke-linecap="round"/>'
+            f'</mask></defs>'
+            f'<circle cx="12" cy="12" r="10" fill="{color}" mask="url(#m)"/>'
+            f'</svg>'
+        )
+    if "telegram" in low:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24">'
+            f'<defs><mask id="m"><rect width="24" height="24" fill="#ffffff"/>'
+            f'<path d="M5.5 11.6L17.8 6.8C18.4 6.6 18.9 6.9 18.7 7.8L16.6 17.6C16.5 18.3 16 18.5 15.4 18.2'
+            f'L12.2 15.8L10.7 17.3C10.5 17.5 10.4 17.6 10.1 17.6L10.3 14.4L16.1 9.1'
+            f'C16.4 8.9 16 8.7 15.7 8.9L8.5 13.4L5.4 12.4C4.7 12.2 4.7 11.7 5.5 11.6Z" fill="#000000"/>'
+            f'</mask></defs>'
+            f'<circle cx="12" cy="12" r="10" fill="{color}" mask="url(#m)"/>'
+            f'</svg>'
+        )
+    if "obs" in low:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24">'
+            f'<defs><mask id="m"><rect width="24" height="24" fill="#ffffff"/>'
+            f'<g stroke="#000000" stroke-width="3.2" fill="none">'
+            f'<path d="M12 6A6 6 0 0 1 17.2 9"/>'
+            f'<path d="M12 6A6 6 0 0 1 17.2 9" transform="rotate(120 12 12)"/>'
+            f'<path d="M12 6A6 6 0 0 1 17.2 9" transform="rotate(240 12 12)"/>'
+            f'</g></mask></defs>'
+            f'<circle cx="12" cy="12" r="10" fill="{color}" mask="url(#m)"/>'
+            f'</svg>'
+        )
+    if cat.startswith("recording.") or any(
+        k in low for k in ("record", "kooha", "wf-recorder", "wl-screenrec", "vokoscreen", "kazam", "peek", "ffmpeg")
+    ):
+        dot_col = "#ff4d4d" if cat == "recording.started" else color
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24">'
+            f'<rect x="3" y="3" width="18" height="18" fill="none" stroke="{color}" stroke-width="2"/>'
+            f'<rect x="8" y="8" width="8" height="8" fill="{dot_col}"/>'
+            f'</svg>'
+        )
+    if cat.startswith("screenshot.") or "flameshot" in low or "screenshot" in low or "grim" in low:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24">'
+            f'<rect x="3" y="5" width="18" height="14" fill="none" stroke="{color}" stroke-width="2"/>'
+            f'<circle cx="12" cy="12" r="3.5" fill="{color}"/>'
+            f'</svg>'
+        )
+    if "codex" in low or "antigravity" in low:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24">'
+            f'<path d="M7 8l-4 4 4 4M17 8l4 4-4 4M14 5l-4 14" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="square"/>'
+            f'</svg>'
+        )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24">'
+        f'<path d="M6 17V9h2V6h8v3h2v8M4 17h16M10 21h4" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="square"/>'
+        f'</svg>'
+    )
+
+
+def resolve_brand_svg(app_name: str, app_icon: str) -> str:
+    low_app = (app_name or "").lower()
+    low_icon = (app_icon or "").lower()
+    if "codex" in low_app or "codex-ascii.svg" in low_icon:
+        p = DUNST_ICONS_DIR / "codex-ascii.svg"
+        if p.exists():
+            return str(p)
+    if "antigravity" in low_app or "antigravity-ascii.svg" in low_icon:
+        p = DUNST_ICONS_DIR / "antigravity-ascii.svg"
+        if p.exists():
+            return str(p)
+    return ""
+
+
+def pixbuf_from_dbus_image(img_tuple) -> GdkPixbuf.Pixbuf | None:
+    """Convert freedesktop image-data (iiibiiay) to GdkPixbuf.Pixbuf."""
+    try:
+        w, h, rowstride, has_alpha, bps, channels, raw_data = img_tuple
+        if w <= 0 or h <= 0 or bps != 8:
+            return None
+        data = bytes(raw_data)
+        gbytes = GLib.Bytes.new(data)
+        return GdkPixbuf.Pixbuf.new_from_bytes(
+            gbytes,
+            GdkPixbuf.Colorspace.RGB,
+            bool(has_alpha),
+            bps,
+            int(w),
+            int(h),
+            int(rowstride),
+        )
+    except Exception:
+        return None
+
+
+def resolve_avatar_texture(app_icon: str, hints: dict) -> Gdk.Texture | None:
+    for key in ("image-data", "image_data", "icon_data"):
+        if key in hints:
+            pb = pixbuf_from_dbus_image(hints[key])
+            if pb is not None:
+                return Gdk.Texture.new_for_pixbuf(pb)
+
+    candidates = []
+    for k in ("image-path", "image_path"):
+        if isinstance(hints.get(k), str):
+            candidates.append(hints[k])
+    if app_icon:
+        candidates.append(app_icon)
+
+    for raw in candidates:
+        p = raw[7:] if raw.startswith("file://") else raw
+        if p.startswith("/") and os.path.isfile(p) and not p.endswith("-ascii.svg"):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, 108, 108, True)
+                if pb is not None:
+                    return Gdk.Texture.new_for_pixbuf(pb)
+            except Exception:
+                pass
+    return None
+
+
+def _newest_recent_file(dirs: tuple[Path, ...], exts: tuple[str, ...], max_age_s: float = 15.0) -> str:
+    now = time.time()
+    best_path = ""
+    best_mtime = 0.0
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for entry in d.iterdir():
+                if not entry.is_file():
+                    continue
+                if not entry.name.lower().endswith(exts):
+                    continue
+                st = entry.stat()
+                if st.st_size <= 0:
+                    continue
+                if (now - st.st_mtime) <= max_age_s and st.st_mtime > best_mtime:
+                    best_mtime = st.st_mtime
+                    best_path = str(entry)
+        except OSError:
+            continue
+    return best_path
+
+
+def detect_saved_file(
+    app_name: str,
+    summary: str,
+    body: str,
+    app_icon: str,
+    hints: dict,
+    category: str,
+) -> str:
+    """Resolve a real saved screenshot or recording file path when applicable."""
+    home_str = str(Path.home())
+
+    # 1. Explicit hint from our scripts (snipping-tool, grim-screenshot, media-player-daemon)
+    hint_path = hints.get("x-file-path")
+    if isinstance(hint_path, str) and hint_path.strip():
+        cand = hint_path.strip()
+        if cand.startswith("file://"):
+            cand = cand[7:]
+        p = Path(cand).expanduser()
+        if p.is_file():
+            return str(p.resolve())
+
+    # Never attach Show in Files to clipboard-only previews
+    low_sum = (summary or "").lower()
+    low_body = (body or "").lower()
+    low_icon = (app_icon or "").lower()
+    if "not saved" in low_body or low_icon == "/tmp/flameshot-clipboard-preview.png":
+        return ""
+    if "copied" in low_sum and "saved" not in low_sum and "saved" not in low_body:
+        return ""
+
+    cat_low = (category or "").lower()
+    blob = f"{app_name} {summary} {body}".lower()
+    if cat_low == "recording.started" or "recording started" in low_sum:
+        return ""
+
+    is_shot = (
+        cat_low == "screenshot.saved"
+        or any(k in blob for k in ("screenshot", "flameshot", "grim", "spectacle"))
+    )
+    is_rec = (
+        cat_low == "recording.saved"
+        or any(k in blob for k in ("recording", "screen record", "obs", "kooha", "wf-recorder", "wl-screenrec", "gpu-screen-recorder", "simplescreenrecorder", "vokoscreen", "kazam", "peek"))
+    )
+    is_saved_word = any(k in blob for k in ("saved", "captured", "written", "exported", "finished", "complete"))
+
+    if not (cat_low in ("screenshot.saved", "recording.saved") or ((is_shot or is_rec) and is_saved_word)):
+        return ""
+
+    # 2. Check app_icon / image-path if pointing to a real file inside $HOME
+    for raw in (hints.get("image-path"), hints.get("image_path"), app_icon):
+        if isinstance(raw, str) and raw:
+            p = raw[7:] if raw.startswith("file://") else raw
+            if p.startswith(home_str + "/") and os.path.isfile(p) and p.lower().endswith(MEDIA_EXTS):
+                return str(Path(p).resolve())
+
+    # 3. Absolute path mentioned in body or summary
+    text_blob = f"{body}\n{summary}"
+    m_abs = re.search(
+        r"(/[^\s\"'<>|]+\.(?:png|jpe?g|webp|mp4|mkv|webm|mov|gif|flv|avi|ts|m4v))",
+        text_blob,
+        flags=re.IGNORECASE,
+    )
+    if m_abs:
+        p = Path(m_abs.group(1))
+        if p.is_file():
+            return str(p.resolve())
+
+    # 4. Relative home path (e.g. Pictures/Screenshots/foo.png or Videos/bar.mkv)
+    m_rel = re.search(
+        r"((?:Pictures|Videos|Desktop|Downloads)/[^\s\"'<>|]+\.(?:png|jpe?g|webp|mp4|mkv|webm|mov|gif|flv|avi|ts|m4v))",
+        text_blob,
+        flags=re.IGNORECASE,
+    )
+    if m_rel:
+        p = Path.home() / m_rel.group(1)
+        if p.is_file():
+            return str(p.resolve())
+
+    # 5. Bare filename in body/summary resolved against common media folders
+    m_name = re.search(
+        r"([\w.\-()]+\.(?:png|jpe?g|webp|mp4|mkv|webm|mov|gif|flv|avi|ts|m4v))",
+        text_blob,
+        flags=re.IGNORECASE,
+    )
+    if m_name:
+        fname = m_name.group(1)
+        for base in (
+            Path.home() / "Pictures/Screenshots",
+            Path.home() / "Videos",
+            Path.home() / "Pictures",
+            Path.home() / "Desktop",
+            Path.home() / "Downloads",
+            Path.home(),
+        ):
+            p = base / fname
+            if p.is_file():
+                return str(p.resolve())
+
+    # 6. Recent file fallback
+    if is_rec:
+        return _newest_recent_file(
+            (Path.home() / "Videos", Path.home() / "Pictures", Path.home() / "Desktop", Path.home()),
+            VIDEO_EXTS,
+        )
+    if is_shot:
+        return _newest_recent_file(
+            (Path.home() / "Pictures/Screenshots", Path.home() / "Pictures"),
+            SCREENSHOT_EXTS,
+        )
+    return ""
+
+
+def open_in_file_manager(file_path: str) -> None:
+    """Highlight the saved file in Thunar via org.freedesktop.FileManager1, with folder fallback."""
+    if not file_path:
+        return
+    p = Path(file_path).expanduser()
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+
+    if resolved.exists():
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call_sync(
+                "org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1",
+                "ShowItems",
+                GLib.Variant("(ass)", ([resolved.as_uri()], "")),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            return
+        except Exception:
+            pass
+
+    target_dir = resolved.parent if resolved.is_file() else (resolved if resolved.is_dir() else Path.home())
+    try:
+        subprocess.Popen(
+            ["thunar", str(target_dir)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def open_file_default(file_path: str) -> None:
+    if not file_path or not os.path.exists(file_path):
+        return
+    try:
+        subprocess.Popen(
+            ["xdg-open", file_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def is_mention_notification(app_name: str, summary: str, body: str, urgency: int, category: str) -> bool:
+    if urgency >= 2 or "mention" in (category or "").lower():
+        return True
+    blob = f"{summary} {body}".lower()
+    if "mentioned you" in blob or "@everyone" in blob or "@here" in blob:
+        return True
+    user = (os.environ.get("USER") or "").lower()
+    if user and f"@{user}" in blob:
+        return True
+    return False
+
+
+def focus_app_window(app_name: str) -> None:
+    low = (app_name or "").lower()
+    aliases = {
+        "discord": ("discord", "vesktop"),
+        "codex": ("codex", "kitty"),
+        "antigravity": ("agy", "antigravity", "kitty"),
+        "spotify": ("spotify",),
+        "telegram": ("telegram", "org.telegram.desktop"),
+        "firefox": ("firefox",),
+        "obs": ("com.obsproject.studio", "obs"),
+        "flameshot": ("flameshot",),
+    }
+    terms = []
+    for k, vals in aliases.items():
+        if k in low:
+            terms.extend(vals)
+    if low:
+        terms.append(low)
+    try:
+        clients = json.loads(subprocess.check_output(["hyprctl", "-j", "clients"], text=True, timeout=0.8))
+        for c in clients:
+            cls = str(c.get("class") or "").lower()
+            title = str(c.get("title") or "").lower()
+            addr = c.get("address")
+            if addr and any(t in cls or t in title for t in terms):
+                subprocess.run(
+                    ["hyprctl", "eval", f'hl.dispatch(hl.dsp.focus({{ window = "address:{addr}" }}))'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.8,
+                )
+                return
+    except Exception:
+        pass
+
+
+def is_dunst_paused() -> bool:
+    try:
+        out = subprocess.check_output(["dunstctl", "is-paused"], text=True, timeout=0.4).strip().lower()
+        return out == "true"
+    except Exception:
+        return False
+
+
+class CloseIconBtn(Gtk.Button):
+    """Crisp 20x20 square X close button that flips SVG color smoothly on hover."""
+
+    def __init__(self, is_mention: bool, on_close):
+        super().__init__()
+        self._is_mention = is_mention
+        if is_mention:
+            self._rest_tex = svg_texture(close_icon_svg("#1a1a1a"))
+            self._lit_tex = svg_texture(close_icon_svg("#f2f2f2"))
+        else:
+            self._rest_tex = svg_texture(close_icon_svg("#cfcfcf"))
+            self._lit_tex = svg_texture(close_icon_svg("#0a0a0a"))
+
+        self.set_size_request(18, 18)
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_css_classes(["notif-close-btn"])
+        self.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        self.set_tooltip_text("Close notification")
+        set_accessible_label(self, "Close notification")
+
+        self.img = Gtk.Image.new_from_paintable(self._rest_tex)
+        self.img.set_pixel_size(9)
+        self.img.set_halign(Gtk.Align.CENTER)
+        self.img.set_valign(Gtk.Align.CENTER)
+        self.set_child(self.img)
+
+        self.connect("clicked", lambda _b: on_close())
+        self.connect("state-flags-changed", self._on_state_flags)
+
+    def _on_state_flags(self, *_):
+        flags = self.get_state_flags()
+        lit = bool(flags & (Gtk.StateFlags.PRELIGHT | Gtk.StateFlags.ACTIVE))
+        self.img.set_from_paintable(self._lit_tex if lit else self._rest_tex)
+
+
+class NotifCard(Gtk.Box):
+    """Single 400px notification card with slide/fade enter & exit, hover highlight, and animated X."""
+
+    def __init__(self, app, payload: dict):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.app = app
+        self.payload = payload
+        self.nid = payload["nid"]
+        self.replaces_id = payload["replaces_id"]
+        self._timeout_id = 0
+        self._exit_timer_id = 0
+        self._hovered = False
+        self._closing = False
+        self._forced_hover = False
+        self.slot: Gtk.Revealer | None = None
+
+        is_mention = payload["is_mention"]
+        self.set_size_request(CARD_WIDTH, -1)
+        base_classes = ["notif-card", "mention"] if is_mention else ["notif-card"]
+        if animations_enabled():
+            base_classes.append("entering")
+        self.set_css_classes(base_classes)
+
+        # Track pointer across the ENTIRE card subtree (header, X, body, actions) without flicker
+        self._motion = Gtk.EventControllerMotion()
+        self._motion.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self._motion.connect("notify::contains-pointer", self._on_pointer_changed)
+        self.add_controller(self._motion)
+
+        # Header Row (locked 30px height so revealing X never shifts layout)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.set_css_classes(["notif-hdr"])
+        hdr.set_size_request(-1, 30)
+
+        icon_col = "#4a4a4a" if is_mention else "#8a8a8a"
+        hdr_img = Gtk.Image.new_from_paintable(
+            svg_texture(app_header_svg(payload["app_name"], icon_col, payload.get("category", "")))
+        )
+        hdr_img.set_pixel_size(12)
+        hdr_img.set_valign(Gtk.Align.CENTER)
+
+        disp_app = (payload["app_name"] or "SYSTEM").upper()
+        lbl_app = Gtk.Label(label=disp_app, xalign=0)
+        lbl_app.set_css_classes(["notif-hdr-app"])
+        lbl_app.set_hexpand(True)
+        lbl_app.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl_app.set_single_line_mode(True)
+
+        lbl_time = Gtk.Label(label=payload["time_str"], xalign=1)
+        lbl_time.set_css_classes(["notif-hdr-time"])
+
+        self.close_rev = Gtk.Revealer()
+        self.close_rev.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
+        self.close_rev.set_transition_duration(180 if animations_enabled() else 0)
+        self.close_rev.set_reveal_child(False)
+        self.close_rev.set_valign(Gtk.Align.CENTER)
+
+        self.close_btn = CloseIconBtn(is_mention, lambda: self.app.dismiss_card(self.nid))
+        self.close_rev.set_child(self.close_btn)
+
+        hdr.append(hdr_img)
+        hdr.append(lbl_app)
+        hdr.append(lbl_time)
+        hdr.append(self.close_rev)
+        self.append(hdr)
+
+        # Clickable Body Row (padding 12px, spacing 14px)
+        body_btn = Gtk.Button()
+        body_btn.set_css_classes(["notif-body-btn"])
+        body_btn.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        set_accessible_label(body_btn, f"{payload['app_name']}: {payload['summary']}")
+        body_btn.connect("clicked", lambda _b: self._on_body_click())
+
+        mid_click = Gtk.GestureClick()
+        mid_click.set_button(2)
+        mid_click.connect("released", lambda *_: self.app.dismiss_card(self.nid))
+        body_btn.add_controller(mid_click)
+
+        right_click = Gtk.GestureClick()
+        right_click.set_button(3)
+        right_click.connect("released", lambda *_: self.app.dismiss_card(self.nid))
+        body_btn.add_controller(right_click)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        body_btn.set_child(row)
+
+        # 56x56 square avatar / brand / initial frame
+        av_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        av_box.set_css_classes(["notif-avatar-box"])
+        av_box.set_size_request(56, 56)
+        av_box.set_hexpand(False)
+        av_box.set_vexpand(False)
+        av_box.set_halign(Gtk.Align.START)
+        av_box.set_valign(Gtk.Align.START)
+        av_box.set_overflow(Gtk.Overflow.HIDDEN)
+
+        tex = payload.get("avatar_tex")
+        brand_svg = payload.get("brand_svg")
+        if tex is not None:
+            pic = Gtk.Picture.new_for_paintable(tex)
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            pic.set_can_shrink(True)
+            pic.set_size_request(54, 54)
+            av_box.append(pic)
+        elif brand_svg:
+            b_img = Gtk.Image.new_from_file(brand_svg)
+            b_img.set_pixel_size(34)
+            b_img.set_size_request(54, 54)
+            b_img.set_halign(Gtk.Align.CENTER)
+            b_img.set_valign(Gtk.Align.CENTER)
+            av_box.append(b_img)
+        else:
+            src = (payload["summary"] or payload["app_name"] or "N").lstrip("@# ")
+            ch = next((c.upper() for c in src if c.isalnum()), "N")
+            lbl_init = Gtk.Label(label=ch)
+            lbl_init.set_css_classes(["notif-avatar-init"])
+            lbl_init.set_size_request(54, 54)
+            lbl_init.set_halign(Gtk.Align.CENTER)
+            lbl_init.set_valign(Gtk.Align.CENTER)
+            av_box.append(lbl_init)
+
+        row.append(av_box)
+
+        # Text column
+        text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        text_col.set_hexpand(True)
+        text_col.set_valign(Gtk.Align.CENTER)
+
+        lbl_sum = Gtk.Label(label=payload["summary"] or payload["app_name"], xalign=0, wrap=True)
+        lbl_sum.set_css_classes(["notif-summary"])
+        lbl_sum.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        lbl_sum.set_lines(2)
+        lbl_sum.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl_sum.set_max_width_chars(34)
+        text_col.append(lbl_sum)
+
+        if payload["body"]:
+            lbl_body = Gtk.Label(label=payload["body"], xalign=0, wrap=True)
+            lbl_body.set_css_classes(["notif-body"])
+            lbl_body.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl_body.set_lines(3)
+            lbl_body.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl_body.set_max_width_chars(36)
+            text_col.append(lbl_body)
+
+        row.append(text_col)
+        self.append(body_btn)
+
+        # Optional Action Footer (e.g. Show in Files, Decline | Accept)
+        actions = payload.get("actions") or []
+        if actions:
+            act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            act_bar.set_css_classes(["notif-actions"])
+            act_bar.set_homogeneous(True)
+            total = len(actions)
+            for idx, (act_key, act_label) in enumerate(actions):
+                btn = Gtk.Button(label=act_label)
+                classes = ["notif-act-btn"]
+                if idx == total - 1:
+                    classes.append("primary")
+                if idx > 0:
+                    classes.append("has-left-div")
+                btn.set_css_classes(classes)
+                btn.set_size_request(-1, 32)
+                btn.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+                set_accessible_label(btn, act_label)
+                btn.connect("clicked", lambda _b, k=act_key: self._on_action_click(k))
+                act_bar.append(btn)
+            self.append(act_bar)
+
+        self._arm_timeout()
+
+    def trigger_enter_animation(self) -> None:
+        if not animations_enabled():
+            self.remove_css_class("entering")
+            return
+        GLib.timeout_add(16, self._clear_entering)
+
+    def _clear_entering(self) -> bool:
+        if not self._closing:
+            self.remove_css_class("entering")
+        return False
+
+    def set_hover_visual(self, active: bool, forced: bool = False) -> None:
+        if self._closing:
+            return
+        if forced:
+            self._forced_hover = active
+        effective = bool(active or self._forced_hover)
+        self._hovered = effective
+        if effective:
+            self.add_css_class("hovered")
+            self.close_rev.set_reveal_child(True)
+            if self._timeout_id:
+                GLib.source_remove(self._timeout_id)
+                self._timeout_id = 0
+        else:
+            self.remove_css_class("hovered")
+            self.close_rev.set_reveal_child(False)
+            if not self._timeout_id and self.payload["timeout_ms"] > 0:
+                self._timeout_id = GLib.timeout_add(POST_HOVER_TIMEOUT_MS, self._on_timeout)
+
+    def _on_pointer_changed(self, ctrl, _pspec) -> None:
+        self.set_hover_visual(bool(ctrl.contains_pointer()))
+
+    def _arm_timeout(self) -> None:
+        if self._timeout_id:
+            GLib.source_remove(self._timeout_id)
+            self._timeout_id = 0
+        ms = self.payload["timeout_ms"]
+        if ms > 0 and not self._hovered:
+            self._timeout_id = GLib.timeout_add(ms, self._on_timeout)
+
+    def _on_timeout(self) -> bool:
+        self._timeout_id = 0
+        if not self._hovered and not self._closing:
+            self.app.dismiss_card(self.nid)
+        return False
+
+    def _on_body_click(self) -> None:
+        app_name = self.payload["app_name"]
+        file_path = self.payload.get("file_path") or ""
+        self.app.dismiss_card(self.nid)
+        if file_path and os.path.exists(file_path):
+            threading.Thread(target=open_file_default, args=(file_path,), daemon=True).start()
+        else:
+            threading.Thread(target=focus_app_window, args=(app_name,), daemon=True).start()
+
+    def _on_action_click(self, act_key: str) -> None:
+        app_name = self.payload["app_name"]
+        file_path = self.payload.get("file_path") or ""
+        self.app.dismiss_card(self.nid)
+        if act_key == "show-in-files" and file_path:
+            threading.Thread(target=open_in_file_manager, args=(file_path,), daemon=True).start()
+        elif act_key in ("accept", "open", "view", "reply"):
+            threading.Thread(target=focus_app_window, args=(app_name,), daemon=True).start()
+
+    def begin_exit(self, on_done) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self.cancel_timer()
+        self.set_sensitive(False)
+
+        if not animations_enabled():
+            on_done()
+            return
+
+        self.add_css_class("leaving")
+
+        def _collapse_slot() -> bool:
+            if self.slot is not None:
+                self.slot.set_reveal_child(False)
+            self._exit_timer_id = GLib.timeout_add(EXIT_COLLAPSE_MS, _finish)
+            return False
+
+        def _finish() -> bool:
+            self._exit_timer_id = 0
+            on_done()
+            return False
+
+        self._exit_timer_id = GLib.timeout_add(EXIT_SLIDE_MS, _collapse_slot)
+
+    def cancel_timer(self) -> None:
+        if self._timeout_id:
+            GLib.source_remove(self._timeout_id)
+            self._timeout_id = 0
+        if self._exit_timer_id:
+            GLib.source_remove(self._exit_timer_id)
+            self._exit_timer_id = 0
+
+
+class NotifPopupWindow(Gtk.Window):
+    """Transparent TOP+RIGHT Layer-Shell container stacking independent cards with 12px gap."""
+
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.app = app
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_default_size(CARD_WIDTH, 1)
+        self.set_css_classes(["notif-popup-win"])
+
+        Gtk4LayerShell.init_for_window(self)
+        Gtk4LayerShell.set_namespace(self, "hypr-notif-popup")
+        Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.RIGHT, True)
+        Gtk4LayerShell.set_exclusive_zone(self, -1)
+        Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.NONE)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.TOP, MARGIN_TOP)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.RIGHT, MARGIN_RIGHT)
+
+        self.stack_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.stack_box.set_size_request(CARD_WIDTH, -1)
+        self.stack_box.set_overflow(Gtk.Overflow.HIDDEN)
+        self.set_child(self.stack_box)
+
+
+class NotifPopupApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="org.cachyos.notifpopup",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.win: NotifPopupWindow | None = None
+        self.cards: list[NotifCard] = []
+        self._next_nid = 1
+        self._bus: Gio.DBusConnection | None = None
+        self._mon_bus: Gio.DBusConnection | None = None
+
+    def _build_css(self) -> str:
+        return f"""
+* {{
+    font-family: 'JetBrainsMono Nerd Font', 'JetBrains Mono', monospace;
+    border-radius: 0px;
+}}
+
+window.notif-popup-win, window.notif-popup-win.background {{
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}}
+
+.notif-slot {{
+    margin-bottom: {CARD_GAP}px;
+}}
+
+.notif-slot.last-slot {{
+    margin-bottom: 0px;
+}}
+
+.notif-card {{
+    background-color: #0e0e0e;
+    border: 1px solid #3a3a3a;
+    color: #f2f2f2;
+    opacity: 1;
+    transform: translateX(0px);
+    transition:
+        transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
+        opacity 210ms ease-out,
+        background-color 150ms ease,
+        border-color 150ms ease;
+}}
+
+.notif-card.entering {{
+    opacity: 0;
+    transform: translateX(48px);
+}}
+
+.notif-card.leaving {{
+    opacity: 0;
+    transform: translateX(54px);
+    transition:
+        transform 200ms ease-in,
+        opacity 180ms ease-in;
+}}
+
+.notif-card.hovered {{
+    background-color: #181818;
+    border-color: #767676;
+}}
+
+.notif-card.mention {{
+    background-color: #f2f2f2;
+    border: 1px solid #f2f2f2;
+    color: #0a0a0a;
+}}
+
+.notif-card.mention.hovered {{
+    background-color: #ffffff;
+    border-color: #0a0a0a;
+}}
+
+.notif-hdr {{
+    min-height: 30px;
+    padding: 0 12px;
+    border-bottom: 1px solid #2a2a2a;
+    transition: border-color 150ms ease;
+}}
+
+.notif-card.hovered .notif-hdr {{
+    border-bottom-color: #424242;
+}}
+
+.notif-card.mention .notif-hdr {{
+    border-bottom: 1px solid #cfcfcf;
+}}
+
+.notif-card.mention.hovered .notif-hdr {{
+    border-bottom-color: #a6a6a6;
+}}
+
+.notif-hdr-app,
+.notif-hdr-time {{
+    font-size: 9px;
+    font-weight: 400;
+    letter-spacing: 1.44px;
+    color: #8a8a8a;
+    transition: color 150ms ease;
+}}
+
+.notif-card.hovered .notif-hdr-app,
+.notif-card.hovered .notif-hdr-time {{
+    color: #b8b8b8;
+}}
+
+.notif-card.mention .notif-hdr-app,
+.notif-card.mention .notif-hdr-time {{
+    color: #4a4a4a;
+}}
+
+.notif-card.mention.hovered .notif-hdr-app,
+.notif-card.mention.hovered .notif-hdr-time {{
+    color: #1a1a1a;
+}}
+
+.notif-close-btn {{
+    margin: 0 0 0 6px;
+    padding: 0;
+    min-width: 18px;
+    min-height: 18px;
+    background-color: #242424;
+    border: 1px solid #4a4a4a;
+    box-shadow: none;
+    outline: none;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}}
+
+.notif-close-btn:hover {{
+    background-color: #f2f2f2;
+    border-color: #f2f2f2;
+}}
+
+.notif-card.mention .notif-close-btn {{
+    background-color: #e4e4e4;
+    border: 1px solid #9e9e9e;
+}}
+
+.notif-card.mention .notif-close-btn:hover {{
+    background-color: #0a0a0a;
+    border-color: #0a0a0a;
+}}
+
+.notif-body-btn {{
+    background: transparent;
+    border: none;
+    padding: 12px;
+    box-shadow: none;
+    outline: none;
+}}
+
+.notif-body-btn:hover {{
+    background-color: transparent;
+}}
+
+.notif-avatar-box {{
+    background-color: #1c1c1c;
+    border: 1px solid #3a3a3a;
+    transition: border-color 150ms ease;
+}}
+
+.notif-card.hovered .notif-avatar-box {{
+    border-color: #5a5a5a;
+}}
+
+.notif-card.mention .notif-avatar-box {{
+    background-color: #0a0a0a;
+    border: 1px solid #0a0a0a;
+}}
+
+.notif-avatar-init {{
+    font-size: 20px;
+    font-weight: 700;
+    color: #cfcfcf;
+}}
+
+.notif-card.mention .notif-avatar-init {{
+    color: #f2f2f2;
+}}
+
+.notif-summary {{
+    font-size: 13px;
+    font-weight: 700;
+    color: #f2f2f2;
+}}
+
+.notif-card.mention .notif-summary {{
+    color: #0a0a0a;
+}}
+
+.notif-body {{
+    font-size: 12px;
+    font-weight: 400;
+    color: #bdbdbd;
+}}
+
+.notif-card.mention .notif-body {{
+    color: #2a2a2a;
+}}
+
+.notif-actions {{
+    border-top: 1px solid #2a2a2a;
+    transition: border-color 150ms ease;
+}}
+
+.notif-card.hovered .notif-actions {{
+    border-top-color: #424242;
+}}
+
+.notif-card.mention .notif-actions {{
+    border-top: 1px solid #cfcfcf;
+}}
+
+.notif-act-btn {{
+    background-color: #0e0e0e;
+    color: #cfcfcf;
+    font-size: 11px;
+    font-weight: 400;
+    border: none;
+    padding: 0;
+    box-shadow: none;
+    outline: none;
+    transition: background-color 140ms ease, color 140ms ease;
+}}
+
+.notif-card.hovered .notif-act-btn {{
+    background-color: #181818;
+}}
+
+.notif-act-btn.has-left-div {{
+    border-left: 1px solid #2a2a2a;
+}}
+
+.notif-act-btn:hover {{
+    background-color: #262626;
+    color: #ffffff;
+}}
+
+.notif-act-btn.primary {{
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+    font-weight: 700;
+}}
+
+.notif-card.hovered .notif-act-btn.primary {{
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+}}
+
+.notif-act-btn.primary:hover {{
+    background-color: #ffffff;
+    color: #000000;
+}}
+"""
+
+    def do_activate(self):
+        provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_USER + 100,
+        )
+        provider.load_from_data(self._build_css().encode("utf-8"))
+
+        self.win = NotifPopupWindow(self)
+        self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._start_dbus_monitor()
+        self._start_socket()
+        self.hold()
+
+    def _start_dbus_monitor(self) -> None:
+        addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        if not addr:
+            return
+        try:
+            self._mon_bus = Gio.DBusConnection.new_for_address_sync(
+                addr,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None,
+                None,
+            )
+            self._mon_bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.Monitoring",
+                "BecomeMonitor",
+                GLib.Variant(
+                    "(asu)",
+                    (
+                        [
+                            "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+                            "type='method_call',interface='org.freedesktop.Notifications',member='CloseNotification'",
+                        ],
+                        0,
+                    ),
+                ),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            self._mon_bus.add_filter(self._on_monitored_message)
+        except Exception as e:
+            print(f"notif-popup-daemon: DBus monitor error: {e}", file=sys.stderr)
+
+    def _on_monitored_message(self, conn, message, incoming):
+        if not incoming:
+            return message
+        mtype = message.get_message_type()
+        iface = message.get_interface()
+        member = message.get_member()
+
+        if mtype == Gio.DBusMessageType.METHOD_CALL and iface == "org.freedesktop.Notifications":
+            if member == "Notify":
+                body_var = message.get_body()
+                if body_var is not None:
+                    args = body_var.unpack()
+                    if len(args) >= 8:
+                        app_name, replaces_id, app_icon, summary, body, raw_actions, hints, expire_timeout = args[:8]
+                        GLib.idle_add(
+                            self._handle_notify,
+                            str(app_name or ""),
+                            int(replaces_id or 0),
+                            str(app_icon or ""),
+                            str(summary or ""),
+                            str(body or ""),
+                            list(raw_actions or []),
+                            dict(hints or {}),
+                            int(expire_timeout or -1),
+                        )
+            elif member == "CloseNotification":
+                body_var = message.get_body()
+                if body_var is not None:
+                    rid = int(body_var.unpack()[0])
+                    GLib.idle_add(self.dismiss_by_replaces, rid)
+        return None
+
+    def _handle_notify(
+        self,
+        app_name: str,
+        replaces_id: int,
+        app_icon: str,
+        summary: str,
+        body: str,
+        raw_actions: list,
+        hints: dict,
+        expire_timeout: int,
+    ) -> bool:
+        urgency = int(hints.get("urgency", 1) or 1)
+        if is_dunst_paused() and urgency < 2:
+            return False
+
+        clean_app = clean_text(app_name) or "System"
+        clean_sum = clean_text(summary)
+        clean_body = clean_text(body)
+        if not clean_sum and not clean_body:
+            return False
+
+        # Avoid duplicate prefix like "Codex · Summary" in summary when header already shows CODEX
+        prefix_pat = rf"^(?:{re.escape(clean_app)}|Antigravity CLI)\s*[·:\-]\s*"
+        clean_sum = re.sub(prefix_pat, "", clean_sum, flags=re.IGNORECASE).strip()
+
+        actions = []
+        for i in range(0, len(raw_actions) - 1, 2):
+            k = str(raw_actions[i] or "").strip()
+            lbl = clean_text(str(raw_actions[i + 1] or ""))
+            if k and lbl and k != "default":
+                actions.append((k, lbl))
+
+        category = str(hints.get("category") or "")
+        saved_file = detect_saved_file(clean_app, clean_sum, clean_body, app_icon, hints, category)
+        if saved_file and not any(k == "show-in-files" for k, _ in actions):
+            actions.append(("show-in-files", "Show in Files"))
+
+        timeout_ms = DEFAULT_TIMEOUT_MS
+        if expire_timeout > 0:
+            timeout_ms = max(2000, min(15000, expire_timeout))
+        elif expire_timeout == 0 or urgency >= 2:
+            timeout_ms = 0
+        elif saved_file:
+            timeout_ms = max(timeout_ms, 7000)
+
+        is_mention = is_mention_notification(clean_app, clean_sum, clean_body, urgency, category)
+
+        payload = {
+            "nid": self._next_nid,
+            "replaces_id": replaces_id,
+            "app_name": clean_app,
+            "summary": clean_sum or clean_app,
+            "body": clean_body,
+            "time_str": datetime.now().strftime("%H:%M"),
+            "avatar_tex": resolve_avatar_texture(app_icon, hints),
+            "brand_svg": resolve_brand_svg(clean_app, app_icon),
+            "actions": actions[:3],
+            "is_mention": is_mention,
+            "timeout_ms": timeout_ms,
+            "category": category,
+            "file_path": saved_file,
+        }
+        self._next_nid += 1
+
+        if replaces_id > 0:
+            self.dismiss_by_replaces(replaces_id, immediate=True)
+        if category in ("recording.saved", "recording.stopped"):
+            for c in list(self.cards):
+                if c.payload.get("category") == "recording.started":
+                    self.dismiss_card(c.nid, immediate=True)
+
+        self.show_card(payload)
+        return False
+
+    def _sync_slot_margins(self) -> None:
+        live = [c for c in self.cards if not c._closing]
+        for idx, card in enumerate(live):
+            if card.slot is None:
+                continue
+            if idx == len(live) - 1:
+                card.slot.add_css_class("last-slot")
+            else:
+                card.slot.remove_css_class("last-slot")
+
+    def show_card(self, payload: dict) -> None:
+        if not self.win:
+            return
+        live_cards = [c for c in self.cards if not c._closing]
+        while len(live_cards) >= MAX_VISIBLE_CARDS:
+            oldest = live_cards.pop(0)
+            self._remove_card_now(oldest)
+
+        card = NotifCard(self, payload)
+        slot = Gtk.Revealer()
+        slot.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        slot.set_transition_duration(EXIT_COLLAPSE_MS if animations_enabled() else 0)
+        slot.set_reveal_child(True)
+        slot.set_css_classes(["notif-slot"])
+        slot.set_overflow(Gtk.Overflow.HIDDEN)
+        slot.set_child(card)
+        card.slot = slot
+
+        self.cards.append(card)
+        self.win.stack_box.append(slot)
+        self._sync_slot_margins()
+
+        if not self.win.get_visible():
+            self.win.set_visible(True)
+        self.win.queue_resize()
+        card.trigger_enter_animation()
+
+    def _remove_card_now(self, card: NotifCard) -> None:
+        if not self.win:
+            return
+        card.cancel_timer()
+        if card.slot is not None and card.slot.get_parent() == self.win.stack_box:
+            self.win.stack_box.remove(card.slot)
+        if card in self.cards:
+            self.cards.remove(card)
+        self._sync_slot_margins()
+        if not self.cards:
+            self.win.set_visible(False)
+        else:
+            self.win.queue_resize()
+
+    def dismiss_card(self, nid: int, immediate: bool = False) -> None:
+        if not self.win:
+            return
+        target = next((c for c in self.cards if c.nid == nid), None)
+        if target is None:
+            return
+        if immediate:
+            self._remove_card_now(target)
+            return
+        target.begin_exit(lambda c=target: self._remove_card_now(c))
+        self._sync_slot_margins()
+
+    def dismiss_by_replaces(self, replaces_id: int, immediate: bool = False) -> bool:
+        if replaces_id <= 0 or not self.win:
+            return False
+        for card in list(self.cards):
+            if card.replaces_id == replaces_id:
+                self.dismiss_card(card.nid, immediate=immediate)
+        return False
+
+    def clear_all(self) -> None:
+        if not self.win:
+            return
+        for card in list(self.cards):
+            self._remove_card_now(card)
+        self.cards.clear()
+        self.win.set_visible(False)
+
+    def _start_socket(self) -> None:
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except OSError:
+                pass
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(SOCK_PATH)
+        self._srv.listen(16)
+        self._srv.setblocking(False)
+
+        def on_readable(source, cond):
+            while True:
+                try:
+                    conn, _ = self._srv.accept()
+                except (BlockingIOError, OSError):
+                    break
+                msg = ""
+                try:
+                    conn.settimeout(0.1)
+                    msg = conn.recv(2048).decode("utf-8", errors="ignore").strip()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+                if msg in ("clear", "hide", "close-all"):
+                    self.clear_all()
+                elif msg == "demo-hover on":
+                    for c in self.cards:
+                        c.set_hover_visual(True, forced=True)
+                elif msg == "demo-hover off":
+                    for c in self.cards:
+                        c.set_hover_visual(False, forced=True)
+                elif msg == "demo-hover-first":
+                    for idx, c in enumerate(self.cards):
+                        c.set_hover_visual(idx == 0, forced=True)
+                elif msg == "demo-variants":
+                    self.clear_all()
+                    for p in (
+                        {
+                            "nid": 9001,
+                            "replaces_id": 0,
+                            "app_name": "Flameshot",
+                            "summary": "Screenshot Saved",
+                            "body": "Saved: Pictures/Screenshots/screenshot-demo.png",
+                            "time_str": "18:30",
+                            "avatar_tex": None,
+                            "brand_svg": "",
+                            "actions": [("show-in-files", "Show in Files")],
+                            "is_mention": False,
+                            "timeout_ms": 0,
+                            "category": "screenshot.saved",
+                            "file_path": str(Path.home() / "Pictures/Screenshots"),
+                        },
+                        {
+                            "nid": 9002,
+                            "replaces_id": 0,
+                            "app_name": "OBS Studio",
+                            "summary": "Recording Saved",
+                            "body": "Saved: Videos/2026-12-22_18-30-00.mkv (01:24)",
+                            "time_str": "18:30",
+                            "avatar_tex": None,
+                            "brand_svg": "",
+                            "actions": [("show-in-files", "Show in Files")],
+                            "is_mention": False,
+                            "timeout_ms": 0,
+                            "category": "recording.saved",
+                            "file_path": str(Path.home() / "Videos"),
+                        },
+                        {
+                            "nid": 9003,
+                            "replaces_id": 0,
+                            "app_name": "Discord",
+                            "summary": "Alex mentioned you",
+                            "body": "#general: check the build link, @user",
+                            "time_str": "18:29",
+                            "avatar_tex": None,
+                            "brand_svg": "",
+                            "actions": [],
+                            "is_mention": True,
+                            "timeout_ms": 0,
+                            "category": "mention",
+                            "file_path": "",
+                        },
+                    ):
+                        self.show_card(p)
+            return True
+
+        GLib.io_add_watch(self._srv.fileno(), GLib.IOCondition.IN, on_readable)
+
+
+def main() -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    app = NotifPopupApp()
+    return app.run([])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

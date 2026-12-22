@@ -553,7 +553,7 @@ hl.layer_rule({
 
 hl.layer_rule({
 	name = "tray-notif-instant",
-	match = { namespace = "^hypr-(tray-bar|tray-menu|notif-bar)$" },
+	match = { namespace = "^hypr-(tray-bar|tray-menu|notif-bar|notif-popup)$" },
 	no_anim = true,
 	blur = false,
 })

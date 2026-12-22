@@ -37,64 +37,270 @@ REC_STATE_FILE = RUNTIME_DIR / "hypr-rec-state.json"
 TRAY_SOCK_PATH = "/tmp/hypr-tray-bar.sock"
 REC_VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".gif", ".flv", ".avi", ".ts", ".m4v")
 REC_CLI_PROCS = ("wf-recorder", "wl-screenrec", "gpu-screen-reco", "gpu-screen-recorder")
+REC_GUI_PROCS = (
+    "obs",
+    "obs-studio",
+    "kooha",
+    "simplescreenrec",
+    "simplescreenrecorder",
+    "vokoscreenng",
+    "kazam",
+    "peek",
+    "green-recorder",
+    "blue-recorder",
+    "spectacle",
+    "gnome-screencast",
+)
+REC_DISPLAY_NAMES = {
+    "obs": "OBS Studio",
+    "obs-studio": "OBS Studio",
+    "kooha": "Kooha",
+    "wf-recorder": "wf-recorder",
+    "wl-screenrec": "wl-screenrec",
+    "gpu-screen-reco": "GPU Screen Recorder",
+    "gpu-screen-recorder": "GPU Screen Recorder",
+    "simplescreenrec": "SimpleScreenRecorder",
+    "simplescreenrecorder": "SimpleScreenRecorder",
+    "vokoscreenng": "vokoscreenNG",
+    "kazam": "Kazam",
+    "peek": "Peek",
+    "spectacle": "Spectacle",
+    "ffmpeg": "FFmpeg",
+}
+REC_EXCLUDED_PROCS = {
+    "firefox", "firefox-bin", "chromium", "chrome", "brave", "zen-bin", "librewolf",
+    "electron", "discord", "vesktop", "spotify", "telegram-deskto", "steam", "steamwebhelper",
+    "wine", "wineserver", "qbittorrent", "transmission-gt", "aria2c", "curl", "wget", "yt-dlp",
+    "rsync", "cp", "mv", "tar", "unzip", "7z", "thunar", "tumblerd", "ffmpegthumbnail",
+    "tracker-extract", "tracker-miner-f", "gvfsd", "kdenlive", "blender", "code", "codium",
+    "mpv", "vlc", "celluloid", "totem", "kitty", "alacritty", "foot", "zsh", "bash", "fish",
+    "git", "rclone", "syncthing",
+}
+REC_USER_DIRS = tuple(
+    str((Path.home() / d).resolve())
+    for d in ("Videos", "Pictures", "Desktop", "Downloads")
+)
 
 
-def detect_active_recording() -> tuple[bool, str, int | None]:
-    """Detect active screen recording from CLI recorders or GUI recorders writing video output."""
+def _find_writable_video_fd(pid: int, user_dirs_only: bool = False) -> str:
+    """Return the path of a video file currently held open for writing by pid, or empty string."""
+    fd_dir = f"/proc/{pid}/fd"
+    try:
+        fds = os.listdir(fd_dir)
+    except OSError:
+        return ""
+    home_str = str(Path.home().resolve())
+    for fd in fds:
+        try:
+            raw_target = os.readlink(f"{fd_dir}/{fd}")
+        except OSError:
+            continue
+        target = raw_target[:-10] if raw_target.endswith(" (deleted)") else raw_target
+        low = target.lower()
+        if not low.endswith(REC_VIDEO_EXTS):
+            continue
+        if any(s in low for s in ("/.config/", "/.cache/", "/.local/share/", "/usr/", "/var/", "/proc/", "/dev/", "/run/")):
+            continue
+        if user_dirs_only:
+            in_home_root = os.path.dirname(target) == home_str
+            in_media_dir = any(target.startswith(d + "/") for d in REC_USER_DIRS)
+            if not (in_home_root or in_media_dir):
+                continue
+        try:
+            with open(f"/proc/{pid}/fdinfo/{fd}", "r", encoding="utf-8", errors="ignore") as fi:
+                for line in fi:
+                    if line.startswith("flags:"):
+                        flags = int(line.split(":", 1)[1].strip(), 8)
+                        if (flags & 3) != 0:
+                            return target
+                        break
+        except (OSError, ValueError):
+            continue
+    return ""
+
+
+def _extract_cmdline_video_path(pid: int) -> str:
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+    except OSError:
+        return ""
+    parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+    for idx, part in enumerate(parts):
+        if part in ("-f", "-o", "--file", "--output") and idx + 1 < len(parts):
+            cand = parts[idx + 1]
+            if cand.lower().endswith(REC_VIDEO_EXTS):
+                return cand
+    for part in reversed(parts[1:]):
+        if not part.startswith("-") and part.lower().endswith(REC_VIDEO_EXTS):
+            return part
+    return ""
+
+
+def _newest_saved_video(max_age_s: float = 12.0) -> str:
+    now = time.time()
+    best_path = ""
+    best_mtime = 0.0
+    for d in (Path.home() / "Videos", Path.home() / "Pictures", Path.home() / "Desktop", Path.home()):
+        if not d.is_dir():
+            continue
+        try:
+            for entry in d.iterdir():
+                if not entry.is_file() or not entry.name.lower().endswith(REC_VIDEO_EXTS):
+                    continue
+                st = entry.stat()
+                if st.st_size > 0 and (now - st.st_mtime) <= max_age_s and st.st_mtime > best_mtime:
+                    best_mtime = st.st_mtime
+                    best_path = str(entry.resolve())
+        except OSError:
+            continue
+    return best_path
+
+
+def _format_duration_mmss(seconds: int) -> str:
+    sec = max(0, int(seconds))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def _short_home_path(path_str: str) -> str:
+    home_str = str(Path.home().resolve())
+    if path_str.startswith(home_str + "/"):
+        return path_str[len(home_str) + 1 :]
+    return os.path.basename(path_str)
+
+
+def _send_recording_started_notification(display_name: str) -> None:
+    try:
+        subprocess.Popen(
+            [
+                "notify-send",
+                "-a",
+                display_name or "Screen Recorder",
+                "-u",
+                "normal",
+                "-t",
+                "4000",
+                "-c",
+                "recording.started",
+                "Recording Started",
+                f"Screen recording active ({display_name or 'Screen Recorder'})",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def _send_recording_saved_notification(display_name: str, file_path: str, elapsed_sec: int) -> None:
+    app_label = display_name or "Screen Recorder"
+    dur = _format_duration_mmss(elapsed_sec)
+    resolved = ""
+    if file_path and os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
+        resolved = str(Path(file_path).resolve())
+    else:
+        resolved = _newest_saved_video(max_age_s=12.0)
+
+    try:
+        if resolved:
+            subprocess.Popen(
+                [
+                    "notify-send",
+                    "-a",
+                    app_label,
+                    "-u",
+                    "normal",
+                    "-t",
+                    "7000",
+                    "-c",
+                    "recording.saved",
+                    "-h",
+                    f"string:x-file-path:{resolved}",
+                    "Recording Saved",
+                    f"Saved: {_short_home_path(resolved)} ({dur})",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            subprocess.Popen(
+                [
+                    "notify-send",
+                    "-a",
+                    app_label,
+                    "-u",
+                    "normal",
+                    "-t",
+                    "4000",
+                    "-c",
+                    "recording.stopped",
+                    "Recording Stopped",
+                    f"Screen recording ended ({dur})",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except OSError:
+        pass
+
+
+def detect_active_recording() -> tuple[bool, str, str, int | None, str]:
+    """Universally detect active screen recording across CLI, GUI, and unknown recording software."""
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return False, "", None
+        return False, "", "", None, ""
+
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    generic_match: tuple[bool, str, str, int | None, str] | None = None
 
     for name in entries:
         if not name.isdigit():
             continue
         pid = int(name)
+        if pid == my_pid:
+            continue
         try:
+            st = os.stat(f"/proc/{pid}")
+            if st.st_uid != my_uid:
+                continue
             with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as f:
                 comm = f.read().strip().lower()
         except OSError:
             continue
 
         if comm in REC_CLI_PROCS:
-            return True, comm, pid
+            out_path = _find_writable_video_fd(pid, user_dirs_only=False) or _extract_cmdline_video_path(pid)
+            return True, comm, REC_DISPLAY_NAMES.get(comm, comm), pid, out_path
 
-        if comm in ("kooha", "obs", "obs-studio"):
-            app_id = "obs" if "obs" in comm else "kooha"
-            fd_dir = f"/proc/{pid}/fd"
-            try:
-                fds = os.listdir(fd_dir)
-            except OSError:
-                continue
-            for fd in fds:
-                try:
-                    target = os.readlink(f"{fd_dir}/{fd}").lower()
-                except OSError:
-                    continue
-                if not target.endswith(REC_VIDEO_EXTS):
-                    continue
-                if "/.config/" in target or "/.cache/" in target or "/usr/" in target:
-                    continue
-                try:
-                    with open(f"/proc/{pid}/fdinfo/{fd}", "r", encoding="utf-8", errors="ignore") as fi:
-                        for line in fi:
-                            if line.startswith("flags:"):
-                                flags = int(line.split(":", 1)[1].strip(), 8)
-                                if (flags & 3) != 0:
-                                    return True, app_id, pid
-                                break
-                except (OSError, ValueError):
-                    continue
+        if comm in REC_GUI_PROCS:
+            out_path = _find_writable_video_fd(pid, user_dirs_only=False)
+            if out_path:
+                app_id = "obs" if "obs" in comm else comm
+                return True, app_id, REC_DISPLAY_NAMES.get(comm, comm.title()), pid, out_path
+            continue
 
         if comm == "ffmpeg":
             try:
                 raw_cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", errors="ignore").lower()
             except OSError:
                 continue
-            if any(k in raw_cmd for k in ("x11grab", "kmsgrab", "pipewire")):
-                return True, "ffmpeg", pid
+            if any(k in raw_cmd for k in ("x11grab", "kmsgrab", "pipewire", "wlgrab", "xcbgrab", "fbdev")):
+                out_path = _find_writable_video_fd(pid, user_dirs_only=False) or _extract_cmdline_video_path(pid)
+                return True, "ffmpeg", "FFmpeg", pid, out_path
+            continue
 
-    return False, "", None
+        if generic_match is None and comm not in REC_EXCLUDED_PROCS:
+            out_path = _find_writable_video_fd(pid, user_dirs_only=True)
+            if out_path:
+                disp = REC_DISPLAY_NAMES.get(comm, comm.replace("-", " ").replace("_", " ").title())
+                generic_match = (True, comm, disp, pid, out_path)
+
+    if generic_match is not None:
+        return generic_match
+    return False, "", "", None, ""
 
 
 def stop_or_focus_recorder(app_id: str, pid: int | None) -> None:
@@ -1251,6 +1457,8 @@ class MediaPlayerApp(Gtk.Application):
         self._rec_demo_start = 0.0
         self._rec_seen_key = None
         self._rec_seen_start = 0.0
+        self._rec_display_name = ""
+        self._rec_last_file = ""
         self._last_rec_state_json = ""
 
     def _build_css(self) -> str:
@@ -1531,18 +1739,36 @@ box:focus, box:focus-visible, box:focus-within {
             self._notify_tray_rec_state(True, "obs")
             return True
 
-        active, app_id, pid = detect_active_recording()
+        active, app_id, display_name, pid, out_path = detect_active_recording()
         if active:
             key = (app_id, pid)
             if key != self._rec_seen_key:
                 self._rec_seen_key = key
                 self._rec_seen_start = time.monotonic()
+                self._rec_display_name = display_name
+                self._rec_last_file = out_path
+                _send_recording_started_notification(display_name)
+            elif out_path:
+                self._rec_last_file = out_path
             elapsed = int(max(0.0, time.monotonic() - self._rec_seen_start))
             if self.bar_window:
                 self.bar_window.set_recording_state(True, app_id, pid, elapsed)
             self._notify_tray_rec_state(True, app_id)
         else:
-            self._rec_seen_key = None
+            if self._rec_seen_key is not None:
+                saved_app = self._rec_display_name
+                saved_file = self._rec_last_file
+                elapsed = int(max(0.0, time.monotonic() - self._rec_seen_start))
+                self._rec_seen_key = None
+                self._rec_display_name = ""
+                self._rec_last_file = ""
+                GLib.timeout_add(
+                    350,
+                    lambda a=saved_app, p=saved_file, e=elapsed: (
+                        _send_recording_saved_notification(a, p, e),
+                        False,
+                    )[1],
+                )
             if self.bar_window:
                 self.bar_window.set_recording_state(False, "", None, 0)
             self._notify_tray_rec_state(False, "")

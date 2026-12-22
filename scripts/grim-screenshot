@@ -22,5 +22,5 @@ fi
 
 if [ -f "$FNAME" ]; then
 	wl-copy < "$FNAME"
-	notify-send -i "$FNAME" "Screenshot Captured" "Saved to $(basename "$FNAME") and copied to clipboard."
+	notify-send -a "Screenshot" -t 7000 -c "screenshot.saved" -h "string:x-file-path:$FNAME" -i "$FNAME" "Screenshot Saved" "Saved: Pictures/Screenshots/$(basename "$FNAME")"
 fi

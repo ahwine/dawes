@@ -148,6 +148,7 @@ enable_user_services() {
             clock-popover-daemon.service \
             control-center-daemon.service \
             notification-center-daemon.service \
+            notif-popup-daemon.service \
             power-menu-daemon.service \
             media-player-daemon.service \
             tray-bar-daemon.service \

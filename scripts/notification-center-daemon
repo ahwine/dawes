@@ -115,6 +115,7 @@ def close_other_modals() -> None:
             "/tmp/hypr-media-player.sock",
             "/tmp/hypr-clock-popover.sock",
             "/tmp/hypr-tray-bar.sock",
+            "/tmp/hypr-notif-popup.sock",
         )
         for sp in sockets:
             sock = Path(sp)

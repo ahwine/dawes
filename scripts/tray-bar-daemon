@@ -82,7 +82,7 @@ KNOWN_APPS = {
         "label": "Discord",
         "comms": ("discord", "vesktop", "webcord"),
         "classes": ("discord", "vesktop", "webcord"),
-        "launch": ["discord"],
+        "launch": [os.path.expanduser("~/.local/bin/discord")],
         "order": 20,
     },
     "obs": {

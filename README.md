@@ -8,8 +8,11 @@ Designed to work cleanly on any Linux machine (Intel, AMD, NVIDIA, desktop, or l
 
 ## Preview
 
-### Desktop & Minimalist Waybar
+### Desktop, System Tray & Recording Indicator
 ![Desktop Overview](assets/screenshots/desktop.png)
+
+### Brutalist Notification Popups (`notif-popup-daemon`: Hover `X`, `Show in Files`, Mention Variant)
+![Notification Popups](assets/screenshots/notification-popups.png)
 
 ### Control Center (`SUPER + A`) & Media Player (`SUPER + SHIFT + M`)
 | Control Center | Media Player |
@@ -34,10 +37,11 @@ Designed to work cleanly on any Linux machine (Intel, AMD, NVIDIA, desktop, or l
 ### Custom GTK4 Desktop Shell (`scripts/` + `src/modals/`)
 - **Single-active modal manager (`hypr-modal-mgr`)**: ensures at most one overlay is visible at any time (`SUPER + N` followed by `SUPER + A` closes the previous panel automatically). Instant C Unix-socket IPC triggers eliminate Python startup lag.
 - **Control Center (`SUPER + A`)**: Wi-Fi, Bluetooth, Airplane Mode, Night Light color temperature, Caffeine, Location, Power Mode, block-style Brightness & Volume sliders, and live CPU/RAM meters.
+- **Brutalist Notification Popups (`notif-popup-daemon`)**: dedicated GTK4 Layer-Shell popup renderer (`400px` cards with `12px` vertical gaps, inverted white Mention cards, and `Show in Files` action buttons for saved screenshots and screen recordings). Features smooth slide/fade enter & exit animations, distinct pointer hover styling with an animated header `X` close button, and strict hover-pause so notifications stay open until the cursor leaves.
 - **Notification Center (`SUPER + N`) & Dunst**: unified notification history panel aligned cleanly with the Control Center (`404x524`, stable sizing with DND active), supporting both keyboard and pointer navigation (`Open` / `Delete` / `DND` / `Clear All`), persistent open state until explicitly dismissed or superseded, plus `agent-turn-notify` for cross-workspace completion alerts (Codex / Antigravity).
 - **Collapsible System Tray & Animated Notification Bell (`SUPER + B`)**: GTK4 Layer-Shell `StatusNotifierWatcher` tray drawer positioned flush left of CPU with per-app status badges (red dot for Discord/Telegram unread notifications, blinking red dot for OBS/Kooha recording, white dot for Spotify/VLC playback), right-click `Open | Exit` action strip, and a synchronized top-bar notification bell whose unread counter retracts smoothly into the bell on clear.
 - **Clock & Weather Popover**: interactive monthly calendar and Open-Meteo weather popover triggered from Waybar.
-- **Media Player Panel & Screen Recording Indicator**: MPRIS controller with album art, progress bar, playback controls, and a live blinking `REC MM:SS` top-bar indicator (positioned beside the media pill when music is playing or flush right of workspaces when idle) for OBS Studio and CLI/GUI recorders.
+- **Media Player Panel & Universal Screen Recording Notifications**: MPRIS controller with album art, progress bar, playback controls, a live blinking `REC MM:SS` top-bar indicator, and universal screen-recording detection (OBS Studio, Kooha, `wf-recorder`, `wl-screenrec`, `gpu-screen-recorder`, `ffmpeg`, and any app writing a video recording) that emits `Recording Started` and `Recording Saved` (with `Show in Files`) notifications automatically.
 - **System & Display OSDs**: live on-screen indicators for Volume, Microphone Mute, Brightness, Caps Lock, Num Lock, Touchpad, and Multi-Monitor display switching (`SUPER + P`).
 - **Power Menu, Emoji Picker & Polkit Agent**: unified brutalist GTK4 dialogs matching the desktop theme.
 - **Capture & Device Utilities**: `snipping-tool`, `grim-screenshot`, `screen-recorder`, `battery-monitor`, `device-monitor`, `bt-agent-daemon`, and `wifi-portal-login`.
