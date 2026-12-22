@@ -65,13 +65,19 @@ deploy_assets() {
 
 deploy_scripts() {
     info "Installing desktop shell daemons and scripts to ~/.local/bin..."
-    mkdir -p "$HOME/.local/bin"
+    mkdir -p "$HOME/.local/bin" "$HOME/.local/share/dbus-1/services"
     cp -a "$REPO_DIR"/scripts/* "$HOME/.local/bin/"
     chmod +x "$HOME/.local/bin"/*
     ln -sf thunar "$HOME/.local/bin/Thunar"
     for lo in lobase localc lodraw loffice loimpress lomath lowriter soffice; do
         ln -sf libreoffice "$HOME/.local/bin/$lo"
     done
+    cat > "$HOME/.local/share/dbus-1/services/org.knopwob.dunst.service" <<EOF
+[D-BUS Service]
+Name=org.freedesktop.Notifications
+Exec=/usr/bin/python3 $HOME/.local/bin/notif-popup-daemon
+SystemdService=notif-popup-daemon.service
+EOF
 }
 
 build_native_components() {

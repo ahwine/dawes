@@ -27,18 +27,48 @@ AGENT_META = {
     "codex": {
         "appname": "Codex",
         "icon": str(ICONS_DIR / "codex-ascii.svg"),
-        "fallback_title": "Response Ready",
-        "error_title": "Task Error",
-        "fallback_desc": "Completed the latest turn in your workspace.",
+        "fallback_title": "Workspace Update",
+        "error_title": "Execution Error",
+        "fallback_desc": "Finished processing the latest turn in your workspace.",
     },
     "antigravity": {
         "appname": "Antigravity",
         "icon": str(ICONS_DIR / "antigravity-ascii.svg"),
-        "fallback_title": "Task Complete",
-        "error_title": "Task Error",
+        "fallback_title": "Workspace Update",
+        "error_title": "Execution Error",
         "fallback_desc": "Finished processing your latest request.",
     },
 }
+
+GENERIC_OPENERS_RE = re.compile(
+    r"^(?:"
+    r"sudah\s+beres|sudah\s+selesai|sudah\s+diperbaiki|beres|selesai|siap|baik|oke|ok|"
+    r"done|all\s+done|all\s+set|completed|finished|got\s+it|understood|sure|"
+    r"halo|hai|hello|hi"
+    r")(?:\s*[!.,:-]+|\s+$)",
+    re.IGNORECASE,
+)
+
+USER_FILLER_PREFIX_RE = re.compile(
+    r"^(?:(?:halo|hai|hello|hi|sekarang|oke|ok|nah|ya|tolong|mohon|please|can\s+you|could\s+you)\s*[,!.]*\s*)*"
+    r"(?:(?:saya\s+ingin(?:\s+kamu)?(?:\s+untuk|\s+agar)?|bantu\s+saya(?:\s+untuk|\s+pada)?|tolong(?:\s+buatkan|\s+bantu)?|i\s+want(?:\s+you)?\s+to|help\s+me(?:\s+to)?)\s+)*",
+    re.IGNORECASE,
+)
+
+GENERIC_SECTION_TITLES = frozenset({
+    "summary", "ringkasan", "changes", "perubahan", "yang diubah", "hasil",
+    "overview", "details", "detail", "catatan", "notes", "note",
+    "penyebab sebelumnya", "task complete", "response ready", "done", "selesai",
+})
+
+DANGLING_TAIL_WORDS = frozenset({
+    "&", "+", "/", "-",
+    "di", "ke", "dari", "yang", "dan", "atau", "untuk", "dengan", "pada",
+    "agar", "biar", "sehingga", "karena", "karna", "adalah", "serta", "jika",
+    "saat", "ketika", "oleh", "dalam", "sebagai", "seperti", "juga",
+    "the", "a", "an", "to", "of", "for", "in", "on", "at", "by", "with",
+    "and", "or", "as", "is", "are", "was", "were", "that", "this", "from",
+})
 
 
 def strip_markdown(text: str) -> str:
@@ -66,24 +96,93 @@ def clip_words(text: str, max_len: int, ellipsis: bool = False) -> str:
     return f"{cut}..." if ellipsis else cut
 
 
+def clip_title(text: str, max_len: int = 48) -> str:
+    text = re.sub(r"\([^)]{1,120}\)", " ", text)
+    text = re.sub(r"https?://", "", text)
+    text = re.sub(r"\s+", " ", text).strip(" \t\r\n.,:;!?-&+/")
+    if not text:
+        return ""
+    if len(text) > max_len:
+        # Prefer natural clause break before hard word cut
+        for sep in (" - ", ": ", "; ", ", "):
+            pos = text.find(sep)
+            if 14 <= pos <= max_len:
+                text = text[:pos].strip(" ,.:;-&+/")
+                break
+    if len(text) > max_len:
+        cut = text[:max_len].rsplit(" ", 1)[0].strip(" ,.:;-&+/")
+        text = cut if len(cut) >= max_len // 2 else text[:max_len].strip(" ,.:;-&+/")
+
+    words = text.split()
+    while len(words) > 2 and words[-1].lower().strip(".,:;!?-") in DANGLING_TAIL_WORDS:
+        words.pop()
+    res = " ".join(words).strip(" ,.:;-&+/")
+    if res and res[0].islower():
+        res = res[0].upper() + res[1:]
+    return res
+
+
 def first_sentence(text: str) -> str:
     cleaned = strip_markdown(text)
     if not cleaned:
         return ""
-    m = re.match(r"^(.{12,140}?[.!?])(?:\s+|$)", cleaned)
+    m = re.match(r"^(.{12,160}?[.!?])(?:\s+|$)", cleaned)
     return m.group(1).strip() if m else cleaned
 
 
-def extract_meta(agent_key: str, raw_text: str, user_input: str = "", is_error: bool = False) -> tuple[str, str]:
+def _split_sentences(text: str) -> list[str]:
+    cleaned = strip_markdown(text)
+    if not cleaned:
+        return []
+    parts = re.split(r"(?<=[.!?])\s+", cleaned)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _strip_generic_opener(text: str) -> str:
+    cur = text.strip()
+    for _ in range(2):
+        m = GENERIC_OPENERS_RE.match(cur)
+        if not m:
+            break
+        rem = cur[m.end() :].strip()
+        if not rem:
+            break
+        cur = rem
+    return cur
+
+
+def _is_generic_title(cand: str) -> bool:
+    low = cand.strip(" .,:;!?-").lower()
+    if len(low) < 4:
+        return True
+    if low in GENERIC_SECTION_TITLES:
+        return True
+    if GENERIC_OPENERS_RE.match(low) and len(low) < 22:
+        return True
+    return False
+
+
+def extract_meta(
+    agent_key: str,
+    raw_text: str,
+    user_input: str = "",
+    is_error: bool = False,
+    cwd: str = "",
+) -> tuple[str, str]:
     meta = AGENT_META[agent_key]
     if is_error:
-        desc = clip_words(strip_markdown(raw_text) or "The agent stopped due to an execution error.", 64, ellipsis=True)
+        desc = clip_words(strip_markdown(raw_text) or "The agent stopped due to an execution error.", 120, ellipsis=True)
         return meta["error_title"], desc
 
     if not raw_text or not raw_text.strip():
-        fallback = strip_markdown(user_input)
-        desc = clip_words(fallback, 60, ellipsis=True) if fallback else meta["fallback_desc"]
-        return meta["fallback_title"], desc
+        cleaned_in = strip_markdown(user_input)
+        trimmed_in = USER_FILLER_PREFIX_RE.sub("", cleaned_in).strip()
+        title = clip_title(trimmed_in or cleaned_in, 44)
+        if not title:
+            proj = Path(cwd).name if cwd else ""
+            title = f"Update in {proj}" if proj else meta["fallback_title"]
+        desc = clip_words(cleaned_in, 140, ellipsis=True) if cleaned_in else meta["fallback_desc"]
+        return title, desc
 
     # Drop fenced code blocks and antislop status headers before structural inspection.
     pre = re.sub(r"```[\s\S]*?```", "\n", raw_text)
@@ -103,42 +202,84 @@ def extract_meta(agent_key: str, raw_text: str, user_input: str = "", is_error: 
         # Case 1: Markdown heading on the first line.
         m_hdr = re.match(r"^#{1,6}\s+(.+)$", first_ln)
         if m_hdr:
-            cand = strip_markdown(m_hdr.group(1)).rstrip(".:;")
-            if 3 <= len(cand) <= 26:
+            cand = clip_title(strip_markdown(m_hdr.group(1)), 46)
+            if not _is_generic_title(cand):
                 title = cand
                 desc_source = rest_text
 
-        # Case 2: Bold lead phrase at the start of the first line (common in Codex and Antigravity).
+        # Case 2: Bold lead phrase at the start of the first line.
         if not title:
-            m_bold = re.match(r"^\*\*([^*]{3,90})\*\*[:.\s-]*(.*)$", first_ln)
+            m_bold = re.match(r"^\*\*([^*]{4,120})\*\*[:.\s-]*(.*)$", first_ln)
             if m_bold:
-                lead = strip_markdown(m_bold.group(1)).rstrip(".:;")
-                tail = (m_bold.group(2) + " " + rest_text).strip()
-                if 3 <= len(lead) <= 26 and tail:
-                    title = lead
+                cand = clip_title(strip_markdown(m_bold.group(1)), 46)
+                tail = (m_bold.group(2) + "\n" + rest_text).strip()
+                if not _is_generic_title(cand):
+                    title = cand
                     desc_source = tail
-                elif len(lead) > 26 and tail:
-                    title = meta["fallback_title"]
-                    desc_source = f"{lead}. {tail}"
 
-        # Case 3: Short standalone opening line followed by details.
-        if not title and len(lines) > 1:
+        # Case 3: Opening line ends with ':' introducing a structured list -> pull first bold list item as title.
+        if not title and first_ln.endswith(":") and len(lines) > 1:
+            for idx, sub in enumerate(lines[1:6], start=1):
+                m_item = re.match(r"^(?:[-*+]|\d+\.)\s+\*\*([^*]{4,120})\*\*[:.\s-]*(.*)$", sub)
+                if m_item:
+                    cand = clip_title(strip_markdown(m_item.group(1)), 48)
+                    if not _is_generic_title(cand):
+                        title = cand
+                        item_tail = strip_markdown(m_item.group(2))
+                        if not item_tail and idx + 1 < len(lines):
+                            item_tail = strip_markdown(lines[idx + 1])
+                        intro = strip_markdown(first_ln).rstrip(":")
+                        desc_source = item_tail or intro
+                        break
+
+        # Case 4: Short standalone opening line (not generic filler, not list intro).
+        if not title and len(lines) > 1 and not first_ln.startswith(("-", "*", "1.")) and not first_ln.endswith(":"):
             plain_first = strip_markdown(first_ln).rstrip(".:;")
-            if 4 <= len(plain_first) <= 26 and not first_ln.startswith(("-", "*", "1.")):
-                title = plain_first
+            if 5 <= len(plain_first) <= 46 and not _is_generic_title(plain_first):
+                title = clip_title(plain_first, 46)
                 desc_source = rest_text
 
-        # Case 4: Prose opening paragraph; pair the clean English status title with the opening summary sentence.
+        # Case 5: Prose opening paragraph -> extract a crisp short title from the first meaningful sentence,
+        # skipping conversational filler openers like "Sudah beres." / "Done.".
         if not title:
-            title = meta["fallback_title"]
+            full_clean = strip_markdown("\n".join(lines))
+            meaningful = _strip_generic_opener(full_clean)
+            sents = _split_sentences(meaningful)
+            if sents:
+                s0 = sents[0]
+                s0_no_lead = re.sub(r"^(?:sekarang|saat\s+ini|kini|now)\s+", "", s0, flags=re.IGNORECASE).strip()
+                cand = clip_title(s0_no_lead or s0, 44)
+                if not _is_generic_title(cand):
+                    title = cand
+                    # Prefer subsequent sentences or rest of lines as body so body adds new detail
+                    if len(sents) > 1:
+                        desc_source = " ".join(sents[1:])
+                    else:
+                        desc_source = meaningful
+
+        # Case 6: Derive from user request if reply text still yielded nothing specific.
+        if not title and user_input:
+            cleaned_in = strip_markdown(user_input)
+            trimmed_in = USER_FILLER_PREFIX_RE.sub("", cleaned_in).strip()
+            cand = clip_title(trimmed_in or cleaned_in, 44)
+            if not _is_generic_title(cand):
+                title = cand
+                desc_source = "\n".join(lines)
+
+        if not title:
+            proj = Path(cwd).name if cwd else ""
+            title = f"Update in {proj}" if proj else meta["fallback_title"]
             desc_source = "\n".join(lines)
 
     sent = first_sentence(desc_source) or first_sentence("\n".join(lines))
-    if sent.lower().rstrip(".:!") == title.lower().rstrip(".:!"):
-        sent = first_sentence("\n".join(lines[1:])) or meta["fallback_desc"]
+    if sent.lower().rstrip(".:!?") == title.lower().rstrip(".:!?"):
+        sent = first_sentence("\n".join(lines[1:])) or strip_markdown("\n".join(lines))
 
-    # Send full clean sentence (up to 140 chars); Dunst ellipsize=end adds ellipsis in toast,
-    # while Notification Center displays up to 3 full lines in history.
+    # Avoid body literally starting with the exact same short sentence if more text exists
+    cleaned_all = strip_markdown("\n".join(lines))
+    if not sent or sent.lower().rstrip(".:!?") == title.lower().rstrip(".:!?"):
+        sent = cleaned_all or meta["fallback_desc"]
+
     desc = clip_words(sent, 140, ellipsis=True) if sent else meta["fallback_desc"]
     return title, desc
 
@@ -306,7 +447,7 @@ def handle_codex(raw_json: str) -> int:
     user_in = str(inputs[-1]) if isinstance(inputs, list) and inputs else ""
     cwd = str(payload.get("cwd") or "")
 
-    title, desc = extract_meta("codex", msg, user_in)
+    title, desc = extract_meta("codex", msg, user_in, cwd=cwd)
     send_dunst_notification("codex", title, desc, cwd=cwd)
     return 0
 
@@ -395,7 +536,7 @@ def handle_antigravity_hook() -> int:
         return 0
 
     src_text = err_txt if (is_err and err_txt) else reply_txt
-    title, desc = extract_meta("antigravity", src_text, user_in, is_error=is_err)
+    title, desc = extract_meta("antigravity", src_text, user_in, is_error=is_err, cwd=cwd)
     send_dunst_notification("antigravity", title, desc, cwd=cwd)
     return 0
 

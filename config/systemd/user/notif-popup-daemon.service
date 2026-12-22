@@ -1,8 +1,9 @@
 [Unit]
 ConditionEnvironment=XDG_CURRENT_DESKTOP=Hyprland
-Description=Hyprland Brutalist Notification Popup Daemon
+Description=Hyprland Brutalist Notification Server & Popup Daemon
 PartOf=graphical-session.target
-After=graphical-session.target dunst.service
+After=graphical-session.target
+Conflicts=dunst.service
 
 [Service]
 Type=simple

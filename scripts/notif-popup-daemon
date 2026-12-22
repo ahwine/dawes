@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Brutalist Monochrome Notification Popup Daemon (GTK4 Layer-Shell + DBus Monitor)."""
+"""
+Brutalist Monochrome Notification Server & Popup Daemon (GTK4 Layer-Shell).
+
+Acts as the authoritative org.freedesktop.Notifications DBus server with full
+org.dunstproject.cmd0 compatibility for dunstctl, Notification Center, and
+Waybar/Tray status indicators. Preserves live notification IDs so clicking a
+popup or history card emits real ActionInvoked(id, action_key) signals to jump
+straight into the exact Discord channel/DM, Telegram chat, or browser tab while
+switching Hyprland to that app's workspace and window.
+"""
 
 import ctypes
 ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
@@ -25,12 +34,15 @@ gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk4LayerShell, Pango
 
 SOCK_PATH = "/tmp/hypr-notif-popup.sock"
+TRAY_SOCK_PATH = "/tmp/hypr-tray-bar.sock"
+AGENT_WINDOWS_FILE = Path("/tmp/hypr-agent-notify-windows.json")
 DUNST_ICONS_DIR = Path.home() / ".config/dunst/icons"
 CARD_WIDTH = 400
 CARD_GAP = 12
 MARGIN_TOP = 42
 MARGIN_RIGHT = 14
 MAX_VISIBLE_CARDS = 4
+MAX_HISTORY_ITEMS = 100
 DEFAULT_TIMEOUT_MS = 6000
 POST_HOVER_TIMEOUT_MS = 2500
 EXIT_SLIDE_MS = 210
@@ -42,6 +54,127 @@ MEDIA_EXTS = (
 )
 SCREENSHOT_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".gif", ".flv", ".avi", ".ts", ".m4v")
+
+NON_FOCUS_ACTION_KEYS = frozenset({
+    "decline", "dismiss", "close", "ignore", "cancel",
+    "mark-as-read", "mark_as_read", "read", "mute", "delete",
+})
+
+APP_CLASS_ALIASES = {
+    "discord": ("discord", "vesktop", "webcord", "armcord"),
+    "vesktop": ("vesktop", "discord"),
+    "telegram": ("org.telegram.desktop", "telegramdesktop", "telegram"),
+    "firefox": ("firefox", "navigator"),
+    "mozilla firefox": ("firefox", "navigator"),
+    "chromium": ("chromium", "google-chrome", "chrome"),
+    "google chrome": ("google-chrome", "chrome", "chromium"),
+    "brave": ("brave-browser", "brave"),
+    "spotify": ("spotify",),
+    "codex": ("codex", "kitty", "codium", "vscodium", "code"),
+    "antigravity": ("agy", "antigravity", "kitty", "codium", "vscodium", "code"),
+    "vscodium": ("codium", "vscodium"),
+    "code": ("code", "codium"),
+    "obs": ("com.obsproject.studio", "obs"),
+    "obs studio": ("com.obsproject.studio", "obs"),
+    "flameshot": ("flameshot", "org.flameshot.flameshot"),
+    "thunar": ("thunar",),
+    "files": ("thunar", "org.gnome.nautilus", "dolphin"),
+    "steam": ("steam",),
+    "slack": ("slack",),
+    "element": ("element",),
+    "signal": ("signal",),
+    "thunderbird": ("thunderbird", "org.mozilla.thunderbird"),
+    "whatsapp": ("whatsapp", "firefox", "chromium"),
+    "kitty": ("kitty",),
+    "vlc": ("vlc",),
+    "mpv": ("mpv",),
+}
+
+NOTIF_DBUS_XML = """
+<node>
+  <interface name="org.freedesktop.Notifications">
+    <method name="GetCapabilities">
+      <arg direction="out" type="as" name="capabilities"/>
+    </method>
+    <method name="Notify">
+      <arg direction="in" type="s" name="app_name"/>
+      <arg direction="in" type="u" name="replaces_id"/>
+      <arg direction="in" type="s" name="app_icon"/>
+      <arg direction="in" type="s" name="summary"/>
+      <arg direction="in" type="s" name="body"/>
+      <arg direction="in" type="as" name="actions"/>
+      <arg direction="in" type="a{sv}" name="hints"/>
+      <arg direction="in" type="i" name="expire_timeout"/>
+      <arg direction="out" type="u" name="id"/>
+    </method>
+    <method name="CloseNotification">
+      <arg direction="in" type="u" name="id"/>
+    </method>
+    <method name="GetServerInformation">
+      <arg direction="out" type="s" name="name"/>
+      <arg direction="out" type="s" name="vendor"/>
+      <arg direction="out" type="s" name="version"/>
+      <arg direction="out" type="s" name="spec_version"/>
+    </method>
+    <signal name="NotificationClosed">
+      <arg type="u" name="id"/>
+      <arg type="u" name="reason"/>
+    </signal>
+    <signal name="ActionInvoked">
+      <arg type="u" name="id"/>
+      <arg type="s" name="action_key"/>
+    </signal>
+    <signal name="ActivationToken">
+      <arg type="u" name="id"/>
+      <arg type="s" name="activation_token"/>
+    </signal>
+  </interface>
+  <interface name="org.dunstproject.cmd0">
+    <method name="ConfigReload">
+      <arg direction="in" type="as" name="configs"/>
+    </method>
+    <method name="ContextMenuCall"/>
+    <method name="NotificationAction">
+      <arg direction="in" type="u" name="notification_position"/>
+    </method>
+    <method name="NotificationClearHistory"/>
+    <method name="NotificationCloseAll"/>
+    <method name="NotificationCloseLast"/>
+    <method name="NotificationListHistory">
+      <arg direction="out" type="aa{sv}" name="history"/>
+    </method>
+    <method name="NotificationPopHistory">
+      <arg direction="in" type="u" name="id"/>
+    </method>
+    <method name="NotificationRemoveFromHistory">
+      <arg direction="in" type="u" name="id"/>
+    </method>
+    <method name="NotificationShow"/>
+    <method name="Ping"/>
+    <method name="RuleEnable">
+      <arg direction="in" type="s" name="name"/>
+      <arg direction="in" type="i" name="state"/>
+    </method>
+    <method name="RuleList">
+      <arg direction="out" type="aa{sv}" name="rules"/>
+    </method>
+    <property name="displayedLength" type="u" access="read"/>
+    <property name="historyLength" type="u" access="read"/>
+    <property name="waitingLength" type="u" access="read"/>
+    <property name="paused" type="b" access="readwrite"/>
+    <property name="pauseLevel" type="u" access="readwrite"/>
+    <signal name="ConfigReloaded">
+      <arg type="as" name="configs"/>
+    </signal>
+    <signal name="NotificationHistoryCleared">
+      <arg type="u" name="count"/>
+    </signal>
+    <signal name="NotificationHistoryRemoved">
+      <arg type="u" name="id"/>
+    </signal>
+  </interface>
+</node>
+"""
 
 
 def set_accessible_label(widget: Gtk.Widget, label: str) -> None:
@@ -70,6 +203,13 @@ def clean_text(text: str) -> str:
     cleaned = cleaned.replace("—", "-").replace("–", "-")
     lines = [" ".join(ln.split()) for ln in cleaned.splitlines()]
     return "\n".join(ln for ln in lines if ln).strip()
+
+
+def extract_urls(text: str) -> str:
+    if not text:
+        return ""
+    urls = re.findall(r"https?://[^\s<>\"')]+", text)
+    return "\n".join(dict.fromkeys(urls))
 
 
 def svg_texture(svg_str: str) -> Gdk.Texture:
@@ -265,7 +405,6 @@ def detect_saved_file(
     """Resolve a real saved screenshot or recording file path when applicable."""
     home_str = str(Path.home())
 
-    # 1. Explicit hint from our scripts (snipping-tool, grim-screenshot, media-player-daemon)
     hint_path = hints.get("x-file-path")
     if isinstance(hint_path, str) and hint_path.strip():
         cand = hint_path.strip()
@@ -275,7 +414,6 @@ def detect_saved_file(
         if p.is_file():
             return str(p.resolve())
 
-    # Never attach Show in Files to clipboard-only previews
     low_sum = (summary or "").lower()
     low_body = (body or "").lower()
     low_icon = (app_icon or "").lower()
@@ -295,21 +433,26 @@ def detect_saved_file(
     )
     is_rec = (
         cat_low == "recording.saved"
-        or any(k in blob for k in ("recording", "screen record", "obs", "kooha", "wf-recorder", "wl-screenrec", "gpu-screen-recorder", "simplescreenrecorder", "vokoscreen", "kazam", "peek"))
+        or any(
+            k in blob
+            for k in (
+                "recording", "screen record", "obs", "kooha", "wf-recorder",
+                "wl-screenrec", "gpu-screen-recorder", "simplescreenrecorder",
+                "vokoscreen", "kazam", "peek",
+            )
+        )
     )
     is_saved_word = any(k in blob for k in ("saved", "captured", "written", "exported", "finished", "complete"))
 
     if not (cat_low in ("screenshot.saved", "recording.saved") or ((is_shot or is_rec) and is_saved_word)):
         return ""
 
-    # 2. Check app_icon / image-path if pointing to a real file inside $HOME
     for raw in (hints.get("image-path"), hints.get("image_path"), app_icon):
         if isinstance(raw, str) and raw:
             p = raw[7:] if raw.startswith("file://") else raw
             if p.startswith(home_str + "/") and os.path.isfile(p) and p.lower().endswith(MEDIA_EXTS):
                 return str(Path(p).resolve())
 
-    # 3. Absolute path mentioned in body or summary
     text_blob = f"{body}\n{summary}"
     m_abs = re.search(
         r"(/[^\s\"'<>|]+\.(?:png|jpe?g|webp|mp4|mkv|webm|mov|gif|flv|avi|ts|m4v))",
@@ -321,7 +464,6 @@ def detect_saved_file(
         if p.is_file():
             return str(p.resolve())
 
-    # 4. Relative home path (e.g. Pictures/Screenshots/foo.png or Videos/bar.mkv)
     m_rel = re.search(
         r"((?:Pictures|Videos|Desktop|Downloads)/[^\s\"'<>|]+\.(?:png|jpe?g|webp|mp4|mkv|webm|mov|gif|flv|avi|ts|m4v))",
         text_blob,
@@ -332,7 +474,6 @@ def detect_saved_file(
         if p.is_file():
             return str(p.resolve())
 
-    # 5. Bare filename in body/summary resolved against common media folders
     m_name = re.search(
         r"([\w.\-()]+\.(?:png|jpe?g|webp|mp4|mkv|webm|mov|gif|flv|avi|ts|m4v))",
         text_blob,
@@ -352,7 +493,6 @@ def detect_saved_file(
             if p.is_file():
                 return str(p.resolve())
 
-    # 6. Recent file fallback
     if is_rec:
         return _newest_recent_file(
             (Path.home() / "Videos", Path.home() / "Pictures", Path.home() / "Desktop", Path.home()),
@@ -407,12 +547,12 @@ def open_in_file_manager(file_path: str) -> None:
         pass
 
 
-def open_file_default(file_path: str) -> None:
-    if not file_path or not os.path.exists(file_path):
+def open_file_or_url(target: str) -> None:
+    if not target:
         return
     try:
         subprocess.Popen(
-            ["xdg-open", file_path],
+            ["xdg-open", target],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -434,52 +574,169 @@ def is_mention_notification(app_name: str, summary: str, body: str, urgency: int
     return False
 
 
-def focus_app_window(app_name: str) -> None:
-    low = (app_name or "").lower()
-    aliases = {
-        "discord": ("discord", "vesktop"),
-        "codex": ("codex", "kitty"),
-        "antigravity": ("agy", "antigravity", "kitty"),
-        "spotify": ("spotify",),
-        "telegram": ("telegram", "org.telegram.desktop"),
-        "firefox": ("firefox",),
-        "obs": ("com.obsproject.studio", "obs"),
-        "flameshot": ("flameshot",),
-    }
-    terms = []
-    for k, vals in aliases.items():
-        if k in low:
-            terms.extend(vals)
-    if low:
-        terms.append(low)
-    try:
-        clients = json.loads(subprocess.check_output(["hyprctl", "-j", "clients"], text=True, timeout=0.8))
-        for c in clients:
-            cls = str(c.get("class") or "").lower()
-            title = str(c.get("title") or "").lower()
-            addr = c.get("address")
-            if addr and any(t in cls or t in title for t in terms):
-                subprocess.run(
-                    ["hyprctl", "eval", f'hl.dispatch(hl.dsp.focus({{ window = "address:{addr}" }}))'],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=0.8,
-                )
-                return
-    except Exception:
-        pass
+def _proc_ancestors(pid: int, max_depth: int = 8) -> set[int]:
+    """Return pid plus its ancestor PIDs up to (but excluding) systemd/init."""
+    chain: set[int] = set()
+    cur = int(pid or 0)
+    for _ in range(max_depth):
+        if cur <= 1 or cur in chain:
+            break
+        try:
+            comm = Path(f"/proc/{cur}/comm").read_text(errors="ignore").strip().lower()
+            if comm in ("systemd", "init", "hyprland", "dbus-broker", "dbus-daemon"):
+                break
+            chain.add(cur)
+            stat = Path(f"/proc/{cur}/stat").read_text(errors="ignore")
+            rparen = stat.rfind(")")
+            if rparen < 0:
+                break
+            fields = stat[rparen + 2 :].split()
+            ppid = int(fields[1])
+            cur = ppid
+        except Exception:
+            break
+    return chain
 
 
-def is_dunst_paused() -> bool:
+def _hypr_focus_client(client: dict) -> bool:
+    addr = str(client.get("address") or "")
+    if not addr or not re.match(r"^0x[0-9a-fA-F]+$", addr):
+        return False
+    ws = client.get("workspace") or {}
+    ws_id = int(ws.get("id", 0) or 0)
+    parts = []
+    if ws_id > 0:
+        parts.append(f"hl.dispatch(hl.dsp.focus({{ workspace = {ws_id} }}))")
+    parts.append(f'hl.dispatch(hl.dsp.exec_raw("focuswindow address:{addr}"))')
     try:
-        out = subprocess.check_output(["dunstctl", "is-paused"], text=True, timeout=0.4).strip().lower()
-        return out == "true"
+        r = subprocess.run(
+            ["hyprctl", "eval", "; ".join(parts)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+        return r.returncode == 0
     except Exception:
         return False
 
 
+def _match_agent_window(app_name: str, summary: str, clients: list[dict]) -> dict | None:
+    if not AGENT_WINDOWS_FILE.exists():
+        return None
+    try:
+        entries = json.loads(AGENT_WINDOWS_FILE.read_text())
+    except Exception:
+        return None
+    if not isinstance(entries, list):
+        return None
+    by_addr = {str(c.get("address") or ""): c for c in clients}
+    app_low = (app_name or "").lower()
+    sum_low = (summary or "").lower()
+    fallback_client = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("appname") or "").lower() != app_low:
+            continue
+        addr = str(entry.get("window_address") or entry.get("address") or "")
+        if addr not in by_addr:
+            continue
+        if fallback_client is None:
+            fallback_client = by_addr[addr]
+        if sum_low and sum_low in str(entry.get("summary") or "").lower():
+            return by_addr[addr]
+    return fallback_client
+
+
+def focus_notification_window(
+    app_name: str,
+    desktop_entry: str = "",
+    sender_pid: int = 0,
+    summary: str = "",
+    retries: int = 2,
+) -> bool:
+    """Switch Hyprland to the target app's workspace and focus its exact window."""
+    def _attempt() -> bool:
+        try:
+            clients = json.loads(subprocess.check_output(["hyprctl", "-j", "clients"], text=True, timeout=0.9))
+        except Exception:
+            return False
+        if not clients:
+            return False
+
+        # 0. Recorded agent window (Codex / Antigravity)
+        if (app_name or "").lower() in ("codex", "antigravity"):
+            ag = _match_agent_window(app_name, summary, clients)
+            if ag is not None:
+                return _hypr_focus_client(ag)
+
+        # 1. Exact sender PID or shared process tree (e.g., Electron/Discord/Firefox/Telegram/Kitty)
+        if sender_pid > 1:
+            sender_chain = _proc_ancestors(sender_pid)
+            for c in clients:
+                c_pid = int(c.get("pid") or 0)
+                if c_pid <= 1:
+                    continue
+                if c_pid == sender_pid or c_pid in sender_chain:
+                    return _hypr_focus_client(c)
+            for c in clients:
+                c_pid = int(c.get("pid") or 0)
+                if c_pid <= 1:
+                    continue
+                if sender_chain & _proc_ancestors(c_pid):
+                    return _hypr_focus_client(c)
+
+        # 2. Match desktop-entry hint against window class / initialClass
+        de = (desktop_entry or "").strip().lower()
+        if de.endswith(".desktop"):
+            de = de[:-8]
+        if de:
+            for exact in (True, False):
+                for c in clients:
+                    cls = str(c.get("class") or "").lower()
+                    icls = str(c.get("initialClass") or "").lower()
+                    if exact:
+                        if de in (cls, icls):
+                            return _hypr_focus_client(c)
+                    else:
+                        if de in cls or de in icls or (cls and cls in de):
+                            return _hypr_focus_client(c)
+
+        # 3. Match app_name + aliases
+        low = (app_name or "").strip().lower()
+        terms: list[str] = []
+        for k, vals in APP_CLASS_ALIASES.items():
+            if k in low or (low and low in k):
+                terms.extend(vals)
+        if low and low not in ("system", "notify-send"):
+            terms.append(low)
+
+        if terms:
+            for c in clients:
+                cls = str(c.get("class") or "").lower()
+                icls = str(c.get("initialClass") or "").lower()
+                if any(t == cls or t == icls for t in terms):
+                    return _hypr_focus_client(c)
+            for c in clients:
+                cls = str(c.get("class") or "").lower()
+                icls = str(c.get("initialClass") or "").lower()
+                title = str(c.get("title") or "").lower()
+                if any(t in cls or t in icls or t in title for t in terms):
+                    return _hypr_focus_client(c)
+        return False
+
+    if _attempt():
+        return True
+    # Retry briefly in case the app was minimized to tray and is restoring its window after ActionInvoked
+    for delay in (0.28, 0.45)[: max(0, retries)]:
+        time.sleep(delay)
+        if _attempt():
+            return True
+    return False
+
+
 class CloseIconBtn(Gtk.Button):
-    """Crisp 20x20 square X close button that flips SVG color smoothly on hover."""
+    """Crisp 18x18 square X close button that flips SVG color smoothly on hover."""
 
     def __init__(self, is_mention: bool, on_close):
         super().__init__()
@@ -521,7 +778,6 @@ class NotifCard(Gtk.Box):
         self.app = app
         self.payload = payload
         self.nid = payload["nid"]
-        self.replaces_id = payload["replaces_id"]
         self._timeout_id = 0
         self._exit_timer_id = 0
         self._hovered = False
@@ -733,22 +989,10 @@ class NotifCard(Gtk.Box):
         return False
 
     def _on_body_click(self) -> None:
-        app_name = self.payload["app_name"]
-        file_path = self.payload.get("file_path") or ""
-        self.app.dismiss_card(self.nid)
-        if file_path and os.path.exists(file_path):
-            threading.Thread(target=open_file_default, args=(file_path,), daemon=True).start()
-        else:
-            threading.Thread(target=focus_app_window, args=(app_name,), daemon=True).start()
+        self.app.activate_notification(self.nid, action_key=None, from_popup=True)
 
     def _on_action_click(self, act_key: str) -> None:
-        app_name = self.payload["app_name"]
-        file_path = self.payload.get("file_path") or ""
-        self.app.dismiss_card(self.nid)
-        if act_key == "show-in-files" and file_path:
-            threading.Thread(target=open_in_file_manager, args=(file_path,), daemon=True).start()
-        elif act_key in ("accept", "open", "view", "reply"):
-            threading.Thread(target=focus_app_window, args=(app_name,), daemon=True).start()
+        self.app.activate_notification(self.nid, action_key=act_key, from_popup=True)
 
     def begin_exit(self, on_done) -> None:
         if self._closing:
@@ -820,9 +1064,13 @@ class NotifPopupApp(Gtk.Application):
         )
         self.win: NotifPopupWindow | None = None
         self.cards: list[NotifCard] = []
+        self.history: list[dict] = []  # newest first
         self._next_nid = 1
+        self._paused = False
+        self._pause_level = 0
         self._bus: Gio.DBusConnection | None = None
-        self._mon_bus: Gio.DBusConnection | None = None
+        self._bus_owner_id = 0
+        self._reg_ids: list[int] = []
 
     def _build_css(self) -> str:
         return f"""
@@ -1081,79 +1329,304 @@ window.notif-popup-win, window.notif-popup-win.background {{
 
         self.win = NotifPopupWindow(self)
         self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        self._start_dbus_monitor()
+        self._register_dbus_server()
         self._start_socket()
         self.hold()
 
-    def _start_dbus_monitor(self) -> None:
-        addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
-        if not addr:
-            return
-        try:
-            self._mon_bus = Gio.DBusConnection.new_for_address_sync(
-                addr,
-                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-                None,
-                None,
+    # ── Native org.freedesktop.Notifications + org.dunstproject.cmd0 DBus Server ──
+
+    def _register_dbus_server(self) -> None:
+        node = Gio.DBusNodeInfo.new_for_xml(NOTIF_DBUS_XML)
+        for iface in node.interfaces:
+            rid = self._bus.register_object(
+                "/org/freedesktop/Notifications",
+                iface,
+                self._on_dbus_method_call,
+                self._on_dbus_get_prop,
+                self._on_dbus_set_prop,
             )
-            self._mon_bus.call_sync(
+            self._reg_ids.append(rid)
+
+        self._bus_owner_id = Gio.bus_own_name_on_connection(
+            self._bus,
+            "org.freedesktop.Notifications",
+            Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT | Gio.BusNameOwnerFlags.REPLACE,
+            lambda *_a: None,
+            lambda *_a: print("notif-popup-daemon: lost org.freedesktop.Notifications bus name", file=sys.stderr),
+        )
+
+    def _get_sender_pid(self, sender: str) -> int:
+        if not sender or not self._bus:
+            return 0
+        try:
+            res = self._bus.call_sync(
                 "org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.Monitoring",
-                "BecomeMonitor",
-                GLib.Variant(
-                    "(asu)",
-                    (
-                        [
-                            "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-                            "type='method_call',interface='org.freedesktop.Notifications',member='CloseNotification'",
-                        ],
-                        0,
-                    ),
-                ),
-                None,
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                GLib.Variant("(s)", (sender,)),
+                GLib.VariantType("(u)"),
                 Gio.DBusCallFlags.NONE,
-                1000,
+                300,
                 None,
             )
-            self._mon_bus.add_filter(self._on_monitored_message)
-        except Exception as e:
-            print(f"notif-popup-daemon: DBus monitor error: {e}", file=sys.stderr)
+            return int(res.unpack()[0])
+        except Exception:
+            return 0
 
-    def _on_monitored_message(self, conn, message, incoming):
-        if not incoming:
-            return message
-        mtype = message.get_message_type()
-        iface = message.get_interface()
-        member = message.get_member()
+    def _emit_fdn_signal(self, name: str, variant: GLib.Variant) -> None:
+        if not self._bus:
+            return
+        try:
+            self._bus.emit_signal(
+                None,
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                name,
+                variant,
+            )
+        except Exception:
+            pass
 
-        if mtype == Gio.DBusMessageType.METHOD_CALL and iface == "org.freedesktop.Notifications":
-            if member == "Notify":
-                body_var = message.get_body()
-                if body_var is not None:
-                    args = body_var.unpack()
-                    if len(args) >= 8:
-                        app_name, replaces_id, app_icon, summary, body, raw_actions, hints, expire_timeout = args[:8]
-                        GLib.idle_add(
-                            self._handle_notify,
-                            str(app_name or ""),
-                            int(replaces_id or 0),
-                            str(app_icon or ""),
-                            str(summary or ""),
-                            str(body or ""),
-                            list(raw_actions or []),
-                            dict(hints or {}),
-                            int(expire_timeout or -1),
-                        )
-            elif member == "CloseNotification":
-                body_var = message.get_body()
-                if body_var is not None:
-                    rid = int(body_var.unpack()[0])
-                    GLib.idle_add(self.dismiss_by_replaces, rid)
+    def _emit_dunst_signal(self, name: str, variant: GLib.Variant) -> None:
+        if not self._bus:
+            return
+        try:
+            self._bus.emit_signal(
+                None,
+                "/org/freedesktop/Notifications",
+                "org.dunstproject.cmd0",
+                name,
+                variant,
+            )
+        except Exception:
+            pass
+
+    def _emit_props_changed(self, changed: dict[str, GLib.Variant]) -> None:
+        if not self._bus:
+            return
+        try:
+            self._bus.emit_signal(
+                None,
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                GLib.Variant("(sa{sv}as)", ("org.dunstproject.cmd0", changed, [])),
+            )
+        except Exception:
+            pass
+        self._ping_bar_refresh()
+
+    def _ping_bar_refresh(self) -> None:
+        def _worker():
+            if os.path.exists(TRAY_SOCK_PATH):
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.08)
+                        s.connect(TRAY_SOCK_PATH)
+                        s.sendall(b"notif-refresh\n")
+                except OSError:
+                    pass
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _live_displayed_count(self) -> int:
+        return sum(1 for c in self.cards if not c._closing)
+
+    def _emit_counts_changed(self) -> None:
+        self._emit_props_changed({
+            "historyLength": GLib.Variant("u", len(self.history)),
+            "displayedLength": GLib.Variant("u", self._live_displayed_count()),
+            "waitingLength": GLib.Variant("u", 0),
+        })
+
+    def _on_dbus_get_prop(self, conn, sender, obj_path, iface_name, prop_name):
+        if iface_name == "org.dunstproject.cmd0":
+            if prop_name == "paused":
+                return GLib.Variant("b", self._paused)
+            if prop_name == "pauseLevel":
+                return GLib.Variant("u", self._pause_level)
+            if prop_name == "historyLength":
+                return GLib.Variant("u", len(self.history))
+            if prop_name == "displayedLength":
+                return GLib.Variant("u", self._live_displayed_count())
+            if prop_name == "waitingLength":
+                return GLib.Variant("u", 0)
         return None
+
+    def _on_dbus_set_prop(self, conn, sender, obj_path, iface_name, prop_name, value):
+        if iface_name == "org.dunstproject.cmd0":
+            if prop_name == "paused":
+                self._paused = bool(value.unpack())
+                self._pause_level = 100 if self._paused else 0
+                self._emit_props_changed({
+                    "paused": GLib.Variant("b", self._paused),
+                    "pauseLevel": GLib.Variant("u", self._pause_level),
+                })
+                return True
+            if prop_name == "pauseLevel":
+                lvl = max(0, min(100, int(value.unpack())))
+                self._pause_level = lvl
+                self._paused = lvl > 0
+                self._emit_props_changed({
+                    "paused": GLib.Variant("b", self._paused),
+                    "pauseLevel": GLib.Variant("u", self._pause_level),
+                })
+                return True
+        return False
+
+    def _history_entry_to_variant_dict(self, entry: dict) -> dict[str, GLib.Variant]:
+        urg_map = {0: "LOW", 1: "NORMAL", 2: "CRITICAL"}
+        summary = entry["summary"]
+        body = entry["body"]
+        appname = entry["app_name"]
+        msg_parts = [appname]
+        if summary:
+            msg_parts.append(f"<b>{html.escape(summary)}</b>")
+        if body:
+            msg_parts.append(html.escape(body))
+        return {
+            "id": GLib.Variant("i", int(entry["nid"])),
+            "appname": GLib.Variant("s", appname),
+            "summary": GLib.Variant("s", summary),
+            "body": GLib.Variant("s", body),
+            "message": GLib.Variant("s", "\n".join(msg_parts)),
+            "category": GLib.Variant("s", entry.get("category", "")),
+            "default_action_name": GLib.Variant("s", entry.get("default_action_key", "") or "default"),
+            "icon_path": GLib.Variant("s", entry.get("icon_path", "")),
+            "timestamp": GLib.Variant("x", int(entry.get("timestamp_us", 0))),
+            "timeout": GLib.Variant("x", int(entry.get("timeout_ms", 0)) * 1000),
+            "progress": GLib.Variant("i", int(entry.get("progress", -1))),
+            "urgency": GLib.Variant("s", urg_map.get(int(entry.get("urgency", 1)), "NORMAL")),
+            "stack_tag": GLib.Variant("s", entry.get("stack_tag", "")),
+            "urls": GLib.Variant("s", entry.get("urls", "")),
+        }
+
+    def _on_dbus_method_call(self, conn, sender, obj_path, iface_name, method_name, params, invocation):
+        if iface_name == "org.freedesktop.Notifications":
+            if method_name == "GetCapabilities":
+                caps = [
+                    "actions",
+                    "action-icons",
+                    "body",
+                    "body-hyperlinks",
+                    "body-markup",
+                    "icon-static",
+                    "persistence",
+                ]
+                invocation.return_value(GLib.Variant("(as)", (caps,)))
+                return
+
+            if method_name == "GetServerInformation":
+                invocation.return_value(GLib.Variant("(ssss)", ("dunst", "HyprLua", "1.12.0-hypr", "1.2")))
+                return
+
+            if method_name == "Notify":
+                args = params.unpack()
+                app_name, replaces_id, app_icon, summary, body, raw_actions, hints, expire_timeout = args[:8]
+                nid = self._handle_notify(
+                    sender=str(sender or ""),
+                    app_name=str(app_name or ""),
+                    replaces_id=int(replaces_id or 0),
+                    app_icon=str(app_icon or ""),
+                    summary=str(summary or ""),
+                    body=str(body or ""),
+                    raw_actions=list(raw_actions or []),
+                    hints=dict(hints or {}),
+                    expire_timeout=int(expire_timeout or -1),
+                )
+                invocation.return_value(GLib.Variant("(u)", (nid,)))
+                return
+
+            if method_name == "CloseNotification":
+                nid = int(params.unpack()[0])
+                self._close_notification_by_app(nid)
+                invocation.return_value(None)
+                return
+
+        if iface_name == "org.dunstproject.cmd0":
+            if method_name == "Ping":
+                invocation.return_value(None)
+                return
+            if method_name == "NotificationListHistory":
+                items = [self._history_entry_to_variant_dict(e) for e in self.history]
+                invocation.return_value(GLib.Variant("(aa{sv})", (items,)))
+                return
+            if method_name == "NotificationClearHistory":
+                count = len(self.history)
+                old_ids = [e["nid"] for e in self.history]
+                self.history.clear()
+                for oid in old_ids:
+                    self._emit_fdn_signal("NotificationClosed", GLib.Variant("(uu)", (oid, 2)))
+                self._emit_dunst_signal("NotificationHistoryCleared", GLib.Variant("(u)", (count,)))
+                self._emit_counts_changed()
+                invocation.return_value(None)
+                return
+            if method_name == "NotificationRemoveFromHistory":
+                nid = int(params.unpack()[0])
+                self._remove_from_history(nid, emit_closed=True)
+                invocation.return_value(None)
+                return
+            if method_name == "NotificationCloseAll":
+                self.clear_all()
+                invocation.return_value(None)
+                return
+            if method_name == "NotificationCloseLast":
+                if self.cards:
+                    self.dismiss_card(self.cards[-1].nid)
+                invocation.return_value(None)
+                return
+            if method_name == "NotificationAction":
+                pos = int(params.unpack()[0])
+                live = [c for c in self.cards if not c._closing]
+                if 0 <= pos < len(live):
+                    self.activate_notification(live[pos].nid, action_key=None, from_popup=True)
+                invocation.return_value(None)
+                return
+            if method_name in ("NotificationPopHistory", "NotificationShow"):
+                if self.history:
+                    target_id = int(params.unpack()[0]) if method_name == "NotificationPopHistory" else 0
+                    entry = next((e for e in self.history if e["nid"] == target_id), self.history[0])
+                    self.show_card(entry)
+                invocation.return_value(None)
+                return
+            if method_name in ("ConfigReload", "ContextMenuCall", "RuleEnable"):
+                invocation.return_value(None)
+                return
+            if method_name == "RuleList":
+                invocation.return_value(GLib.Variant("(aa{sv})", ([],)))
+                return
+
+        invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", f"Unknown method: {method_name}")
+
+    def _find_history_entry(self, nid: int) -> dict | None:
+        for e in self.history:
+            if e["nid"] == nid:
+                return e
+        return None
+
+    def _remove_from_history(self, nid: int, emit_closed: bool = True) -> bool:
+        removed = False
+        for idx, e in enumerate(self.history):
+            if e["nid"] == nid:
+                self.history.pop(idx)
+                removed = True
+                break
+        if removed:
+            if emit_closed:
+                self._emit_fdn_signal("NotificationClosed", GLib.Variant("(uu)", (nid, 2)))
+            self._emit_dunst_signal("NotificationHistoryRemoved", GLib.Variant("(u)", (nid,)))
+            self._emit_counts_changed()
+        return removed
+
+    def _close_notification_by_app(self, nid: int) -> None:
+        self.dismiss_card(nid)
+        removed = self._remove_from_history(nid, emit_closed=False)
+        if removed:
+            self._emit_fdn_signal("NotificationClosed", GLib.Variant("(uu)", (nid, 3)))
 
     def _handle_notify(
         self,
+        sender: str,
         app_name: str,
         replaces_id: int,
         app_icon: str,
@@ -1162,29 +1635,43 @@ window.notif-popup-win, window.notif-popup-win.background {{
         raw_actions: list,
         hints: dict,
         expire_timeout: int,
-    ) -> bool:
+    ) -> int:
         urgency = int(hints.get("urgency", 1) or 1)
-        if is_dunst_paused() and urgency < 2:
-            return False
-
         clean_app = clean_text(app_name) or "System"
         clean_sum = clean_text(summary)
         clean_body = clean_text(body)
-        if not clean_sum and not clean_body:
-            return False
 
         # Avoid duplicate prefix like "Codex · Summary" in summary when header already shows CODEX
         prefix_pat = rf"^(?:{re.escape(clean_app)}|Antigravity CLI)\s*[·:\-]\s*"
         clean_sum = re.sub(prefix_pat, "", clean_sum, flags=re.IGNORECASE).strip()
 
-        actions = []
+        stack_tag = str(
+            hints.get("x-dunst-stack-tag")
+            or hints.get("synchronous")
+            or hints.get("x-canonical-private-synchronous")
+            or ""
+        ).strip()
+        transient = bool(hints.get("transient", False))
+        desktop_entry = str(hints.get("desktop-entry") or "").strip()
+        category = str(hints.get("category") or "").strip()
+        progress = int(hints.get("value", -1)) if "value" in hints else -1
+
+        # Parse real DBus actions: preserve default action key separately from visible footer buttons
+        default_action_key = ""
+        real_action_keys: set[str] = set()
+        actions: list[tuple[str, str]] = []
         for i in range(0, len(raw_actions) - 1, 2):
             k = str(raw_actions[i] or "").strip()
             lbl = clean_text(str(raw_actions[i + 1] or ""))
-            if k and lbl and k != "default":
+            if not k:
+                continue
+            real_action_keys.add(k)
+            if k == "default":
+                default_action_key = "default"
+                continue
+            if lbl:
                 actions.append((k, lbl))
 
-        category = str(hints.get("category") or "")
         saved_file = detect_saved_file(clean_app, clean_sum, clean_body, app_icon, hints, category)
         if saved_file and not any(k == "show-in-files" for k, _ in actions):
             actions.append(("show-in-files", "Show in Files"))
@@ -1197,34 +1684,154 @@ window.notif-popup-win, window.notif-popup-win.background {{
         elif saved_file:
             timeout_ms = max(timeout_ms, 7000)
 
-        is_mention = is_mention_notification(clean_app, clean_sum, clean_body, urgency, category)
-
-        payload = {
-            "nid": self._next_nid,
-            "replaces_id": replaces_id,
-            "app_name": clean_app,
-            "summary": clean_sum or clean_app,
-            "body": clean_body,
-            "time_str": datetime.now().strftime("%H:%M"),
-            "avatar_tex": resolve_avatar_texture(app_icon, hints),
-            "brand_svg": resolve_brand_svg(clean_app, app_icon),
-            "actions": actions[:3],
-            "is_mention": is_mention,
-            "timeout_ms": timeout_ms,
-            "category": category,
-            "file_path": saved_file,
-        }
-        self._next_nid += 1
-
+        # Resolve replacement ID (explicit replaces_id or matching stack_tag)
+        nid = 0
         if replaces_id > 0:
-            self.dismiss_by_replaces(replaces_id, immediate=True)
+            nid = replaces_id
+            self.dismiss_card(nid, immediate=True)
+            self.history = [e for e in self.history if e["nid"] != nid]
+        elif stack_tag:
+            for e in list(self.history):
+                if e.get("stack_tag") == stack_tag:
+                    nid = e["nid"]
+                    self.dismiss_card(nid, immediate=True)
+                    self.history.remove(e)
+                    break
+
+        if nid <= 0:
+            nid = self._next_nid
+            self._next_nid += 1
+        elif nid >= self._next_nid:
+            self._next_nid = nid + 1
+
         if category in ("recording.saved", "recording.stopped"):
             for c in list(self.cards):
                 if c.payload.get("category") == "recording.started":
                     self.dismiss_card(c.nid, immediate=True)
 
-        self.show_card(payload)
-        return False
+        icon_path = ""
+        for raw_ic in (hints.get("image-path"), hints.get("image_path"), app_icon):
+            if isinstance(raw_ic, str) and raw_ic:
+                p = raw_ic[7:] if raw_ic.startswith("file://") else raw_ic
+                if p.startswith("/") and os.path.isfile(p):
+                    icon_path = p
+                    break
+
+        sender_pid = self._get_sender_pid(sender)
+        is_mention = is_mention_notification(clean_app, clean_sum, clean_body, urgency, category)
+
+        payload = {
+            "nid": nid,
+            "sender": sender,
+            "sender_pid": sender_pid,
+            "desktop_entry": desktop_entry,
+            "app_name": clean_app,
+            "summary": clean_sum or clean_app,
+            "body": clean_body,
+            "time_str": datetime.now().strftime("%H:%M"),
+            "timestamp_us": int(time.monotonic() * 1_000_000),
+            "avatar_tex": resolve_avatar_texture(app_icon, hints),
+            "brand_svg": resolve_brand_svg(clean_app, app_icon),
+            "icon_path": icon_path,
+            "actions": actions[:3],
+            "real_action_keys": real_action_keys,
+            "default_action_key": default_action_key,
+            "is_mention": is_mention,
+            "timeout_ms": timeout_ms,
+            "urgency": urgency,
+            "category": category,
+            "stack_tag": stack_tag,
+            "progress": progress,
+            "urls": extract_urls(f"{summary} {body}"),
+            "file_path": saved_file,
+        }
+
+        if not clean_sum and not clean_body:
+            return nid
+
+        if not transient:
+            self.history.insert(0, payload)
+            while len(self.history) > MAX_HISTORY_ITEMS:
+                dropped = self.history.pop()
+                self._emit_fdn_signal("NotificationClosed", GLib.Variant("(uu)", (dropped["nid"], 1)))
+            self._emit_counts_changed()
+
+        if not self._paused or urgency >= 2:
+            self.show_card(payload)
+
+        return nid
+
+    def activate_notification(self, nid: int, action_key: str | None = None, from_popup: bool = True) -> bool:
+        """Invoke real DBus ActionInvoked(id, key) so apps jump straight to the exact chat/tab, plus focus window."""
+        card = next((c for c in self.cards if c.nid == nid), None)
+        entry = self._find_history_entry(nid) or (card.payload if card is not None else None)
+        if entry is None:
+            return False
+
+        if from_popup and card is not None:
+            self.dismiss_card(nid)
+
+        file_path = entry.get("file_path") or ""
+        app_name = entry.get("app_name") or ""
+        desktop_entry = entry.get("desktop_entry") or ""
+        sender_pid = int(entry.get("sender_pid") or 0)
+        summary = entry.get("summary") or ""
+        real_keys: set[str] = entry.get("real_action_keys") or set()
+        default_key = entry.get("default_action_key") or ""
+        urls = entry.get("urls") or ""
+
+        # Explicit "Show in Files" button
+        if action_key == "show-in-files" and file_path:
+            self._remove_from_history(nid, emit_closed=True)
+            threading.Thread(target=open_in_file_manager, args=(file_path,), daemon=True).start()
+            return True
+
+        # Determine which real DBus action (if any) to invoke on the sending application
+        chosen_dbus_key = ""
+        if action_key and action_key in real_keys:
+            chosen_dbus_key = action_key
+        elif action_key is None and default_key:
+            chosen_dbus_key = default_key
+
+        if chosen_dbus_key:
+            # 1. Emit real ActionInvoked so Discord/Telegram/Firefox/Chromium/Slack navigates to the exact chat/tab
+            self._emit_fdn_signal("ActionInvoked", GLib.Variant("(us)", (int(nid), chosen_dbus_key)))
+
+            # 2. Remove from history cleanly & emit NotificationClosed slightly after so app processes ActionInvoked first
+            self._remove_from_history(nid, emit_closed=False)
+            GLib.timeout_add(
+                180,
+                lambda n=int(nid): (
+                    self._emit_fdn_signal("NotificationClosed", GLib.Variant("(uu)", (n, 2))),
+                    False,
+                )[1],
+            )
+
+            # 3. Switch Hyprland workspace & focus the app's window (unless user clicked Decline/Dismiss/Mark as Read)
+            if chosen_dbus_key.lower() not in NON_FOCUS_ACTION_KEYS:
+                def _focus_worker():
+                    time.sleep(0.04)
+                    focus_notification_window(app_name, desktop_entry, sender_pid, summary, retries=2)
+                threading.Thread(target=_focus_worker, daemon=True).start()
+            return True
+
+        # Non-DBus-action fallbacks (only run here when triggered from popup; Notification Center has its own rich target resolver)
+        if not from_popup:
+            return False
+
+        self._remove_from_history(nid, emit_closed=True)
+        if file_path and os.path.exists(file_path):
+            threading.Thread(target=open_file_or_url, args=(file_path,), daemon=True).start()
+        elif urls:
+            first_url = urls.splitlines()[0].strip()
+            threading.Thread(target=open_file_or_url, args=(first_url,), daemon=True).start()
+        elif action_key is None or action_key.lower() not in NON_FOCUS_ACTION_KEYS:
+            threading.Thread(
+                target=focus_notification_window,
+                args=(app_name, desktop_entry, sender_pid, summary, 1),
+                daemon=True,
+            ).start()
+        return True
 
     def _sync_slot_margins(self) -> None:
         live = [c for c in self.cards if not c._closing]
@@ -1262,6 +1869,7 @@ window.notif-popup-win, window.notif-popup-win.background {{
             self.win.set_visible(True)
         self.win.queue_resize()
         card.trigger_enter_animation()
+        self._emit_counts_changed()
 
     def _remove_card_now(self, card: NotifCard) -> None:
         if not self.win:
@@ -1276,6 +1884,7 @@ window.notif-popup-win, window.notif-popup-win.background {{
             self.win.set_visible(False)
         else:
             self.win.queue_resize()
+        self._emit_counts_changed()
 
     def dismiss_card(self, nid: int, immediate: bool = False) -> None:
         if not self.win:
@@ -1289,14 +1898,6 @@ window.notif-popup-win, window.notif-popup-win.background {{
         target.begin_exit(lambda c=target: self._remove_card_now(c))
         self._sync_slot_margins()
 
-    def dismiss_by_replaces(self, replaces_id: int, immediate: bool = False) -> bool:
-        if replaces_id <= 0 or not self.win:
-            return False
-        for card in list(self.cards):
-            if card.replaces_id == replaces_id:
-                self.dismiss_card(card.nid, immediate=immediate)
-        return False
-
     def clear_all(self) -> None:
         if not self.win:
             return
@@ -1304,6 +1905,7 @@ window.notif-popup-win, window.notif-popup-win.background {{
             self._remove_card_now(card)
         self.cards.clear()
         self.win.set_visible(False)
+        self._emit_counts_changed()
 
     def _start_socket(self) -> None:
         if os.path.exists(SOCK_PATH):
@@ -1323,9 +1925,20 @@ window.notif-popup-win, window.notif-popup-win.background {{
                 except (BlockingIOError, OSError):
                     break
                 msg = ""
+                reply = b""
                 try:
                     conn.settimeout(0.1)
                     msg = conn.recv(2048).decode("utf-8", errors="ignore").strip()
+                    if msg.startswith("invoke "):
+                        parts = msg.split()
+                        try:
+                            nid = int(parts[1])
+                            akey = parts[2] if len(parts) > 2 else None
+                            ok = self.activate_notification(nid, action_key=akey, from_popup=False)
+                            reply = b"invoked\n" if ok else b"none\n"
+                        except Exception:
+                            reply = b"none\n"
+                        conn.sendall(reply)
                 except Exception:
                     pass
                 finally:
@@ -1350,7 +1963,6 @@ window.notif-popup-win, window.notif-popup-win.background {{
                     for p in (
                         {
                             "nid": 9001,
-                            "replaces_id": 0,
                             "app_name": "Flameshot",
                             "summary": "Screenshot Saved",
                             "body": "Saved: Pictures/Screenshots/screenshot-demo.png",
@@ -1358,6 +1970,8 @@ window.notif-popup-win, window.notif-popup-win.background {{
                             "avatar_tex": None,
                             "brand_svg": "",
                             "actions": [("show-in-files", "Show in Files")],
+                            "real_action_keys": set(),
+                            "default_action_key": "",
                             "is_mention": False,
                             "timeout_ms": 0,
                             "category": "screenshot.saved",
@@ -1365,7 +1979,6 @@ window.notif-popup-win, window.notif-popup-win.background {{
                         },
                         {
                             "nid": 9002,
-                            "replaces_id": 0,
                             "app_name": "OBS Studio",
                             "summary": "Recording Saved",
                             "body": "Saved: Videos/2026-12-22_18-30-00.mkv (01:24)",
@@ -1373,6 +1986,8 @@ window.notif-popup-win, window.notif-popup-win.background {{
                             "avatar_tex": None,
                             "brand_svg": "",
                             "actions": [("show-in-files", "Show in Files")],
+                            "real_action_keys": set(),
+                            "default_action_key": "",
                             "is_mention": False,
                             "timeout_ms": 0,
                             "category": "recording.saved",
@@ -1380,7 +1995,6 @@ window.notif-popup-win, window.notif-popup-win.background {{
                         },
                         {
                             "nid": 9003,
-                            "replaces_id": 0,
                             "app_name": "Discord",
                             "summary": "Alex mentioned you",
                             "body": "#general: check the build link, @user",
@@ -1388,6 +2002,8 @@ window.notif-popup-win, window.notif-popup-win.background {{
                             "avatar_tex": None,
                             "brand_svg": "",
                             "actions": [],
+                            "real_action_keys": set(),
+                            "default_action_key": "",
                             "is_mention": True,
                             "timeout_ms": 0,
                             "category": "mention",

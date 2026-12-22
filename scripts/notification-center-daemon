@@ -822,11 +822,25 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
 
     def on_card_clicked(self, item: dict) -> None:
         nid = item.get("id")
+        invoked_native = False
         if nid:
-            run_cmd(["dunstctl", "history-rm", str(nid)])
+            sock = Path("/tmp/hypr-notif-popup.sock")
+            if sock.exists():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.25)
+                        s.connect(str(sock))
+                        s.sendall(f"invoke {nid}\n".encode("utf-8"))
+                        resp = s.recv(64).decode("utf-8", errors="ignore").strip()
+                        invoked_native = resp == "invoked"
+                except Exception:
+                    invoked_native = False
+            if not invoked_native:
+                run_cmd(["dunstctl", "history-rm", str(nid)])
         self._notify_bar_refresh()
         self.hide_panel()
-        threading.Thread(target=execute_notification_target, args=(item,), daemon=True).start()
+        if not invoked_native:
+            threading.Thread(target=execute_notification_target, args=(item,), daemon=True).start()
 
     def refresh_ui(self, preserve_index: bool = True) -> None:
         paused = get_dunst_paused()
