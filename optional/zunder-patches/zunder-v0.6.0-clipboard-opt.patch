@@ -27,7 +27,7 @@ index 3ec8033..76a966f 100644
  when each entry shows up (in `clipboard-times.json`); entries from before it ran go under Older.
 diff --git a/packaging/arch/PKGBUILD.local b/packaging/arch/PKGBUILD.local
 new file mode 100644
-index 0000000..72724b2
+index 0000000..86a6280
 --- /dev/null
 +++ b/packaging/arch/PKGBUILD.local
 @@ -0,0 +1,40 @@
@@ -35,7 +35,7 @@ index 0000000..72724b2
 +# Invoke through tools/build-local-package.sh; no extra launcher or service.
 +pkgname=zunder
 +pkgver=0.6.0
-+pkgrel=7
++pkgrel=8
 +pkgdesc='Terminal-styled launcher and ALT+TAB switcher with clipboard multi-file drag'
 +arch=('x86_64' 'aarch64')
 +url='https://github.com/elyesghazel/zunder'
@@ -370,6 +370,211 @@ index 86d2130..4b4b7cf 100644
  // Linux keeps its history in cliphist; the tests run everywhere
  #[cfg(any(not(target_os = "linux"), test))]
  #[cfg_attr(target_os = "linux", allow(dead_code))]
+diff --git a/src/providers/apps.rs b/src/providers/apps.rs
+index 8bbe272..20ccfb3 100644
+--- a/src/providers/apps.rs
++++ b/src/providers/apps.rs
+@@ -1,6 +1,7 @@
+ //! Desktop applications from the XDG data dirs.
+ 
+ use std::collections::HashSet;
++use std::path::Path;
+ 
+ use crate::engine::{Ctx, Provider};
+ use crate::item::{Action, Item};
+@@ -137,24 +138,106 @@ impl Provider for Apps {
+                 })
+                 .collect();
+         }
++        let query = cx.query.trim();
++        if query.is_empty() {
++            return Vec::new();
++        }
++        let q_lower = query.to_lowercase();
+         self.apps
+             .iter()
+             .filter_map(|a| {
+-                let best = [
+-                    cx.score(&a.name).map(|s| s * 2),
+-                    cx.score(&a.generic),
+-                    cx.score(&a.keywords),
+-                    cx.score(a.exec.split_whitespace().next().unwrap_or_default()),
+-                ]
+-                .into_iter()
+-                .flatten()
+-                .max()?;
+-                Some(self.item(a, best + cx.history.boost(&format!("app:{}", a.id))))
++                let launches = cx.history.count(&format!("app:{}", a.id));
++                let score = score_app(a, &q_lower, launches, |text| cx.score(text))?;
++                Some(self.item(a, score))
+             })
+             .collect()
+     }
+ }
+ 
++/// Strictly monotonic launch-frequency bonus (0..~710) so every launch count up to 300
++/// is uniquely ordered and any launched app (>= 1) beats unlaunched apps (0..9 exactness).
++fn frequency_bonus(launches: u32, exactness: i64) -> i64 {
++    if launches == 0 {
++        exactness.clamp(0, 9)
++    } else if launches <= 300 {
++        10 + i64::from(launches) * 2
++    } else {
++        610 + i64::from((launches - 300) / 5).min(100)
++    }
++}
++
++fn split_words(text: &str) -> impl Iterator<Item = &str> {
++    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
++}
++
++fn exec_basename(exec: &str) -> String {
++    let first = exec.split_whitespace().next().unwrap_or_default().trim_matches('"');
++    Path::new(first)
++        .file_name()
++        .map(|s| s.to_string_lossy().to_lowercase())
++        .unwrap_or_default()
++}
++
++/// Tiered app ranking: direct name matches always beat metadata/keyword hits,
++/// and launch frequency orders apps within the same match tier.
++fn score_app(app: &App, q_lower: &str, launches: u32, fuzzy: impl Fn(&str) -> Option<i64>) -> Option<i64> {
++    let name_l = app.name.to_lowercase();
++    let exactness = ((q_lower.chars().count() * 9) / name_l.chars().count().max(1)) as i64;
++    let freq = frequency_bonus(launches, exactness);
++
++    // Tier 6: exact name match
++    if name_l == q_lower {
++        return Some(8_000 + freq);
++    }
++    // Tier 5: name starts with query (e.g. "disc" -> "Discord")
++    if name_l.starts_with(q_lower) {
++        return Some(6_500 + freq);
++    }
++    // Tier 4: any word in the app name starts with query (e.g. "studio" -> "OBS Studio")
++    if split_words(&name_l).any(|w| w.starts_with(q_lower)) {
++        return Some(5_000 + freq);
++    }
++    // Tier 3: contiguous substring inside app name (e.g. "codium" -> "VSCodium")
++    if name_l.contains(q_lower) {
++        return Some(3_500 + freq);
++    }
++
++    // Tier 2: binary basename, individual keyword prefix, or generic-name word prefix
++    let bin = exec_basename(&app.exec);
++    let generic_l = app.generic.to_lowercase();
++    let kw_prefix = app
++        .keywords
++        .split(';')
++        .map(|k| k.trim().to_lowercase())
++        .filter(|k| !k.is_empty())
++        .any(|k| k.starts_with(q_lower));
++    if bin.starts_with(q_lower) || kw_prefix || split_words(&generic_l).any(|w| w.starts_with(q_lower)) {
++        return Some(2_000 + freq);
++    }
++
++    // Tier 1: contiguous substring inside an individual keyword, binary name, or generic name
++    // (never fuzzy-matched across ';' boundaries, so "vscodium;vscode" never matches "disc")
++    let kw_contains = app
++        .keywords
++        .split(';')
++        .map(|k| k.trim().to_lowercase())
++        .filter(|k| !k.is_empty())
++        .any(|k| k.contains(q_lower));
++    if kw_contains || bin.contains(q_lower) || generic_l.contains(q_lower) {
++        return Some(800 + (freq / 2));
++    }
++
++    // Tier 0: typo/abbreviation fuzzy match on app name only (e.g. "frfx" -> "Firefox")
++    if q_lower.chars().count() >= 2
++        && let Some(raw) = fuzzy(&app.name)
++        && raw > 0
++    {
++        return Some(40 + (raw / 2).clamp(0, 90) + (freq / 6).min(60));
++    }
++
++    None
++}
++
+ /// Installed apps from the platform, one entry per name, sorted. Cached: rescanned only when one
+ /// of the app folders changed, or every 10 minutes for changes deeper down.
+ pub fn scan_all() -> Vec<App> {
+@@ -208,3 +291,75 @@ fn scan_fresh() -> Vec<App> {
+     apps.sort_by_key(|a| a.name.to_lowercase());
+     apps
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use fuzzy_matcher::FuzzyMatcher;
++    use fuzzy_matcher::skim::SkimMatcherV2;
++
++    fn app(id: &str, name: &str, generic: &str, keywords: &str, exec: &str) -> App {
++        App {
++            id: id.into(),
++            name: name.into(),
++            generic: generic.into(),
++            keywords: keywords.into(),
++            exec: exec.into(),
++            ..Default::default()
++        }
++    }
++
++    fn rank(apps: &[(App, u32)], query: &str) -> Vec<String> {
++        let matcher = SkimMatcherV2::default().ignore_case();
++        let q = query.trim().to_lowercase();
++        let mut hits: Vec<(i64, String)> = apps
++            .iter()
++            .filter_map(|(a, launches)| {
++                let score = score_app(a, &q, *launches, |t| matcher.fuzzy_match(t, query))?;
++                Some((score, a.name.clone()))
++            })
++            .collect();
++        hits.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
++        hits.into_iter().map(|(_, n)| n).collect()
++    }
++
++    #[test]
++    fn discord_beats_vscodium_for_disc_regardless_of_launch_count() {
++        let apps = vec![
++            (app("vscodium.desktop", "VSCodium", "Text Editor", "vscodium;codium;vscode;", "/usr/bin/codium %F"), 64),
++            (app("discord.desktop", "Discord", "Internet Messenger", "", "/home/user/.local/bin/discord"), 5),
++        ];
++        assert_eq!(rank(&apps, "disc"), vec!["Discord"]);
++        assert_eq!(rank(&apps, "dis"), vec!["Discord"]);
++    }
++
++    #[test]
++    fn frequency_orders_same_tier_name_prefix_matches() {
++        let apps = vec![
++            (app("shotcut.desktop", "Shotcut", "Video Editor", "", "shotcut"), 1),
++            (app("sober.desktop", "Sober", "Roblox", "", "sober"), 124),
++            (app("spotify.desktop", "Spotify", "Music Player", "", "spotify"), 128),
++            (app("steam.desktop", "Steam", "Gaming", "", "steam"), 0),
++        ];
++        assert_eq!(rank(&apps, "s"), vec!["Spotify", "Sober", "Shotcut", "Steam"]);
++    }
++
++    #[test]
++    fn vscodium_matches_vsc_codium_and_code() {
++        let apps = vec![
++            (app("vscodium-wayland.desktop", "VSCodium - Wayland", "Text Editor", "vscodium;codium;vscode;", "/usr/bin/codium"), 1),
++            (app("vscodium.desktop", "VSCodium", "Text Editor", "vscodium;codium;vscode;", "/usr/bin/codium"), 64),
++        ];
++        assert_eq!(rank(&apps, "vsc"), vec!["VSCodium", "VSCodium - Wayland"]);
++        assert_eq!(rank(&apps, "code"), vec!["VSCodium", "VSCodium - Wayland"]);
++    }
++
++    #[test]
++    fn exec_directory_path_does_not_cause_false_matches() {
++        let apps = vec![
++            (app("discord.desktop", "Discord", "Internet Messenger", "", "/usr/bin/discord"), 5),
++        ];
++        assert!(rank(&apps, "usr").is_empty());
++        assert!(rank(&apps, "bin").is_empty());
++    }
++}
 diff --git a/src/providers/clipboard.rs b/src/providers/clipboard.rs
 index d8ee2eb..874c7d2 100644
 --- a/src/providers/clipboard.rs
