@@ -33,6 +33,7 @@ AGENT_WINDOWS_FILE = Path("/tmp/hypr-agent-notify-windows.json")
 APP_CLASS_ALIASES = {
     "codex": ["codex", "kitty", "codium", "vscodium", "code"],
     "antigravity": ["agy", "antigravity", "kitty", "codium", "vscodium", "code"],
+    "opencode": ["opencode", "kitty", "codium", "vscodium", "code"],
     "vscodium": ["codium", "vscodium"],
     "code": ["code", "codium"],
     "firefox": ["firefox", "navigator"],
@@ -65,6 +66,7 @@ APP_LAUNCH_CMDS = {
     "vscodium": ["codium"],
     "codex": ["kitty", "--title", "codex", "-e", os.path.expanduser("~/.local/bin/codex")],
     "antigravity": ["kitty", "--title", "agy", "-e", os.path.expanduser("~/.local/bin/agy")],
+    "opencode": ["kitty", "--title", "opencode", "-e", os.path.expanduser("~/.opencode/bin/opencode")],
 }
 
 
@@ -175,11 +177,14 @@ def resolve_brand_svg(appname: str, icon_path: str) -> str:
     low_icon = icon_path.lower().strip()
     codex_svg = DUNST_ICONS_DIR / "codex-ascii.svg"
     agy_svg = DUNST_ICONS_DIR / "antigravity-ascii.svg"
+    oc_svg = DUNST_ICONS_DIR / "opencode-ascii.svg"
 
     if "codex" in low_app or "codex-ascii.svg" in low_icon:
         return str(codex_svg) if codex_svg.exists() else ""
     if "antigravity" in low_app or "antigravity-ascii.svg" in low_icon:
         return str(agy_svg) if agy_svg.exists() else ""
+    if "opencode" in low_app or "opencode-ascii.svg" in low_icon:
+        return str(oc_svg) if oc_svg.exists() else ""
     return ""
 
 
@@ -209,7 +214,7 @@ def choose_notif_icon(appname: str, summary: str, body: str, category: str) -> s
         return "󰤨"
     if any(k in blob for k in ("update", "cachy-update", "pacman", "paru", "upgrade")):
         return "󰚰"
-    if any(k in blob for k in ("codex", "antigravity", "vscodium", "codium", "vscode", "code")):
+    if any(k in blob for k in ("codex", "antigravity", "opencode", "vscodium", "codium", "vscode", "code")):
         return "󰨞"
     if any(k in blob for k in ("firefox", "chromium", "chrome", "brave", "browser")):
         return "󰈹"
@@ -234,7 +239,7 @@ def extract_target_info(item: dict) -> dict:
     icon_path = item.get("icon_path", "").strip()
     blob = f"{appname} {summary} {body}".lower()
 
-    if appname in ("Codex", "Antigravity"):
+    if appname in ("Codex", "Antigravity", "OpenCode"):
         return {"type": "agent", "target": appname, "label": f"Open {appname}"}
 
     url_match = re.search(r"(https?://[^\s<>\"')]+)", f"{urls} {body} {summary}")
@@ -329,10 +334,15 @@ def _focus_matching_window(appname: str, summary: str = "") -> bool:
     if not clients:
         return False
 
-    if appname in ("Codex", "Antigravity"):
+    if appname in ("Codex", "Antigravity", "OpenCode"):
         if _focus_recorded_agent_window(appname, summary, clients):
             return True
-        keywords = ("codex",) if appname == "Codex" else ("agy", "antigravity")
+        if appname == "Codex":
+            keywords = ("codex",)
+        elif appname == "OpenCode":
+            keywords = ("opencode",)
+        else:
+            keywords = ("agy", "antigravity")
         for c in clients:
             title = str(c.get("title") or "").lower()
             addr = str(c.get("address") or "")
@@ -453,6 +463,8 @@ def fetch_notifications() -> tuple[list[dict], str]:
             appname = "Antigravity"
         elif "codex" in raw_app.lower() or "codex-ascii.svg" in icon_path.lower():
             appname = "Codex"
+        elif "opencode" in raw_app.lower() or "opencode-ascii.svg" in icon_path.lower():
+            appname = "OpenCode"
         else:
             appname = raw_app
 
@@ -929,7 +941,7 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
             sub_msg = (
                 "Do Not Disturb is active. New alerts will be saved silently here."
                 if paused
-                else "Incoming alerts from apps, Codex, and Antigravity appear here."
+                else "Incoming alerts from apps, Codex, Antigravity, and OpenCode appear here."
             )
             lbl_sub = Gtk.Label(label=sub_msg, xalign=0.5, wrap=True)
             lbl_sub.set_wrap_mode(Pango.WrapMode.WORD_CHAR)

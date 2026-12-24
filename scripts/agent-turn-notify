@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Unconditional Dunst turn-completion notifier for Codex and Antigravity.
+Unconditional Dunst turn-completion notifier for Codex, Antigravity, and OpenCode.
 
 Fires across all Hyprland workspaces regardless of window or terminal focus,
 extracting a clean single-line meta title and meta description from the
@@ -13,12 +13,14 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 ICONS_DIR = Path.home() / ".config/dunst/icons"
+OPENCODE_DB = Path.home() / ".local/share/opencode/opencode.db"
 STATE_FILE = Path("/tmp/hypr-agent-notify-state.json")
 WINDOWS_FILE = Path("/tmp/hypr-agent-notify-windows.json")
 STAMP_FILE = Path("/tmp/hypr-agent-notify.stamp")
@@ -34,6 +36,13 @@ AGENT_META = {
     "antigravity": {
         "appname": "Antigravity",
         "icon": str(ICONS_DIR / "antigravity-ascii.svg"),
+        "fallback_title": "Workspace Update",
+        "error_title": "Execution Error",
+        "fallback_desc": "Finished processing your latest request.",
+    },
+    "opencode": {
+        "appname": "OpenCode",
+        "icon": str(ICONS_DIR / "opencode-ascii.svg"),
         "fallback_title": "Workspace Update",
         "error_title": "Execution Error",
         "fallback_desc": "Finished processing your latest request.",
@@ -59,6 +68,7 @@ GENERIC_SECTION_TITLES = frozenset({
     "summary", "ringkasan", "changes", "perubahan", "yang diubah", "hasil",
     "overview", "details", "detail", "catatan", "notes", "note",
     "penyebab sebelumnya", "task complete", "response ready", "done", "selesai",
+    "greeting", "new session", "session done",
 })
 
 DANGLING_TAIL_WORDS = frozenset({
@@ -168,6 +178,7 @@ def extract_meta(
     user_input: str = "",
     is_error: bool = False,
     cwd: str = "",
+    session_title: str = "",
 ) -> tuple[str, str]:
     meta = AGENT_META[agent_key]
     if is_error:
@@ -177,7 +188,10 @@ def extract_meta(
     if not raw_text or not raw_text.strip():
         cleaned_in = strip_markdown(user_input)
         trimmed_in = USER_FILLER_PREFIX_RE.sub("", cleaned_in).strip()
-        title = clip_title(trimmed_in or cleaned_in, 44)
+        cand_sess = clip_title(strip_markdown(session_title), 46) if session_title else ""
+        if _is_generic_title(cand_sess):
+            cand_sess = ""
+        title = clip_title(trimmed_in or cleaned_in, 44) or cand_sess
         if not title:
             proj = Path(cwd).name if cwd else ""
             title = f"Update in {proj}" if proj else meta["fallback_title"]
@@ -199,13 +213,25 @@ def extract_meta(
         first_ln = lines[0]
         rest_text = "\n".join(lines[1:])
 
+        # Case 0: Explicit "Title: ..." line near the top of the response.
+        for idx, sub in enumerate(lines[:3]):
+            m_explicit = re.match(r"^title\s*:\s*(.+)$", sub, flags=re.IGNORECASE)
+            if m_explicit:
+                cand = clip_title(strip_markdown(m_explicit.group(1)), 46)
+                if not _is_generic_title(cand):
+                    title = cand
+                    other_lines = [ln for i, ln in enumerate(lines) if i != idx]
+                    desc_source = "\n".join(other_lines)
+                    break
+
         # Case 1: Markdown heading on the first line.
-        m_hdr = re.match(r"^#{1,6}\s+(.+)$", first_ln)
-        if m_hdr:
-            cand = clip_title(strip_markdown(m_hdr.group(1)), 46)
-            if not _is_generic_title(cand):
-                title = cand
-                desc_source = rest_text
+        if not title:
+            m_hdr = re.match(r"^#{1,6}\s+(.+)$", first_ln)
+            if m_hdr:
+                cand = clip_title(strip_markdown(m_hdr.group(1)), 46)
+                if not _is_generic_title(cand):
+                    title = cand
+                    desc_source = rest_text
 
         # Case 2: Bold lead phrase at the start of the first line.
         if not title:
@@ -262,6 +288,12 @@ def extract_meta(
             cleaned_in = strip_markdown(user_input)
             trimmed_in = USER_FILLER_PREFIX_RE.sub("", cleaned_in).strip()
             cand = clip_title(trimmed_in or cleaned_in, 44)
+            if not _is_generic_title(cand):
+                title = cand
+                desc_source = "\n".join(lines)
+
+        if not title and session_title:
+            cand = clip_title(strip_markdown(session_title), 46)
             if not _is_generic_title(cand):
                 title = cand
                 desc_source = "\n".join(lines)
@@ -329,6 +361,36 @@ def _ancestor_pids(start_pid: int) -> list[int]:
     return pids
 
 
+def _find_opencode_tui_window(by_pid: dict[int, dict]) -> str:
+    """Locate the terminal window hosting the live OpenCode TUI client."""
+    proc_root = Path("/proc")
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+            if not parts:
+                continue
+            exe = os.path.basename(parts[0]).lower()
+            if exe != "opencode":
+                continue
+            if "serve" in parts[1:] or "--service" in parts[1:]:
+                continue
+            for anc in _ancestor_pids(pid):
+                if anc in by_pid:
+                    return str(by_pid[anc]["address"])
+    except OSError:
+        pass
+    return ""
+
+
 def find_owning_window(agent_key: str, cwd: str = "") -> str:
     clients = _hypr_clients()
     if not clients:
@@ -339,10 +401,20 @@ def find_owning_window(agent_key: str, cwd: str = "") -> str:
         if anc in by_pid:
             return str(by_pid[anc]["address"])
 
-    # Fallback when invoked from a background daemon (e.g. codex app-server):
+    if agent_key == "opencode":
+        tui_addr = _find_opencode_tui_window(by_pid)
+        if tui_addr:
+            return tui_addr
+
+    # Fallback when invoked from a background daemon (e.g. codex app-server / opencode service):
     # match terminal or IDE window title/class associated with the agent or project directory.
     proj_name = Path(cwd).name.lower() if cwd else ""
-    keywords = ("codex",) if agent_key == "codex" else ("agy", "antigravity")
+    if agent_key == "codex":
+        keywords = ("codex",)
+    elif agent_key == "opencode":
+        keywords = ("opencode",)
+    else:
+        keywords = ("agy", "antigravity")
     best_addr = ""
     for c in clients:
         addr = str(c.get("address") or "")
@@ -541,16 +613,132 @@ def handle_antigravity_hook() -> int:
     return 0
 
 
+def _read_latest_opencode_turn(session_id: str) -> tuple[bool, str, str, str, str, str]:
+    """Return (is_subagent, session_title, directory, msg_id, assistant_text, user_text)."""
+    if not session_id or not OPENCODE_DB.exists():
+        return False, "", "", "", "", ""
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True, timeout=1.5)
+        cur = conn.cursor()
+
+        row = cur.execute(
+            "SELECT parent_id, title, directory FROM session_v2 WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if not row:
+            return False, "", "", "", "", ""
+        parent_id = str(row[0] or "").strip()
+        if parent_id:
+            return True, "", "", "", "", ""
+        sess_title = str(row[1] or "").strip()
+        directory = str(row[2] or "").strip()
+
+        msg_row = cur.execute(
+            "SELECT id FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        msg_id = str(msg_row[0]) if msg_row else ""
+
+        assistant_chunks: list[str] = []
+        if msg_id:
+            for (pdata,) in cur.execute(
+                "SELECT data FROM session_part WHERE message_id = ? AND type = 'text' ORDER BY ordinal ASC",
+                (msg_id,),
+            ).fetchall():
+                try:
+                    obj = json.loads(pdata)
+                    txt = str(obj.get("text") or "").strip()
+                    if txt:
+                        assistant_chunks.append(txt)
+                except Exception:
+                    pass
+
+        user_text = ""
+        u_row = cur.execute(
+            "SELECT data FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if u_row:
+            try:
+                uobj = json.loads(u_row[0])
+                user_text = str(uobj.get("text") or "").strip()
+            except Exception:
+                pass
+
+        return False, sess_title, directory, msg_id, "\n\n".join(assistant_chunks), user_text
+    except Exception:
+        return False, "", "", "", "", ""
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def handle_opencode(raw_json: str) -> int:
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return 0
+
+    session_id = str(payload.get("sessionID") or payload.get("session_id") or "").strip()
+    if not session_id:
+        return 0
+    is_err = bool(payload.get("isError") or payload.get("type") == "session.execution.failed")
+    err_msg = str(payload.get("errorMessage") or payload.get("error") or "").strip()
+    event_id = str(payload.get("eventId") or "").strip()
+    cwd = str(payload.get("cwd") or "").strip()
+
+    # Wait briefly for WAL flush if the DB hasn't recorded the final assistant text yet.
+    is_sub, sess_title, db_dir, msg_id, reply_txt, user_in = _read_latest_opencode_turn(session_id)
+    if is_sub:
+        return 0
+    if not reply_txt and not is_err:
+        time.sleep(0.12)
+        is_sub, sess_title, db_dir, msg_id, reply_txt, user_in = _read_latest_opencode_turn(session_id)
+        if is_sub:
+            return 0
+
+    if not cwd and db_dir:
+        cwd = db_dir
+
+    dedup_token = msg_id or event_id
+    if dedup_token and should_dedup(f"opencode:{session_id}:{dedup_token}:{'err' if is_err else 'ok'}"):
+        return 0
+
+    src_text = err_msg if (is_err and err_msg) else reply_txt
+    title, desc = extract_meta(
+        "opencode",
+        src_text,
+        user_in,
+        is_error=is_err,
+        cwd=cwd,
+        session_title=sess_title,
+    )
+    send_dunst_notification("opencode", title, desc, cwd=cwd)
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         return 0
     mode = sys.argv[1].lower().strip()
     if mode == "codex" and len(sys.argv) >= 3:
         return handle_codex(sys.argv[-1])
+    if mode == "opencode" and len(sys.argv) >= 3:
+        return handle_opencode(sys.argv[-1])
     if mode == "antigravity-hook":
         return handle_antigravity_hook()
     if mode == "send" and len(sys.argv) >= 4:
-        agent = "codex" if "codex" in sys.argv[2].lower() else "antigravity"
+        low_arg = sys.argv[2].lower()
+        if "codex" in low_arg:
+            agent = "codex"
+        elif "opencode" in low_arg:
+            agent = "opencode"
+        else:
+            agent = "antigravity"
         raw_msg = " ".join(sys.argv[3:])
         title, desc = extract_meta(agent, raw_msg)
         send_dunst_notification(agent, title, desc, cwd=os.getcwd())
@@ -567,6 +755,12 @@ def main() -> int:
             "**Notification Center Redesign.** Pointer hover selection and Open/Delete actions are now synced with keyboard controls.",
         )
         send_dunst_notification("antigravity", t2, d2, cwd=os.getcwd())
+        time.sleep(0.15)
+        t3, d3 = extract_meta(
+            "opencode",
+            "**OpenCode Notification Hook.** Session completions now render with the OpenCode ASCII mark, concise title, and reply preview.",
+        )
+        send_dunst_notification("opencode", t3, d3, cwd=os.getcwd())
         return 0
     return 0
 

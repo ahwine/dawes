@@ -1,0 +1,9 @@
+{
+  "name": "opencode-notify",
+  "version": "1.0.0",
+  "description": "Desktop turn-completion notifications with summary, body, and OpenCode ASCII logo via agent-turn-notify.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

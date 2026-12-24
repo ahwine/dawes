@@ -72,6 +72,7 @@ APP_CLASS_ALIASES = {
     "spotify": ("spotify",),
     "codex": ("codex", "kitty", "codium", "vscodium", "code"),
     "antigravity": ("agy", "antigravity", "kitty", "codium", "vscodium", "code"),
+    "opencode": ("opencode", "kitty", "codium", "vscodium", "code"),
     "vscodium": ("codium", "vscodium"),
     "code": ("code", "codium"),
     "obs": ("com.obsproject.studio", "obs"),
@@ -296,7 +297,7 @@ def app_header_svg(app_name: str, color: str, category: str = "") -> str:
             f'<circle cx="12" cy="12" r="3.5" fill="{color}"/>'
             f'</svg>'
         )
-    if "codex" in low or "antigravity" in low:
+    if "codex" in low or "antigravity" in low or "opencode" in low:
         return (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24">'
             f'<path d="M7 8l-4 4 4 4M17 8l4 4-4 4M14 5l-4 14" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="square"/>'
@@ -318,6 +319,10 @@ def resolve_brand_svg(app_name: str, app_icon: str) -> str:
             return str(p)
     if "antigravity" in low_app or "antigravity-ascii.svg" in low_icon:
         p = DUNST_ICONS_DIR / "antigravity-ascii.svg"
+        if p.exists():
+            return str(p)
+    if "opencode" in low_app or "opencode-ascii.svg" in low_icon:
+        p = DUNST_ICONS_DIR / "opencode-ascii.svg"
         if p.exists():
             return str(p)
     return ""
@@ -657,8 +662,8 @@ def focus_notification_window(
         if not clients:
             return False
 
-        # 0. Recorded agent window (Codex / Antigravity)
-        if (app_name or "").lower() in ("codex", "antigravity"):
+        # 0. Recorded agent window (Codex / Antigravity / OpenCode)
+        if (app_name or "").lower() in ("codex", "antigravity", "opencode"):
             ag = _match_agent_window(app_name, summary, clients)
             if ag is not None:
                 return _hypr_focus_client(ag)
@@ -1634,6 +1639,14 @@ window.notif-popup-win, window.notif-popup-win.background {{
         clean_app = clean_text(app_name) or "System"
         clean_sum = clean_text(summary)
         clean_body = clean_text(body)
+
+        # Suppress redundant generic Kitty "Session done" OSC 99 alert when opencode-notify plugin is installed
+        if (
+            clean_app.lower() == "kitty"
+            and clean_body.lower() == "session done"
+            and (Path.home() / ".config/opencode/plugins/opencode-notify/src/index.ts").exists()
+        ):
+            return self._next_nid
 
         # Avoid duplicate prefix like "Codex · Summary" in summary when header already shows CODEX
         prefix_pat = rf"^(?:{re.escape(clean_app)}|Antigravity CLI)\s*[·:\-]\s*"
