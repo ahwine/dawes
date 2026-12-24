@@ -83,7 +83,8 @@ dotfiles/
     ├── hypr-powerd/              # Standalone Intel + NVIDIA Optimus power/UV daemon (opt-in)
     ├── gpu-profiles/             # Per-GPU HyprLua env snippets for modules/local.lua
     ├── gamepad-bridge/           # Twin USB -> virtual Xbox 360 gamepad bridge (opt-in)
-    └── zunder-patches/           # Zunder v0.6.0 clipboard search optimization patch
+    ├── zunder-patches/           # Zunder v0.6.0 clipboard search optimization patch
+    └── flameshot-patches/        # Flameshot v15.0.0 copy-after-save patch + build script
 ```
 
 ---
@@ -164,6 +165,7 @@ Every hardware-specific component is kept completely out of the default universa
 - **[GPU Profiles](optional/gpu-profiles/README.md)**: Ready-made `local.lua` templates for Intel+NVIDIA hybrid, NVIDIA-only, AMD, and Intel GPUs.
 - **[Gamepad Bridge](optional/gamepad-bridge/README.md)**: Virtual Xbox 360 bridge for generic Twin USB (`0810:*`) controllers.
 - **[Zunder v0.6.0 Patch](optional/zunder-patches/README.md)**: Clipboard search caching, pinned clipboard history, tiered app search ranking, and update-check removal patch for Zunder `v0.6.0`.
+- **[Flameshot v15.0.0 Patch](optional/flameshot-patches/README.md)**: `copyAfterSave` patch so Ctrl+S saves the screenshot and also copies it to the clipboard (silently via `wl-copy`, no extra copy notification), while Ctrl+C stays copy-only.
 - **[OpenCode Notification Plugin](optional/opencode-notify/README.md)**: Local OpenCode (`v2.6+`) plugin forwarding turn completions to `agent-turn-notify` with the OpenCode ASCII logo, concise title, reply preview, and click-to-focus support.
 
 ---

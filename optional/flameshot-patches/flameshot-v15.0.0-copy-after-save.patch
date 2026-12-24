@@ -1,0 +1,221 @@
+diff --git a/flameshot.example.ini b/flameshot.example.ini
+index de34b38..edbb54b 100644
+--- a/flameshot.example.ini
++++ b/flameshot.example.ini
+@@ -103,6 +103,9 @@
+ ;; Copy path to image after save (bool)
+ ;copyPathAfterSave=false
+ ;
++;; Copy image to clipboard after save (bool)
++;copyAfterSave=false
++;
+ ;; On successful upload, close the dialog and copy URL to clipboard (bool)
+ ;copyAndCloseAfterUpload=true
+ ;
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5da23a2..5e8b81c 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -7,8 +7,9 @@ find_package(
+         Widgets
+         Network
+         Svg
+-        LinguistTools
+ )
++# LinguistTools (lrelease) is only needed to compile bundled translations.
++find_package(Qt${QT_VERSION_MAJOR}LinguistTools QUIET)
+ 
+ if (UNIX)
+ find_package(
+@@ -160,10 +161,15 @@ set(FLAMESHOT_TS_FILES
+       ${CMAKE_SOURCE_DIR}/data/translations/Internationalization_zh_TW.ts
+          )
+ 
+-if (GENERATE_TS)
+-  qt6_create_translation(QM_FILES ${CMAKE_SOURCE_DIR} ${FLAMESHOT_TS_FILES})
++if (Qt${QT_VERSION_MAJOR}LinguistTools_FOUND)
++  if (GENERATE_TS)
++    qt6_create_translation(QM_FILES ${CMAKE_SOURCE_DIR} ${FLAMESHOT_TS_FILES})
++  else ()
++    qt6_add_translation(QM_FILES ${FLAMESHOT_TS_FILES})
++  endif ()
+ else ()
+-  qt6_add_translation(QM_FILES ${FLAMESHOT_TS_FILES})
++  message(STATUS "Qt LinguistTools not found: building without translations")
++  set(QM_FILES)
+ endif ()
+ 
+ target_sources(
+diff --git a/src/config/generalconf.cpp b/src/config/generalconf.cpp
+index 4338cbc..f742540 100644
+--- a/src/config/generalconf.cpp
++++ b/src/config/generalconf.cpp
+@@ -50,6 +50,7 @@ GeneralConf::GeneralConf(QWidget* parent)
+     initUseJpgForClipboard();
+     initCopyOnDoubleClick();
+     initSaveAfterCopy();
++    initCopyAfterSave();
+     initCopyPathAfterSave();
+     initAntialiasingPinZoom();
+     initUndoLimit();
+@@ -94,6 +95,7 @@ void GeneralConf::_updateComponents(bool allowEmptySavePath)
+     m_abortNotifications->setChecked(config.showAbortNotification());
+     m_autostart->setChecked(config.startupLaunch());
+     m_saveAfterCopy->setChecked(config.saveAfterCopy());
++    m_copyAfterSave->setChecked(config.copyAfterSave());
+     m_copyPathAfterSave->setChecked(config.copyPathAfterSave());
+     m_antialiasingPinZoom->setChecked(config.antialiasingPinZoom());
+     m_useJpgForClipboard->setChecked(config.useJpgForClipboard());
+@@ -687,6 +689,17 @@ void GeneralConf::saveAfterCopyChanged(bool checked)
+     ConfigHandler().setSaveAfterCopy(checked);
+ }
+ 
++void GeneralConf::initCopyAfterSave()
++{
++    m_copyAfterSave = new QCheckBox(tr("Copy image after save"), this);
++    m_copyAfterSave->setToolTip(
++      tr("After saving the screenshot, copy it to the clipboard as well"));
++    m_scrollAreaLayout->addWidget(m_copyAfterSave);
++    connect(m_copyAfterSave, &QCheckBox::clicked, [](bool checked) {
++        ConfigHandler().setCopyAfterSave(checked);
++    });
++}
++
+ void GeneralConf::changeSavePath()
+ {
+     QString path = ConfigHandler().savePath();
+diff --git a/src/config/generalconf.h b/src/config/generalconf.h
+index d589a14..316b2b8 100644
+--- a/src/config/generalconf.h
++++ b/src/config/generalconf.h
+@@ -83,6 +83,7 @@ private:
+ #endif
+     void initConfigButtons();
+     void initCopyAndCloseAfterUpload();
++    void initCopyAfterSave();
+     void initCopyOnDoubleClick();
+     void initCopyPathAfterSave();
+     void initHistoryConfirmationToDelete();
+@@ -147,6 +148,7 @@ private:
+     QPushButton* m_exportButton;
+     QPushButton* m_resetButton;
+     QCheckBox* m_saveAfterCopy;
++    QCheckBox* m_copyAfterSave;
+     QLineEdit* m_savePath;
+     QLineEdit* m_uploadClientKey;
+     QPushButton* m_changeSaveButton;
+diff --git a/src/core/flameshot.cpp b/src/core/flameshot.cpp
+index 9f49a3b..c78098c 100644
+--- a/src/core/flameshot.cpp
++++ b/src/core/flameshot.cpp
+@@ -496,16 +496,19 @@ void Flameshot::exportCapture(const QPixmap& capture,
+         }
+     }
+ 
++    bool saved = false;
+     if (tasks & CR::SAVE) {
+         if (req.path().isEmpty()) {
+-            saveToFilesystemGUI(capture);
++            saved = saveToFilesystemGUI(capture);
+         } else {
+-            saveToFilesystem(capture, path);
++            saved = saveToFilesystem(capture, path);
+         }
+     }
+ 
+     if (tasks & CR::COPY) {
+         FlameshotDaemon::copyToClipboard(capture);
++    } else if (saved && ConfigHandler().copyAfterSave()) {
++        copyToClipboardSilent(capture);
+     }
+ 
+     if (tasks & CR::PIN) {
+diff --git a/src/utils/confighandler.cpp b/src/utils/confighandler.cpp
+index d04628a..16d2a19 100644
+--- a/src/utils/confighandler.cpp
++++ b/src/utils/confighandler.cpp
+@@ -92,6 +92,7 @@ static QMap<class QString, QSharedPointer<ValueHandler>>
+     OPTION("showQuitPrompt"              ,Bool               ( false         )),
+     OPTION("copyURLAfterUpload"          ,Bool               ( true          )),
+     OPTION("copyPathAfterSave"           ,Bool               ( false         )),
++    OPTION("copyAfterSave"               ,Bool               ( false         )),
+     OPTION("antialiasingPinZoom"         ,Bool               ( true          )),
+     OPTION("useJpgForClipboard"          ,Bool               ( false         )),
+ #if defined(Q_OS_MACOS)
+diff --git a/src/utils/confighandler.h b/src/utils/confighandler.h
+index 0b2057c..dd0617d 100644
+--- a/src/utils/confighandler.h
++++ b/src/utils/confighandler.h
+@@ -119,6 +119,7 @@ public:
+                          bool)
+     CONFIG_GETTER_SETTER(uploadHistoryMax, setUploadHistoryMax, int)
+     CONFIG_GETTER_SETTER(saveAfterCopy, setSaveAfterCopy, bool)
++    CONFIG_GETTER_SETTER(copyAfterSave, setCopyAfterSave, bool)
+     CONFIG_GETTER_SETTER(copyPathAfterSave, setCopyPathAfterSave, bool)
+     CONFIG_GETTER_SETTER(saveAsFileExtension, setSaveAsFileExtension, QString)
+     CONFIG_GETTER_SETTER(antialiasingPinZoom, setAntialiasingPinZoom, bool)
+diff --git a/src/utils/screenshotsaver.cpp b/src/utils/screenshotsaver.cpp
+index 8bde280..fbfd2d1 100644
+--- a/src/utils/screenshotsaver.cpp
++++ b/src/utils/screenshotsaver.cpp
+@@ -247,6 +247,48 @@ void saveToClipboardMime(const QPixmap& capture, const QString& imageType)
+     }
+ }
+ 
++// Copy the capture to the clipboard without the "Capture saved to
++// clipboard." notification. Used after a save when copyAfterSave is enabled
++// so only the save notification is shown. On Wayland the selection is handed
++// to wl-copy, which keeps serving it after this short-lived process exits;
++// X11 (or missing wl-copy) falls back to the daemon path.
++bool copyToClipboardSilent(const QPixmap& capture)
++{
++    if (DesktopInfo().waylandDetected()) {
++        QString wlCopy =
++          QStandardPaths::findExecutable(QStringLiteral("wl-copy"));
++        if (!wlCopy.isEmpty()) {
++            const bool asJpeg = ConfigHandler().useJpgForClipboard();
++            QByteArray bytes;
++            QBuffer buffer(&bytes);
++            buffer.open(QIODevice::WriteOnly);
++            QImageWriter writer(&buffer, asJpeg ? "jpeg" : "png");
++            if (asJpeg) {
++                writer.setQuality(ConfigHandler().jpegQuality());
++            }
++            if (writer.write(capture.toImage())) {
++                buffer.close();
++                QProcess proc;
++                proc.start(wlCopy,
++                           { QStringLiteral("--type"),
++                             asJpeg ? QStringLiteral("image/jpeg")
++                                    : QStringLiteral("image/png") });
++                if (proc.waitForStarted(1000)) {
++                    proc.write(bytes);
++                    proc.closeWriteChannel();
++                    proc.waitForFinished(2000);
++                    if (proc.exitStatus() == QProcess::NormalExit &&
++                        proc.exitCode() == 0) {
++                        return true;
++                    }
++                }
++            }
++        }
++    }
++    FlameshotDaemon::copyToClipboard(capture);
++    return false;
++}
++
+ // If data is saved to the clipboard before the notification is sent via
+ // dbus, the application freezes.
+ void saveToClipboard(const QPixmap& capture)
+diff --git a/src/utils/screenshotsaver.h b/src/utils/screenshotsaver.h
+index 7315145..cb03333 100644
+--- a/src/utils/screenshotsaver.h
++++ b/src/utils/screenshotsaver.h
+@@ -14,6 +14,7 @@ bool saveToFilesystem(const QPixmap& capture,
+ QString ShowSaveFileDialog(const QString& title, const QString& directory);
+ void saveToClipboardMime(const QPixmap& capture, const QString& imageType);
+ void saveToClipboard(const QPixmap& capture);
++bool copyToClipboardSilent(const QPixmap& capture);
+ // GNOME Wayland: keeps the widget alive until clipboard data is fetched
+ bool saveToClipboardGnomeWorkaround(const QPixmap& pixmap, QWidget* keepAlive);
+ bool saveToFilesystemGUI(const QPixmap& capture);
