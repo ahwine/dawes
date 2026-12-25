@@ -9112,7 +9112,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         threading.Thread(target=_worker, daemon=True).start()
 
     # ---------------------------------------------------------
-    # 6. Sound Settings Subpage (Windows 11 / KDE Plasma Style)
+    # 6. Sound Settings Subpage
     # ---------------------------------------------------------
     def build_audio_page(self):
         self._audio_show_unplugged = False
@@ -9122,55 +9122,66 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self._audio_user_touch = {}
         self._audio_event_timer = None
 
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        page.set_margin_top(14)
-        page.set_margin_bottom(14)
-        page.set_margin_start(14)
-        page.set_margin_end(14)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.btn_audio_back = Gtk.Button(label="")
-        self.btn_audio_back.set_css_classes(["icon-action-btn"])
+        # Header: [<-]  SOUND  [All Ports] [Refresh]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        self.btn_audio_back = Gtk.Button()
+        self.btn_audio_back.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(self.btn_audio_back, build_wifi_ui_svg("back", "#cfcfcf"), 14, "Back to Control Center")
         self.btn_audio_back.connect("clicked", lambda b: self.go_back_to_main())
         hdr.append(self.btn_audio_back)
 
-        lbl = Gtk.Label(label="Sound Settings", xalign=0)
-        lbl.set_css_classes(["header-title"])
+        lbl = Gtk.Label(label="SOUND", xalign=0)
+        lbl.set_css_classes(["wifi-header-title"])
         lbl.set_hexpand(True)
         hdr.append(lbl)
 
         self.btn_audio_ports = Gtk.Button(label="All Ports")
-        self.btn_audio_ports.set_css_classes(["small-action-btn"])
-        self.btn_audio_ports.set_tooltip_text("Show or hide unplugged HDMI / 3.5mm ports")
+        self.btn_audio_ports.set_css_classes(["wifi-header-action"])
+        self.btn_audio_ports.set_valign(Gtk.Align.CENTER)
+        self.btn_audio_ports.set_size_request(-1, 28)
+        self.btn_audio_ports.set_tooltip_text("Show or hide unplugged HDMI and 3.5mm ports")
+        _apply_control_affordance(self.btn_audio_ports, "Show or hide unplugged audio ports")
         self.btn_audio_ports.connect("clicked", self.on_audio_toggle_unplugged)
         hdr.append(self.btn_audio_ports)
 
-        btn_refresh = Gtk.Button(label="󰑐")
-        btn_refresh.set_css_classes(["icon-action-btn"])
-        btn_refresh.set_tooltip_text("Refresh Sound Devices & Apps")
+        btn_refresh = Gtk.Button()
+        btn_refresh.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(btn_refresh, build_wifi_ui_svg("refresh", "#cfcfcf"), 14, "Refresh sound devices and apps")
         btn_refresh.connect("clicked", lambda b: self.refresh_audio_page(force_rebuild=True))
         hdr.append(btn_refresh)
         page.append(hdr)
 
-        # KDE Plasma / Windows Mixer Style Tabs: Devices | App Mixer
-        tabs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # Segmented Tabs: Devices | App Mixer
+        tabs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         tabs_box.set_homogeneous(True)
-        self.btn_audio_tab_dev = Gtk.Button(label="󰓃 Devices (Output & Mic)")
-        self.btn_audio_tab_dev.set_css_classes(["seg-tab-btn", "tab-active"])
+        tabs_box.set_css_classes(["wifi-seg-box"])
+
+        self.btn_audio_tab_dev = Gtk.Button(label="Devices")
+        self.btn_audio_tab_dev.set_css_classes(["wifi-seg-btn", "is-active"])
+        _apply_control_affordance(self.btn_audio_tab_dev, "Output and input audio devices tab")
         self.btn_audio_tab_dev.connect("clicked", lambda b: self.set_audio_tab("devices"))
         tabs_box.append(self.btn_audio_tab_dev)
 
-        self.btn_audio_tab_apps = Gtk.Button(label="󰕾 App Volume Mixer")
-        self.btn_audio_tab_apps.set_css_classes(["seg-tab-btn"])
+        self.btn_audio_tab_apps = Gtk.Button(label="App Mixer")
+        self.btn_audio_tab_apps.set_css_classes(["wifi-seg-btn"])
+        _apply_control_affordance(self.btn_audio_tab_apps, "Per-application volume mixer tab")
         self.btn_audio_tab_apps.connect("clicked", lambda b: self.set_audio_tab("apps"))
         tabs_box.append(self.btn_audio_tab_apps)
         page.append(tabs_box)
 
         body_scroll = Gtk.ScrolledWindow()
         body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        body_scroll.set_overlay_scrolling(True)
         body_scroll.set_vexpand(True)
-        self.audio_devices_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.audio_devices_box.set_margin_end(4)
+        self.audio_devices_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         body_scroll.set_child(self.audio_devices_box)
         page.append(body_scroll)
 
@@ -9179,21 +9190,21 @@ class ControlCenterWindow(Adw.ApplicationWindow):
     def set_audio_tab(self, tab: str):
         self._audio_active_tab = tab
         if tab == "devices":
-            self.btn_audio_tab_dev.set_css_classes(["seg-tab-btn", "tab-active"])
-            self.btn_audio_tab_apps.set_css_classes(["seg-tab-btn"])
+            self.btn_audio_tab_dev.set_css_classes(["wifi-seg-btn", "is-active"])
+            self.btn_audio_tab_apps.set_css_classes(["wifi-seg-btn"])
             self.btn_audio_ports.set_visible(True)
         else:
-            self.btn_audio_tab_dev.set_css_classes(["seg-tab-btn"])
-            self.btn_audio_tab_apps.set_css_classes(["seg-tab-btn", "tab-active"])
+            self.btn_audio_tab_dev.set_css_classes(["wifi-seg-btn"])
+            self.btn_audio_tab_apps.set_css_classes(["wifi-seg-btn", "is-active"])
             self.btn_audio_ports.set_visible(False)
         self.refresh_audio_page(force_rebuild=True)
 
     def on_audio_toggle_unplugged(self, _btn):
         self._audio_show_unplugged = not getattr(self, "_audio_show_unplugged", False)
         if self._audio_show_unplugged:
-            self.btn_audio_ports.add_css_class("preset-selected")
+            self.btn_audio_ports.add_css_class("is-active")
         else:
-            self.btn_audio_ports.remove_css_class("preset-selected")
+            self.btn_audio_ports.remove_css_class("is-active")
         self.refresh_audio_page(force_rebuild=True)
 
     def schedule_audio_refresh(self, force_rebuild: bool = False):
@@ -9235,22 +9246,29 @@ class ControlCenterWindow(Adw.ApplicationWindow):
                 return
             self._audio_device_keys = new_keys
             self._audio_row_widgets = {}
-            while child := self.audio_devices_box.get_first_child():
-                self.audio_devices_box.remove(child)
-            lbl_sec = Gtk.Label(label="APPLICATIONS PLAYING AUDIO", xalign=0)
-            lbl_sec.set_css_classes(["audio-section-hdr"])
+            self._clear_box(self.audio_devices_box)
+            lbl_sec = Gtk.Label(label="APPLICATIONS", xalign=0)
+            lbl_sec.set_css_classes(["wifi-section-lbl"])
             self.audio_devices_box.append(lbl_sec)
+            frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            frame.set_css_classes(["wifi-list-frame"])
             if not apps:
+                empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                empty_box.set_css_classes(["wifi-empty-box"])
                 lbl_empty = Gtk.Label(
-                    label="No apps are currently playing audio.\nPlay media in a browser, game, or player to adjust its volume here.",
+                    label="No apps are currently playing audio. Start playback in a browser, game, or media player to adjust its volume here.",
                     xalign=0,
+                    wrap=True,
                 )
-                lbl_empty.set_css_classes(["dim-label"])
-                lbl_empty.set_wrap(True)
-                self.audio_devices_box.append(lbl_empty)
+                lbl_empty.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                lbl_empty.set_css_classes(["wifi-hint-lbl"])
+                empty_box.append(lbl_empty)
+                frame.append(empty_box)
+                self.audio_devices_box.append(frame)
                 return
-            for app in apps:
-                self.audio_devices_box.append(self._make_audio_control_row(app))
+            for idx, app in enumerate(apps):
+                frame.append(self._make_audio_control_row(app, is_last=(idx == len(apps) - 1)))
+            self.audio_devices_box.append(frame)
             return
 
         sinks = data.get("sinks", [])
@@ -9262,33 +9280,40 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
         self._audio_device_keys = new_keys
         self._audio_row_widgets = {}
-        while child := self.audio_devices_box.get_first_child():
-            self.audio_devices_box.remove(child)
+        self._clear_box(self.audio_devices_box)
 
-        self._append_audio_section("OUTPUT (SPEAKER / HEADSET)", sinks, is_input=False)
-        self._append_audio_section("INPUT (MICROPHONE)", sources, is_input=True)
+        self._append_audio_section("OUTPUT", sinks, is_input=False)
+        self._append_audio_section("INPUT", sources, is_input=True)
 
     def _append_audio_section(self, heading: str, devices: list, is_input: bool):
         lbl_sec = Gtk.Label(label=heading, xalign=0)
-        lbl_sec.set_css_classes(["audio-section-hdr"])
+        lbl_sec.set_css_classes(["wifi-section-lbl"])
         self.audio_devices_box.append(lbl_sec)
 
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        frame.set_css_classes(["wifi-list-frame"])
+
         if not devices:
+            empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            empty_box.set_css_classes(["wifi-empty-box"])
             empty_msg = "No connected microphones found." if is_input else "No connected output devices found."
             lbl_empty = Gtk.Label(label=empty_msg, xalign=0)
-            lbl_empty.set_css_classes(["dim-label"])
-            self.audio_devices_box.append(lbl_empty)
+            lbl_empty.set_css_classes(["wifi-hint-lbl"])
+            empty_box.append(lbl_empty)
+            frame.append(empty_box)
+            self.audio_devices_box.append(frame)
             return
 
-        for dev in devices:
-            self.audio_devices_box.append(self._make_audio_control_row(dev))
+        for idx, dev in enumerate(devices):
+            frame.append(self._make_audio_control_row(dev, is_last=(idx == len(devices) - 1)))
+        self.audio_devices_box.append(frame)
 
     def _audio_mute_glyph(self, kind: str, muted: bool) -> str:
         if kind == "source":
             return "󰍭" if muted else "󰍬"
         return "󰝟" if muted else "󰕾"
 
-    def _make_audio_control_row(self, item: dict) -> Gtk.Box:
+    def _make_audio_control_row(self, item: dict, is_last: bool = False) -> Gtk.Box:
         kind = item["kind"]
         name = item["name"]
         is_app = (kind == "app")
@@ -9296,27 +9321,28 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         muted = item["muted"]
         vol = item["volume"]
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        card.set_css_classes(["list-row", "row-connected"] if is_default else ["list-row"])
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        cls = ["wifi-net-item", "cc-row-pad"]
+        if is_default:
+            cls.append("wifi-net-expanded")
+        if is_last:
+            cls.append("wifi-row-last")
+        card.set_css_classes(cls)
         if not is_app:
             card.set_tooltip_text(
                 f"{item['full_desc']}\nPort: {item['active_port']}\nFormat: {item['rate_info']}\nState: {item['state']}\nNode: {name}"
             )
 
-        # Row 1: Icon + Name/Details + Radio-style Default Selector (for devices)
+        # Row 1: Name/Details + Default indicator or Use button
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
 
-        lbl_icon = Gtk.Label(label=item["icon"])
-        lbl_icon.set_css_classes(["list-icon"])
-        top.append(lbl_icon)
-
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         vbox.set_hexpand(True)
 
         lbl_title = Gtk.Label(label=item["title"], xalign=0)
-        lbl_title.set_css_classes(["list-title"])
+        lbl_title.set_css_classes(["wifi-net-ssid"])
         lbl_title.set_ellipsize(Pango.EllipsizeMode.END)
-        lbl_title.set_max_width_chars(24 if is_app else 21)
+        lbl_title.set_max_width_chars(24 if is_app else 22)
         vbox.append(lbl_title)
 
         if is_app:
@@ -9331,26 +9357,29 @@ class ControlCenterWindow(Adw.ApplicationWindow):
                 status_parts.append("Unplugged")
             elif item["state"] == "RUNNING":
                 status_parts.append("In Use")
-            sub_text = " • ".join(status_parts)
+            sub_text = " · ".join(status_parts)
 
         lbl_sub = Gtk.Label(label=sub_text, xalign=0)
-        lbl_sub.set_css_classes(["list-sub"])
+        lbl_sub.set_css_classes(["wifi-net-sub"])
         lbl_sub.set_ellipsize(Pango.EllipsizeMode.END)
-        lbl_sub.set_max_width_chars(32 if is_app else 26)
+        lbl_sub.set_max_width_chars(34 if is_app else 26)
         vbox.append(lbl_sub)
         top.append(vbox)
 
         if not is_app:
             if is_default:
-                btn_sel = Gtk.Button(label="◉ Default")
-                btn_sel.set_css_classes(["preset-btn", "preset-selected"])
-                btn_sel.set_tooltip_text("Currently active default device")
+                tag = Gtk.Label(label="DEFAULT")
+                tag.set_css_classes(["cc-tag-active"])
+                tag.set_valign(Gtk.Align.CENTER)
+                top.append(tag)
             else:
-                btn_sel = Gtk.Button(label="○ Use")
-                btn_sel.set_css_classes(["small-action-btn"])
-                btn_sel.set_tooltip_text("Switch default device in real time")
+                btn_sel = Gtk.Button(label="Use")
+                btn_sel.set_css_classes(["cc-use-btn"])
+                btn_sel.set_valign(Gtk.Align.CENTER)
+                btn_sel.set_tooltip_text("Switch default device")
+                _apply_control_affordance(btn_sel, f"Set {item['title']} as default device")
                 btn_sel.connect("clicked", lambda b, k=kind, n=name: (self._busy(b, "..."), self.on_audio_select_device(k, n)))
-            top.append(btn_sel)
+                top.append(btn_sel)
         card.append(top)
 
         # Row 2: Mute button + 20-segment Volume slider + Percentage label
@@ -9359,6 +9388,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         btn_mute = Gtk.Button(label=self._audio_mute_glyph(kind, muted))
         btn_mute.set_css_classes(["audio-mute-btn", "is-muted"] if muted else ["audio-mute-btn"])
         btn_mute.set_tooltip_text("Mute / Unmute")
+        _apply_control_affordance(btn_mute, f"Mute or unmute {item['title']}")
         btn_mute.connect("clicked", lambda b, k=kind, n=name: self.on_audio_item_mute(k, n))
         ctrl.append(btn_mute)
 
@@ -9469,88 +9499,101 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         threading.Thread(target=task, daemon=True).start()
 
     # ---------------------------------------------------------
-    # 7. Display Settings Subpage (Windows 11 / KDE Plasma Style)
+    # 7. Display Settings Subpage
     # ---------------------------------------------------------
     def build_display_page(self):
         self._disp_selected_mon = None
         self._disp_info = {"monitors": [], "vrr": 0}
         self._disp_syncing = False
 
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        page.set_margin_top(14)
-        page.set_margin_bottom(14)
-        page.set_margin_start(14)
-        page.set_margin_end(14)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.btn_disp_back = Gtk.Button(label="")
-        self.btn_disp_back.set_css_classes(["icon-action-btn"])
+        # Header: [<-]  DISPLAY  [Refresh]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        self.btn_disp_back = Gtk.Button()
+        self.btn_disp_back.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(self.btn_disp_back, build_wifi_ui_svg("back", "#cfcfcf"), 14, "Back to Control Center")
         self.btn_disp_back.connect("clicked", lambda b: self.go_back_to_main())
         hdr.append(self.btn_disp_back)
 
-        lbl = Gtk.Label(label="Display Settings", xalign=0)
-        lbl.set_css_classes(["header-title"])
+        lbl = Gtk.Label(label="DISPLAY", xalign=0)
+        lbl.set_css_classes(["wifi-header-title"])
         lbl.set_hexpand(True)
         hdr.append(lbl)
 
-        btn_refresh = Gtk.Button(label="󰑐")
-        btn_refresh.set_css_classes(["icon-action-btn"])
-        btn_refresh.set_tooltip_text("Refresh Monitor Info")
+        btn_refresh = Gtk.Button()
+        btn_refresh.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(btn_refresh, build_wifi_ui_svg("refresh", "#cfcfcf"), 14, "Refresh monitor info")
         btn_refresh.connect("clicked", lambda b: self.refresh_display_page(force_rebuild=True))
         hdr.append(btn_refresh)
         page.append(hdr)
 
         body_scroll = Gtk.ScrolledWindow()
         body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        body_scroll.set_overlay_scrolling(True)
         body_scroll.set_vexpand(True)
-        body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        body_box.set_margin_end(4)
+        body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         body_scroll.set_child(body_box)
         page.append(body_scroll)
 
-        # 1. Monitor selector & active summary card
-        mon_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        mon_card.set_css_classes(["card-box"])
-        self.disp_mon_tabs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # 1. Monitor tabs (when >1) + Active monitor banner
+        self.disp_mon_tabs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         self.disp_mon_tabs.set_homogeneous(True)
-        mon_card.append(self.disp_mon_tabs)
+        self.disp_mon_tabs.set_css_classes(["wifi-seg-box"])
+        body_box.append(self.disp_mon_tabs)
 
-        self.lbl_disp_mon_name = Gtk.Label(label="󰍹 Display", xalign=0)
-        self.lbl_disp_mon_name.set_css_classes(["list-title"])
+        mon_grp = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        mon_banner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        mon_banner.set_css_classes(["cc-status-banner"])
+
+        self.lbl_disp_mon_name = Gtk.Label(label="Display", xalign=0)
+        self.lbl_disp_mon_name.set_css_classes(["cc-status-banner-title"])
         self.lbl_disp_mon_name.set_ellipsize(Pango.EllipsizeMode.END)
         self.lbl_disp_mon_name.set_max_width_chars(34)
-        mon_card.append(self.lbl_disp_mon_name)
+        mon_banner.append(self.lbl_disp_mon_name)
 
         self.lbl_disp_mon_meta = Gtk.Label(label="Detecting display...", xalign=0)
-        self.lbl_disp_mon_meta.set_css_classes(["list-sub"])
+        self.lbl_disp_mon_meta.set_css_classes(["cc-status-banner-sub"])
         self.lbl_disp_mon_meta.set_ellipsize(Pango.EllipsizeMode.END)
         self.lbl_disp_mon_meta.set_max_width_chars(38)
-        mon_card.append(self.lbl_disp_mon_meta)
+        mon_banner.append(self.lbl_disp_mon_meta)
+        mon_grp.append(mon_banner)
 
-        btn_project_osd = Gtk.Button(label="Project / Switch Display Output (Fn+F7)")
-        btn_project_osd.set_css_classes(["preset-btn"])
+        proj_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        proj_wrap.set_css_classes(["wifi-status-table", "cc-row-pad"])
+        btn_project_osd = Gtk.Button(label="Project / Switch Output (Fn+F7)")
+        btn_project_osd.set_css_classes(["wifi-btn-secondary"])
         _apply_control_affordance(btn_project_osd, "Open Project Display switcher OSD")
         btn_project_osd.connect("clicked", self._on_open_project_osd)
-        mon_card.append(btn_project_osd)
-        body_box.append(mon_card)
+        proj_wrap.append(btn_project_osd)
+        mon_grp.append(proj_wrap)
+        body_box.append(mon_grp)
 
-        # 2. Brightness & Color (Night Light) Card
-        bc_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        bc_card.set_css_classes(["card-box"])
+        # 2. Brightness & Color Section
+        bc_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lbl_bc_hdr = Gtk.Label(label="BRIGHTNESS & COLOR", xalign=0)
+        lbl_bc_hdr.set_css_classes(["wifi-section-lbl"])
+        bc_sec.append(lbl_bc_hdr)
 
-        lbl_bc_hdr = Gtk.Label(label="Brightness & Color", xalign=0)
-        lbl_bc_hdr.set_css_classes(["card-title"])
-        bc_card.append(lbl_bc_hdr)
+        bc_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        bc_frame.set_css_classes(["wifi-list-frame"])
 
         bright_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        lbl_b_ic = Gtk.Label(label="󰃠")
-        lbl_b_ic.set_css_classes(["list-icon"])
-        bright_row.append(lbl_b_ic)
+        bright_row.set_css_classes(["wifi-net-item", "cc-row-pad"])
+        img_b_ic = Gtk.Image.new_from_pixbuf(self.cc_icons["brightness"])
+        img_b_ic.set_pixel_size(15)
+        bright_row.append(img_b_ic)
 
         init_b = get_brightness_percent_fast()
         self.scale_disp_bright = SegmentedSlider(
             min_val=0, max_val=100, initial_val=init_b,
-            on_change=self.on_disp_bright_changed
+            on_change=self.on_disp_bright_changed,
         )
         bright_row.append(self.scale_disp_bright)
 
@@ -9558,120 +9601,119 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self.lbl_disp_bright_val.set_size_request(38, -1)
         self.lbl_disp_bright_val.set_css_classes(["audio-val-lbl"])
         bright_row.append(self.lbl_disp_bright_val)
-        bc_card.append(bright_row)
-
-        div_nl = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        div_nl.set_css_classes(["section-divider"])
-        bc_card.append(div_nl)
+        bc_frame.append(bright_row)
 
         nl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        nl_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        nl_row.set_css_classes(["wifi-net-item", "cc-row-pad"])
+        nl_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         nl_txt.set_hexpand(True)
         lbl_nl_t = Gtk.Label(label="Night Light", xalign=0)
-        lbl_nl_t.set_css_classes(["list-title"])
+        lbl_nl_t.set_css_classes(["wifi-opt-lbl"])
         nl_txt.append(lbl_nl_t)
         lbl_nl_s = Gtk.Label(label="Warmer colors reduce eye strain", xalign=0)
-        lbl_nl_s.set_css_classes(["list-sub"])
+        lbl_nl_s.set_css_classes(["wifi-hint-lbl"])
         nl_txt.append(lbl_nl_s)
         nl_row.append(nl_txt)
 
         self.switch_disp_night = Gtk.Switch()
+        self.switch_disp_night.set_css_classes(["wifi-toggle"])
         self.switch_disp_night.set_valign(Gtk.Align.CENTER)
+        _apply_control_affordance(self.switch_disp_night, "Toggle Night Light")
         self.switch_disp_night.connect("state-set", self.on_disp_night_switch_set)
         nl_row.append(self.switch_disp_night)
-        bc_card.append(nl_row)
+        bc_frame.append(nl_row)
 
+        temp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        temp_box.set_css_classes(["wifi-net-item", "cc-row-pad", "wifi-row-last"])
         temp_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        lbl_temp = Gtk.Label(label="Color Temperature", xalign=0)
-        lbl_temp.set_css_classes(["dim-label"])
+        lbl_temp = Gtk.Label(label="COLOR TEMPERATURE", xalign=0)
+        lbl_temp.set_css_classes(["wifi-field-lbl"])
         lbl_temp.set_hexpand(True)
         self.lbl_disp_kelvin = Gtk.Label(label="4000K", xalign=1)
-        self.lbl_disp_kelvin.set_css_classes(["disp-badge"])
+        self.lbl_disp_kelvin.set_css_classes(["wifi-status-val"])
         temp_hdr.append(lbl_temp)
         temp_hdr.append(self.lbl_disp_kelvin)
-        bc_card.append(temp_hdr)
+        temp_box.append(temp_hdr)
 
         self.scale_disp_kelvin = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 2500, 6000, 100)
         self.scale_disp_kelvin.set_value(get_target_kelvin())
+        _apply_control_affordance(self.scale_disp_kelvin, "Color temperature in Kelvin")
         self.scale_disp_kelvin.connect("value-changed", self.on_disp_kelvin_changed)
-        bc_card.append(self.scale_disp_kelvin)
+        temp_box.append(self.scale_disp_kelvin)
 
         nl_presets = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         nl_presets.set_homogeneous(True)
         self.disp_kelvin_presets = {}
         for k_val, k_name in ((2500, "2500K"), (3200, "3200K"), (4200, "4200K"), (5200, "5200K")):
             b = Gtk.Button(label=k_name)
-            b.set_css_classes(["preset-btn"])
+            b.set_css_classes(["wifi-dns-preset"])
+            _apply_control_affordance(b, f"Set color temperature to {k_name}")
             b.connect("clicked", lambda btn, kv=k_val: self.set_preset_kelvin(kv))
             nl_presets.append(b)
             self.disp_kelvin_presets[k_val] = b
-        bc_card.append(nl_presets)
-        body_box.append(bc_card)
+        temp_box.append(nl_presets)
+        bc_frame.append(temp_box)
+        bc_sec.append(bc_frame)
+        body_box.append(bc_sec)
 
-        # 3. Refresh Rate (Hz) Card
-        hz_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        hz_card.set_css_classes(["card-box"])
+        # 3. Refresh Rate (Hz)
+        hz_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         hz_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        lbl_hz_t = Gtk.Label(label="Refresh Rate (Hz)", xalign=0)
-        lbl_hz_t.set_css_classes(["card-title"])
+        lbl_hz_t = Gtk.Label(label="REFRESH RATE", xalign=0)
+        lbl_hz_t.set_css_classes(["wifi-section-lbl"])
         lbl_hz_t.set_hexpand(True)
         self.lbl_disp_hz_cur = Gtk.Label(label="60 Hz", xalign=1)
-        self.lbl_disp_hz_cur.set_css_classes(["disp-badge"])
+        self.lbl_disp_hz_cur.set_css_classes(["wifi-header-ssid"])
         hz_hdr.append(lbl_hz_t)
         hz_hdr.append(self.lbl_disp_hz_cur)
-        hz_card.append(hz_hdr)
+        hz_sec.append(hz_hdr)
 
         self.disp_hz_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.disp_hz_box.set_homogeneous(True)
-        hz_card.append(self.disp_hz_box)
-        body_box.append(hz_card)
+        hz_sec.append(self.disp_hz_box)
+        body_box.append(hz_sec)
 
-        # 4. Resolution Card
-        res_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        res_card.set_css_classes(["card-box"])
+        # 4. Resolution
+        res_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         res_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        lbl_res_t = Gtk.Label(label="Display Resolution", xalign=0)
-        lbl_res_t.set_css_classes(["card-title"])
+        lbl_res_t = Gtk.Label(label="RESOLUTION", xalign=0)
+        lbl_res_t.set_css_classes(["wifi-section-lbl"])
         lbl_res_t.set_hexpand(True)
         self.lbl_disp_res_cur = Gtk.Label(label="1920 × 1080", xalign=1)
-        self.lbl_disp_res_cur.set_css_classes(["disp-badge"])
+        self.lbl_disp_res_cur.set_css_classes(["wifi-header-ssid"])
         res_hdr.append(lbl_res_t)
         res_hdr.append(self.lbl_disp_res_cur)
-        res_card.append(res_hdr)
+        res_sec.append(res_hdr)
 
         self.disp_res_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        res_card.append(self.disp_res_box)
-        body_box.append(res_card)
+        res_sec.append(self.disp_res_box)
+        body_box.append(res_sec)
 
-        # 5. Scale Card
-        scale_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        scale_card.set_css_classes(["card-box"])
+        # 5. Scale
+        scale_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         scale_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        lbl_sc_t = Gtk.Label(label="Scale (Size of text & apps)", xalign=0)
-        lbl_sc_t.set_css_classes(["card-title"])
+        lbl_sc_t = Gtk.Label(label="SCALE", xalign=0)
+        lbl_sc_t.set_css_classes(["wifi-section-lbl"])
         lbl_sc_t.set_hexpand(True)
         self.lbl_disp_scale_cur = Gtk.Label(label="100%", xalign=1)
-        self.lbl_disp_scale_cur.set_css_classes(["disp-badge"])
+        self.lbl_disp_scale_cur.set_css_classes(["wifi-header-ssid"])
         scale_hdr.append(lbl_sc_t)
         scale_hdr.append(self.lbl_disp_scale_cur)
-        scale_card.append(scale_hdr)
+        scale_sec.append(scale_hdr)
 
         self.disp_scale_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.disp_scale_box.set_homogeneous(True)
-        scale_card.append(self.disp_scale_box)
-        body_box.append(scale_card)
+        scale_sec.append(self.disp_scale_box)
+        body_box.append(scale_sec)
 
-        # 6. Adaptive Sync (VRR) & Orientation Card
-        adv_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        adv_card.set_css_classes(["card-box"])
-
-        self.disp_vrr_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        # 6. Adaptive Sync (VRR)
+        self.disp_vrr_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         vrr_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        lbl_vrr = Gtk.Label(label="Adaptive Sync (VRR)", xalign=0)
-        lbl_vrr.set_css_classes(["card-title"])
+        lbl_vrr = Gtk.Label(label="ADAPTIVE SYNC (VRR)", xalign=0)
+        lbl_vrr.set_css_classes(["wifi-section-lbl"])
         lbl_vrr.set_hexpand(True)
         self.lbl_disp_vrr_cur = Gtk.Label(label="Off", xalign=1)
-        self.lbl_disp_vrr_cur.set_css_classes(["disp-badge"])
+        self.lbl_disp_vrr_cur.set_css_classes(["wifi-header-ssid"])
         vrr_hdr.append(lbl_vrr)
         vrr_hdr.append(self.lbl_disp_vrr_cur)
         self.disp_vrr_section.append(vrr_hdr)
@@ -9679,22 +9721,24 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self.disp_vrr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.disp_vrr_box.set_homogeneous(True)
         self.disp_vrr_section.append(self.disp_vrr_box)
-        adv_card.append(self.disp_vrr_section)
+        body_box.append(self.disp_vrr_section)
 
+        # 7. Orientation
+        ori_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         ori_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        lbl_ori = Gtk.Label(label="Display Orientation", xalign=0)
-        lbl_ori.set_css_classes(["card-title"])
+        lbl_ori = Gtk.Label(label="ORIENTATION", xalign=0)
+        lbl_ori.set_css_classes(["wifi-section-lbl"])
         lbl_ori.set_hexpand(True)
         self.lbl_disp_ori_cur = Gtk.Label(label="Landscape", xalign=1)
-        self.lbl_disp_ori_cur.set_css_classes(["disp-badge"])
+        self.lbl_disp_ori_cur.set_css_classes(["wifi-header-ssid"])
         ori_hdr.append(lbl_ori)
         ori_hdr.append(self.lbl_disp_ori_cur)
-        adv_card.append(ori_hdr)
+        ori_sec.append(ori_hdr)
 
         self.disp_ori_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.disp_ori_box.set_homogeneous(True)
-        adv_card.append(self.disp_ori_box)
-        body_box.append(adv_card)
+        ori_sec.append(self.disp_ori_box)
+        body_box.append(ori_sec)
 
         self.stack.add_named(page, "display")
 
@@ -9715,9 +9759,9 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self.lbl_disp_kelvin.set_text(f"{k}K")
         for kv, btn in getattr(self, "disp_kelvin_presets", {}).items():
             if kv == int(k):
-                btn.add_css_class("preset-selected")
+                btn.add_css_class("is-active")
             else:
-                btn.remove_css_class("preset-selected")
+                btn.remove_css_class("is-active")
 
     def on_disp_bright_changed(self, scale):
         if getattr(self, "_updating_bright_programmatically", False) or getattr(self, "_disp_syncing", False):
@@ -9749,14 +9793,15 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         save_target_kelvin(k)
         for kv, btn in getattr(self, "disp_kelvin_presets", {}).items():
             if kv == int(k):
-                btn.add_css_class("preset-selected")
+                btn.add_css_class("is-active")
             else:
-                btn.remove_css_class("preset-selected")
+                btn.remove_css_class("is-active")
         if hasattr(self, "scale_kelvin"):
             self._syncing_switches = True
             self.scale_kelvin.set_value(k)
             self.lbl_kelvin.set_text(f"{k}K")
             self._mark_kelvin_presets(k)
+            self._sync_nl_banner(self.switch_night.get_active(), k)
             self._syncing_switches = False
         if self.switch_disp_night.get_active():
             schedule_realtime_kelvin(k)
@@ -9782,7 +9827,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self._clear_box(self.disp_mon_tabs)
         if not monitors:
             self.disp_mon_tabs.set_visible(False)
-            self.lbl_disp_mon_name.set_text("󰍹 No Display Detected")
+            self.lbl_disp_mon_name.set_text("No Display Detected")
             self.lbl_disp_mon_meta.set_text("Unable to read Hyprland monitors")
             return
 
@@ -9794,9 +9839,10 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         if len(monitors) > 1:
             self.disp_mon_tabs.set_visible(True)
             for m in monitors:
-                b = Gtk.Button(label=f"󰍹 {m['name']}")
+                b = Gtk.Button(label=m["name"])
                 is_cur = (m["name"] == selected["name"])
-                b.set_css_classes(["seg-tab-btn", "tab-active"] if is_cur else ["seg-tab-btn"])
+                b.set_css_classes(["wifi-seg-btn", "is-active"] if is_cur else ["wifi-seg-btn"])
+                _apply_control_affordance(b, f"Select monitor {m['name']}")
                 b.connect("clicked", lambda btn, mn=m["name"]: self._select_display_monitor(mn))
                 self.disp_mon_tabs.append(b)
         else:
@@ -9804,9 +9850,9 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
         cur_hz_str = _format_hz(selected["refresh_rate"])
         cur_scale_pct = int(round(selected["scale"] * 100))
-        self.lbl_disp_mon_name.set_text(f"󰍹 {selected['name']} • {selected['description']}")
+        self.lbl_disp_mon_name.set_text(f"{selected['name']} · {selected['description']}")
         self.lbl_disp_mon_meta.set_text(
-            f"{selected['width']} × {selected['height']}  •  {cur_hz_str} Hz  •  Scale {cur_scale_pct}%"
+            f"{selected['width']} × {selected['height']} · {cur_hz_str} Hz · Scale {cur_scale_pct}%"
         )
 
         # Refresh Rate buttons
@@ -9818,14 +9864,15 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             r_lbl = f"{_format_hz(r)} Hz"
             is_cur = abs(r - selected["refresh_rate"]) < 0.08
             b = Gtk.Button(label=r_lbl)
-            b.set_css_classes(["preset-btn", "preset-selected"] if is_cur else ["preset-btn"])
+            b.set_css_classes(["cc-mode-btn", "is-active"] if is_cur else ["cc-mode-btn"])
+            _apply_control_affordance(b, f"Set refresh rate to {r_lbl}")
             b.connect(
                 "clicked",
                 lambda btn, mon=selected, hz=r: self._on_apply_display(mon, hz=hz),
             )
             self.disp_hz_box.append(b)
 
-        # Resolution buttons (grid-like rows of up to 2 per row cleanly)
+        # Resolution buttons (2 per row)
         self._clear_box(self.disp_res_box)
         self.lbl_disp_res_cur.set_text(f"{selected['width']} × {selected['height']}")
         resolutions = selected.get("resolutions", [(selected["width"], selected["height"])])
@@ -9835,7 +9882,8 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             for w_val, h_val in resolutions[i:i + 2]:
                 is_cur = (w_val == selected["width"] and h_val == selected["height"])
                 b = Gtk.Button(label=f"{w_val} × {h_val}")
-                b.set_css_classes(["preset-btn", "preset-selected"] if is_cur else ["preset-btn"])
+                b.set_css_classes(["cc-mode-btn", "is-active"] if is_cur else ["cc-mode-btn"])
+                _apply_control_affordance(b, f"Set resolution to {w_val} by {h_val}")
                 b.connect(
                     "clicked",
                     lambda btn, mon=selected, rw=w_val, rh=h_val: self._on_apply_display(mon, width=rw, height=rh),
@@ -9850,7 +9898,8 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             sc_pct = int(round(sc * 100))
             is_cur = abs(selected["scale"] - sc) < 0.03
             b = Gtk.Button(label=f"{sc_pct}%")
-            b.set_css_classes(["preset-btn", "preset-selected"] if is_cur else ["preset-btn"])
+            b.set_css_classes(["wifi-dns-preset", "is-active"] if is_cur else ["wifi-dns-preset"])
+            _apply_control_affordance(b, f"Set display scale to {sc_pct}%")
             b.connect(
                 "clicked",
                 lambda btn, mon=selected, s=sc: self._on_apply_display(mon, scale=s),
@@ -9867,7 +9916,8 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             for mode_id, mode_lbl in ((0, "Off"), (2, "Auto (Full)"), (1, "Always On")):
                 is_cur = (vrr_mode == mode_id)
                 b = Gtk.Button(label=mode_lbl)
-                b.set_css_classes(["preset-btn", "preset-selected"] if is_cur else ["preset-btn"])
+                b.set_css_classes(["cc-mode-btn", "is-active"] if is_cur else ["cc-mode-btn"])
+                _apply_control_affordance(b, f"Set adaptive sync to {mode_lbl}")
                 b.connect("clicked", lambda btn, vm=mode_id: self._on_apply_vrr(vm))
                 self.disp_vrr_box.append(b)
 
@@ -9878,7 +9928,8 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         for tr_id, tr_lbl in ((0, "Normal"), (1, "90°"), (2, "180°"), (3, "270°")):
             is_cur = (selected["transform"] == tr_id)
             b = Gtk.Button(label=tr_lbl)
-            b.set_css_classes(["preset-btn", "preset-selected"] if is_cur else ["preset-btn"])
+            b.set_css_classes(["wifi-dns-preset", "is-active"] if is_cur else ["wifi-dns-preset"])
+            _apply_control_affordance(b, f"Set display orientation to {tr_lbl}")
             b.connect(
                 "clicked",
                 lambda btn, mon=selected, tr=tr_id: self._on_apply_display(mon, transform=tr),
