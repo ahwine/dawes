@@ -8095,95 +8095,128 @@ class ControlCenterWindow(Adw.ApplicationWindow):
     # 4. Night Light Subpage
     # ---------------------------------------------------------
     def build_nightlight_page(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        page.set_margin_top(14)
-        page.set_margin_bottom(14)
-        page.set_margin_start(14)
-        page.set_margin_end(14)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        btn_back = Gtk.Button(label="")
-        btn_back.set_css_classes(["icon-action-btn"])
+        # Header: [<-]  NIGHT LIGHT  [switch]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        btn_back = Gtk.Button()
+        btn_back.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(btn_back, build_wifi_ui_svg("back", "#cfcfcf"), 14, "Back to Control Center")
         btn_back.connect("clicked", lambda b: self.go_back_to_main())
         hdr.append(btn_back)
 
-        lbl = Gtk.Label(label="Night Light", xalign=0)
-        lbl.set_css_classes(["header-title"])
+        lbl = Gtk.Label(label="NIGHT LIGHT", xalign=0)
+        lbl.set_css_classes(["wifi-header-title"])
         lbl.set_hexpand(True)
         hdr.append(lbl)
+
+        self.switch_night = Gtk.Switch()
+        self.switch_night.set_css_classes(["wifi-toggle"])
+        self.switch_night.set_valign(Gtk.Align.CENTER)
+        _apply_control_affordance(self.switch_night, "Toggle Night Light")
+        self.switch_night.set_tooltip_text("Toggle Night Light")
+        self.switch_night.connect("state-set", self.on_switch_night_set)
+        hdr.append(self.switch_night)
         page.append(hdr)
 
-        pwr_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        pwr_card.set_css_classes(["card-box"])
-        lbl_pwr = Gtk.Label(label="Enable Night Light", xalign=0)
-        lbl_pwr.set_hexpand(True)
-        self.switch_night = Gtk.Switch()
-        self.switch_night.connect("state-set", self.on_switch_night_set)
-        pwr_card.append(lbl_pwr)
-        pwr_card.append(self.switch_night)
-        page.append(pwr_card)
+        # Status Banner (inverted white when ON, dark bordered when OFF)
+        self.nl_status_banner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.nl_status_banner.set_css_classes(["cc-status-banner-off"])
+        self.lbl_nl_banner_title = Gtk.Label(label="Night Light Off", xalign=0)
+        self.lbl_nl_banner_title.set_css_classes(["cc-status-banner-title"])
+        self.lbl_nl_banner_sub = Gtk.Label(label="Target · 4000K", xalign=0)
+        self.lbl_nl_banner_sub.set_css_classes(["cc-status-banner-sub"])
+        self.nl_status_banner.append(self.lbl_nl_banner_title)
+        self.nl_status_banner.append(self.lbl_nl_banner_sub)
+        page.append(self.nl_status_banner)
 
-        # Slider Card
+        # Color Temperature Slider Section
+        lbl_temp_sec = Gtk.Label(label="COLOR TEMPERATURE", xalign=0)
+        lbl_temp_sec.set_css_classes(["wifi-section-lbl"])
+        page.append(lbl_temp_sec)
+
         slider_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        slider_card.set_css_classes(["card-box"])
+        slider_card.set_css_classes(["wifi-list-frame", "cc-card-pad"])
 
         lbl_warmth_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        lbl_w = Gtk.Label(label="Color Temperature", xalign=0)
+        lbl_w = Gtk.Label(label="Warmth", xalign=0)
+        lbl_w.set_css_classes(["wifi-opt-lbl"])
         lbl_w.set_hexpand(True)
         self.lbl_kelvin = Gtk.Label(label="4000K", xalign=1)
+        self.lbl_kelvin.set_css_classes(["wifi-net-ssid"])
         lbl_warmth_hdr.append(lbl_w)
         lbl_warmth_hdr.append(self.lbl_kelvin)
         slider_card.append(lbl_warmth_hdr)
 
         self.scale_kelvin = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 2500, 6000, 100)
         self.scale_kelvin.set_value(get_target_kelvin())
+        _apply_control_affordance(self.scale_kelvin, "Color temperature in Kelvin")
         self.scale_kelvin.connect("value-changed", self.on_kelvin_changed)
         slider_card.append(self.scale_kelvin)
 
         lbl_desc = Gtk.Label(label="Warmer colors reduce eye strain in low-light conditions.", xalign=0)
-        lbl_desc.set_css_classes(["dim-label"])
+        lbl_desc.set_css_classes(["wifi-hint-lbl"])
         lbl_desc.set_wrap(True)
         lbl_desc.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        lbl_desc.set_max_width_chars(35)
+        lbl_desc.set_max_width_chars(38)
         slider_card.append(lbl_desc)
         page.append(slider_card)
 
-        # Presets Card
-        preset_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        preset_card.set_css_classes(["card-box"])
-        lbl_pre = Gtk.Label(label="Temperature Presets", xalign=0)
-        lbl_pre.set_css_classes(["card-title"])
-        preset_card.append(lbl_pre)
+        # Presets Section
+        lbl_pre = Gtk.Label(label="PRESETS", xalign=0)
+        lbl_pre.set_css_classes(["wifi-section-lbl"])
+        page.append(lbl_pre)
 
         grid = Gtk.Grid()
         grid.set_column_spacing(8)
         grid.set_row_spacing(8)
         grid.set_column_homogeneous(True)
-        preset_card.append(grid)
+        page.append(grid)
 
-        p1 = Gtk.Button(label="Candle (2500K)")
-        p1.set_css_classes(["preset-btn"])
+        p1 = Gtk.Button(label="Candle · 2500K")
+        p1.set_css_classes(["cc-mode-btn"])
+        _apply_control_affordance(p1, "Set Night Light to Candle 2500K")
         p1.connect("clicked", lambda b: self.set_preset_kelvin(2500))
         grid.attach(p1, 0, 0, 1, 1)
 
-        p2 = Gtk.Button(label="Warm (3200K)")
-        p2.set_css_classes(["preset-btn"])
+        p2 = Gtk.Button(label="Warm · 3200K")
+        p2.set_css_classes(["cc-mode-btn"])
+        _apply_control_affordance(p2, "Set Night Light to Warm 3200K")
         p2.connect("clicked", lambda b: self.set_preset_kelvin(3200))
         grid.attach(p2, 1, 0, 1, 1)
 
-        p3 = Gtk.Button(label="Moderate (4200K)")
-        p3.set_css_classes(["preset-btn"])
+        p3 = Gtk.Button(label="Moderate · 4200K")
+        p3.set_css_classes(["cc-mode-btn"])
+        _apply_control_affordance(p3, "Set Night Light to Moderate 4200K")
         p3.connect("clicked", lambda b: self.set_preset_kelvin(4200))
         grid.attach(p3, 0, 1, 1, 1)
 
-        p4 = Gtk.Button(label="Mild (5200K)")
-        p4.set_css_classes(["preset-btn"])
+        p4 = Gtk.Button(label="Mild · 5200K")
+        p4.set_css_classes(["cc-mode-btn"])
+        _apply_control_affordance(p4, "Set Night Light to Mild 5200K")
         p4.connect("clicked", lambda b: self.set_preset_kelvin(5200))
         grid.attach(p4, 1, 1, 1, 1)
         self.kelvin_presets = {2500: p1, 3200: p2, 4200: p3, 5200: p4}
 
-        page.append(preset_card)
         self.stack.add_named(page, "nightlight")
+
+    def _sync_nl_banner(self, active: bool, k: int):
+        if not hasattr(self, "nl_status_banner"):
+            return
+        if active:
+            self.nl_status_banner.set_css_classes(["cc-status-banner"])
+            self.lbl_nl_banner_title.set_text(f"{int(k)}K")
+            self.lbl_nl_banner_sub.set_text("Active · Warm color filter")
+        else:
+            self.nl_status_banner.set_css_classes(["cc-status-banner-off"])
+            self.lbl_nl_banner_title.set_text("Night Light Off")
+            self.lbl_nl_banner_sub.set_text(f"Target · {int(k)}K")
 
     def refresh_nightlight_page(self):
         active = is_nightlight_on()
@@ -8194,13 +8227,14 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self.scale_kelvin.set_value(k)
         self.lbl_kelvin.set_text(f"{k}K")
         self._mark_kelvin_presets(k)
+        self._sync_nl_banner(active, k)
 
     def _mark_kelvin_presets(self, k):
         for val, b in getattr(self, "kelvin_presets", {}).items():
             if val == int(k):
-                b.add_css_class("preset-selected")
+                b.add_css_class("is-active")
             else:
-                b.remove_css_class("preset-selected")
+                b.remove_css_class("is-active")
 
     def on_switch_night_set(self, switch, state):
         if getattr(self, "_syncing_switches", False):
@@ -8208,6 +8242,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         k = int(self.scale_kelvin.get_value())
         save_target_kelvin(k)
         apply_nightlight(k, state)
+        self._sync_nl_banner(bool(state), k)
         self._sync_disp_nightlight_widgets()
         self.async_refresh_state()
         return False
@@ -8219,6 +8254,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self.lbl_kelvin.set_text(f"{k}K")
         save_target_kelvin(k)
         self._mark_kelvin_presets(k)
+        self._sync_nl_banner(self.switch_night.get_active(), k)
         self._sync_disp_nightlight_widgets()
         if self.switch_night.get_active():
             schedule_realtime_kelvin(k)
@@ -8231,6 +8267,8 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self.switch_night.set_active(True)
         self._syncing_switches = False
         apply_nightlight(k, True)
+        self._mark_kelvin_presets(k)
+        self._sync_nl_banner(True, k)
         self._sync_disp_nightlight_widgets()
         self.async_refresh_state()
 
@@ -8238,180 +8276,209 @@ class ControlCenterWindow(Adw.ApplicationWindow):
     # 5. Caffeine Subpage
     # ---------------------------------------------------------
     def build_caffeine_page(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        page.set_margin_top(14)
-        page.set_margin_bottom(14)
-        page.set_margin_start(14)
-        page.set_margin_end(14)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        btn_back = Gtk.Button(label="")
-        btn_back.set_css_classes(["icon-action-btn"])
+        # Header: [<-]  CAFFEINE  [switch]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        btn_back = Gtk.Button()
+        btn_back.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(btn_back, build_wifi_ui_svg("back", "#cfcfcf"), 14, "Back to Control Center")
         btn_back.connect("clicked", lambda b: self.go_back_to_main())
         hdr.append(btn_back)
 
-        lbl = Gtk.Label(label="Caffeine Mode", xalign=0)
-        lbl.set_css_classes(["header-title"])
+        lbl = Gtk.Label(label="CAFFEINE", xalign=0)
+        lbl.set_css_classes(["wifi-header-title"])
         lbl.set_hexpand(True)
         hdr.append(lbl)
+
+        self.switch_caff = Gtk.Switch()
+        self.switch_caff.set_css_classes(["wifi-toggle"])
+        self.switch_caff.set_valign(Gtk.Align.CENTER)
+        _apply_control_affordance(self.switch_caff, "Toggle Caffeine mode")
+        self.switch_caff.set_tooltip_text("Toggle Caffeine mode")
+        self.switch_caff.connect("state-set", self.on_switch_caff_set)
+        hdr.append(self.switch_caff)
         page.append(hdr)
 
-        pwr_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        pwr_card.set_css_classes(["card-box"])
-        lbl_pwr = Gtk.Label(label="Inhibit Sleep & Screen Dim", xalign=0)
-        lbl_pwr.set_hexpand(True)
-        self.switch_caff = Gtk.Switch()
-        self.switch_caff.connect("state-set", self.on_switch_caff_set)
-        pwr_card.append(lbl_pwr)
-        pwr_card.append(self.switch_caff)
-        page.append(pwr_card)
+        # Status Banner
+        self.caff_status_banner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.caff_status_banner.set_css_classes(["cc-status-banner-off"])
+        self.lbl_caff_status = Gtk.Label(label="Inactive", xalign=0)
+        self.lbl_caff_status.set_css_classes(["cc-status-banner-title"])
+        self.lbl_caff_sub = Gtk.Label(label="Display sleep follows hypridle", xalign=0)
+        self.lbl_caff_sub.set_css_classes(["cc-status-banner-sub"])
+        self.caff_status_banner.append(self.lbl_caff_status)
+        self.caff_status_banner.append(self.lbl_caff_sub)
+        page.append(self.caff_status_banner)
 
-        # Status Card
-        info_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        info_card.set_css_classes(["card-box"])
-        self.lbl_caff_status = Gtk.Label(label="Status: Inactive", xalign=0)
-        self.lbl_caff_status.set_css_classes(["card-title"])
-        info_card.append(self.lbl_caff_status)
-
-        desc = Gtk.Label(
-            label="When Caffeine is active, hypridle is paused, preventing your screen from turning off and preventing the lock screen.",
-            xalign=0
-        )
-        desc.set_css_classes(["dim-label"])
-        desc.set_wrap(True)
-        desc.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        desc.set_max_width_chars(35)
-        info_card.append(desc)
-        page.append(info_card)
-
-        # Timer Presets Card
-        timer_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        timer_card.set_css_classes(["card-box"])
-        lbl_t = Gtk.Label(label="Keep Awake Duration", xalign=0)
-        lbl_t.set_css_classes(["card-title"])
-        timer_card.append(lbl_t)
+        # Duration Presets Section
+        lbl_t = Gtk.Label(label="KEEP AWAKE DURATION", xalign=0)
+        lbl_t.set_css_classes(["wifi-section-lbl"])
+        page.append(lbl_t)
 
         grid = Gtk.Grid()
         grid.set_column_spacing(8)
         grid.set_row_spacing(8)
         grid.set_column_homogeneous(True)
-        timer_card.append(grid)
+        page.append(grid)
 
         t_indef = Gtk.Button(label="Indefinite")
-        t_indef.set_css_classes(["preset-btn"])
+        t_indef.set_css_classes(["cc-mode-btn"])
+        _apply_control_affordance(t_indef, "Keep awake indefinitely")
         t_indef.connect("clicked", lambda b: self.start_caffeine_duration(0))
         grid.attach(t_indef, 0, 0, 1, 1)
 
         t_15 = Gtk.Button(label="15 Minutes")
-        t_15.set_css_classes(["preset-btn"])
+        t_15.set_css_classes(["cc-mode-btn"])
+        _apply_control_affordance(t_15, "Keep awake for 15 minutes")
         t_15.connect("clicked", lambda b: self.start_caffeine_duration(15))
         grid.attach(t_15, 1, 0, 1, 1)
 
         t_30 = Gtk.Button(label="30 Minutes")
-        t_30.set_css_classes(["preset-btn"])
+        t_30.set_css_classes(["cc-mode-btn"])
+        _apply_control_affordance(t_30, "Keep awake for 30 minutes")
         t_30.connect("clicked", lambda b: self.start_caffeine_duration(30))
         grid.attach(t_30, 0, 1, 1, 1)
 
         t_60 = Gtk.Button(label="1 Hour")
-        t_60.set_css_classes(["preset-btn"])
+        t_60.set_css_classes(["cc-mode-btn"])
+        _apply_control_affordance(t_60, "Keep awake for 1 hour")
         t_60.connect("clicked", lambda b: self.start_caffeine_duration(60))
         grid.attach(t_60, 1, 1, 1, 1)
         self.caff_presets = {0: t_indef, 15: t_15, 30: t_30, 60: t_60}
 
-        page.append(timer_card)
+        # Note frame
+        info_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        info_card.set_css_classes(["wifi-list-frame", "cc-card-pad"])
+        desc = Gtk.Label(
+            label="When Caffeine is active, hypridle is paused to keep the display awake and prevent automatic screen locking.",
+            xalign=0,
+        )
+        desc.set_css_classes(["wifi-hint-lbl"])
+        desc.set_wrap(True)
+        desc.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        desc.set_max_width_chars(38)
+        info_card.append(desc)
+        page.append(info_card)
+
         self.stack.add_named(page, "caffeine")
 
     # ---------------------------------------------------------
     # 5b. Location & GPS Subpage
     # ---------------------------------------------------------
     def build_location_page(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        page.set_margin_top(14)
-        page.set_margin_bottom(14)
-        page.set_margin_start(14)
-        page.set_margin_end(14)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        self.btn_loc_back = Gtk.Button(label="")
-        self.btn_loc_back.set_css_classes(["icon-action-btn"])
-        self.btn_loc_back.set_tooltip_text("Back")
+        # Header: [<-]  LOCATION  [switch]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        self.btn_loc_back = Gtk.Button()
+        self.btn_loc_back.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(self.btn_loc_back, build_wifi_ui_svg("back", "#cfcfcf"), 14, "Back to Control Center")
         self.btn_loc_back.connect("clicked", lambda b: self.go_back_to_main())
         hdr.append(self.btn_loc_back)
 
-        lbl = Gtk.Label(label="Location & GPS", xalign=0)
-        lbl.set_css_classes(["header-title"])
+        lbl = Gtk.Label(label="LOCATION", xalign=0)
+        lbl.set_css_classes(["wifi-header-title"])
         lbl.set_hexpand(True)
         hdr.append(lbl)
 
-        self.btn_loc_refresh = Gtk.Button(label="Sync")
-        self.btn_loc_refresh.set_css_classes(["small-action-btn"])
-        self.btn_loc_refresh.set_tooltip_text("Sync location and refresh weather")
-        self.btn_loc_refresh.connect("clicked", lambda b: self.on_location_refresh())
-        hdr.append(self.btn_loc_refresh)
+        self.switch_location = Gtk.Switch()
+        self.switch_location.set_css_classes(["wifi-toggle"])
+        self.switch_location.set_valign(Gtk.Align.CENTER)
+        _apply_control_affordance(self.switch_location, "Toggle Location Services")
+        self.switch_location.set_tooltip_text("Toggle Location Services")
+        self.switch_location.connect("state-set", self.on_switch_location_set)
+        hdr.append(self.switch_location)
         page.append(hdr)
 
-        # Master Location / GPS toggle card
-        sw_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        sw_card.set_css_classes(["card-box"])
-        lbl_sw = Gtk.Label(label="Location Services", xalign=0)
-        lbl_sw.set_hexpand(True)
-        self.switch_location = Gtk.Switch()
-        self.switch_location.connect("state-set", self.on_switch_location_set)
-        sw_card.append(lbl_sw)
-        sw_card.append(self.switch_location)
-        page.append(sw_card)
+        # Region Source Mode (Wi-Fi segmented control)
+        src_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lbl_m = Gtk.Label(label="REGION SOURCE", xalign=0)
+        lbl_m.set_css_classes(["wifi-section-lbl"])
+        src_sec.append(lbl_m)
 
-        # Region Source Mode card (Fixed London vs Auto IP GPS)
-        mode_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        mode_card.set_css_classes(["card-box"])
-        lbl_m = Gtk.Label(label="Region Source", xalign=0)
-        lbl_m.set_css_classes(["card-title"])
-        mode_card.append(lbl_m)
-
-        mgrid = Gtk.Grid()
-        mgrid.set_column_spacing(8)
-        mgrid.set_row_spacing(8)
-        mgrid.set_column_homogeneous(True)
-        mode_card.append(mgrid)
+        seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        seg.set_homogeneous(True)
+        seg.set_css_classes(["wifi-seg-box"])
 
         btn_fixed = Gtk.Button(label="Fixed: London")
-        btn_fixed.set_css_classes(["preset-btn"])
+        btn_fixed.set_css_classes(["wifi-seg-btn"])
+        _apply_control_affordance(btn_fixed, "Use fixed London location")
         btn_fixed.connect("clicked", lambda b: self.on_location_select_mode("fixed"))
-        mgrid.attach(btn_fixed, 0, 0, 1, 1)
+        seg.append(btn_fixed)
 
         btn_auto = Gtk.Button(label="Auto (IP GPS)")
-        btn_auto.set_css_classes(["preset-btn"])
+        btn_auto.set_css_classes(["wifi-seg-btn"])
+        _apply_control_affordance(btn_auto, "Detect location automatically via IP")
         btn_auto.connect("clicked", lambda b: self.on_location_select_mode("auto"))
-        mgrid.attach(btn_auto, 1, 0, 1, 1)
+        seg.append(btn_auto)
 
         self.loc_mode_btns = {"fixed": btn_fixed, "auto": btn_auto}
-        page.append(mode_card)
+        src_sec.append(seg)
+        page.append(src_sec)
 
-        # Status & Coordinates card
-        info_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        info_card.set_css_classes(["card-box"])
-        self.lbl_loc_status = Gtk.Label(label="Active Region: London", xalign=0)
-        self.lbl_loc_status.set_css_classes(["card-title"])
-        info_card.append(self.lbl_loc_status)
+        # Status & Coordinates key-value table (Wi-Fi status table style)
+        st_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lbl_st = Gtk.Label(label="STATUS", xalign=0)
+        lbl_st.set_css_classes(["wifi-section-lbl"])
+        st_sec.append(lbl_st)
 
-        self.lbl_loc_coords = Gtk.Label(label="Coordinates: 51.5074, -0.1278", xalign=0)
-        self.lbl_loc_coords.set_css_classes(["dim-label"])
-        info_card.append(self.lbl_loc_coords)
+        info_table = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        info_table.set_css_classes(["wifi-list-frame"])
 
-        self.lbl_loc_tz = Gtk.Label(label="Timezone: Asia/Jakarta (WIB · UTC+7)", xalign=0)
-        self.lbl_loc_tz.set_css_classes(["dim-label"])
-        info_card.append(self.lbl_loc_tz)
+        def _loc_row(key_lbl: str, init_val: str, is_last: bool = False) -> Gtk.Label:
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            r.set_css_classes(["wifi-status-row", "wifi-row-last"] if is_last else ["wifi-status-row"])
+            lk = Gtk.Label(label=key_lbl, xalign=0)
+            lk.set_css_classes(["wifi-status-key"])
+            lv = Gtk.Label(label=init_val, xalign=1)
+            lv.set_css_classes(["wifi-status-val"])
+            lv.set_hexpand(True)
+            lv.set_ellipsize(Pango.EllipsizeMode.END)
+            r.append(lk)
+            r.append(lv)
+            info_table.append(r)
+            return lv
+
+        self.lbl_loc_status = _loc_row("REGION", "London (Fixed)")
+        self.lbl_loc_coords = _loc_row("COORDINATES", "51.5074, -0.1278")
+        self.lbl_loc_tz = _loc_row("TIMEZONE", "UTC (System Timezone)", is_last=True)
+        st_sec.append(info_table)
 
         self.lbl_loc_desc = Gtk.Label(
             label="Used by Calendar Weather and Clock Sunrise/Sunset widgets. When off, widgets use the last saved location.",
             xalign=0,
         )
-        self.lbl_loc_desc.set_css_classes(["dim-label"])
+        self.lbl_loc_desc.set_css_classes(["wifi-hint-lbl"])
         self.lbl_loc_desc.set_wrap(True)
         self.lbl_loc_desc.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.lbl_loc_desc.set_max_width_chars(38)
-        info_card.append(self.lbl_loc_desc)
-        page.append(info_card)
+        self.lbl_loc_desc.set_max_width_chars(40)
+        st_sec.append(self.lbl_loc_desc)
+        page.append(st_sec)
+
+        spacer = Gtk.Box()
+        spacer.set_vexpand(True)
+        page.append(spacer)
+
+        # Pinned footer action
+        self.btn_loc_refresh = Gtk.Button(label="Sync Location")
+        self.btn_loc_refresh.set_css_classes(["wifi-btn-secondary"])
+        self.btn_loc_refresh.set_tooltip_text("Sync location and refresh weather")
+        _apply_control_affordance(self.btn_loc_refresh, "Sync location and refresh weather")
+        self.btn_loc_refresh.connect("clicked", lambda b: self.on_location_refresh())
+        page.append(self.btn_loc_refresh)
 
         self.stack.add_named(page, "location")
 
@@ -8430,9 +8497,9 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             for k, btn in self.loc_mode_btns.items():
                 btn.set_sensitive(enabled)
                 if enabled and k == mode:
-                    btn.add_css_class("preset-selected")
+                    btn.add_css_class("is-active")
                 else:
-                    btn.remove_css_class("preset-selected")
+                    btn.remove_css_class("is-active")
 
         if hasattr(self, "btn_loc_refresh"):
             self.btn_loc_refresh.set_sensitive(enabled)
@@ -8440,27 +8507,27 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         if not enabled:
             if mode == "fixed":
                 city = loc.get("city", "London")
-                lat = float(loc.get("lat", 51.5074))
-                lon = float(loc.get("lon", -0.1278))
+                lat = float(loc.get("lat", -7.2575))
+                lon = float(loc.get("lon", 112.7521))
             else:
                 city = loc.get("auto_city") or loc.get("city", "London")
-                lat = float(loc.get("auto_lat", loc.get("lat", 51.5074)))
-                lon = float(loc.get("auto_lon", loc.get("lon", -0.1278)))
-            self.lbl_loc_status.set_text(f"Last GPS Region: {city}")
-            self.lbl_loc_coords.set_text(f"Last Coordinates: {lat:.4f}, {lon:.4f}")
-            self.lbl_loc_desc.set_text("GPS is off. Weather and sun times continue using the last saved GPS location.")
+                lat = float(loc.get("auto_lat", loc.get("lat", -7.2575)))
+                lon = float(loc.get("auto_lon", loc.get("lon", 112.7521)))
+            self.lbl_loc_status.set_text(f"{city} (Last Saved)")
+            self.lbl_loc_coords.set_text(f"{lat:.4f}, {lon:.4f}")
+            self.lbl_loc_desc.set_text("Location is off. Weather and sun times continue using the last saved location.")
         else:
             if mode == "fixed":
                 city = loc.get("city", "London")
-                lat = float(loc.get("lat", 51.5074))
-                lon = float(loc.get("lon", -0.1278))
-                self.lbl_loc_status.set_text(f"Active Region: {city} (Fixed)")
+                lat = float(loc.get("lat", -7.2575))
+                lon = float(loc.get("lon", 112.7521))
+                self.lbl_loc_status.set_text(f"{city} (Fixed)")
             else:
                 city = loc.get("auto_city", "London")
-                lat = float(loc.get("auto_lat", 51.5074))
-                lon = float(loc.get("auto_lon", -0.1278))
-                self.lbl_loc_status.set_text(f"Active Region: {city} (Auto IP)")
-            self.lbl_loc_coords.set_text(f"Coordinates: {lat:.4f}, {lon:.4f}")
+                lat = float(loc.get("auto_lat", -7.2575))
+                lon = float(loc.get("auto_lon", 112.7521))
+                self.lbl_loc_status.set_text(f"{city} (Auto IP)")
+            self.lbl_loc_coords.set_text(f"{lat:.4f}, {lon:.4f}")
             self.lbl_loc_desc.set_text("Synced with Calendar Weather and Clock Sunrise/Sunset widgets.")
 
     def on_location_toggle(self):
@@ -8489,12 +8556,12 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         if not loc.get("enabled", True):
             return
         if loc.get("mode") == "auto":
-            self.btn_loc_refresh.set_label("...")
+            self.btn_loc_refresh.set_label("Syncing...")
             self.btn_loc_refresh.set_sensitive(False)
             def _task():
                 detect_auto_location_sync()
                 def _done():
-                    self.btn_loc_refresh.set_label("Sync")
+                    self.btn_loc_refresh.set_label("Sync Location")
                     self.btn_loc_refresh.set_sensitive(True)
                     self.refresh_location_page()
                     self.schedule_state_refresh(include_subpages=False)
@@ -8511,23 +8578,27 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self.switch_caff.set_active(active)
         self._syncing_switches = False
         if active:
+            self.caff_status_banner.set_css_classes(["cc-status-banner"])
             try:
                 exp = float(CAFFEINE_STATE_FILE.read_text().strip()) if CAFFEINE_STATE_FILE.exists() else 0
                 if exp > 0:
                     rem = int((exp - time.time()) / 60)
-                    self.lbl_caff_status.set_text(f"Status: Active ({max(0, rem)} mins left)")
+                    self.lbl_caff_status.set_text(f"Active · {max(0, rem)} mins left")
                 else:
-                    self.lbl_caff_status.set_text("Status: Active (Indefinite)")
+                    self.lbl_caff_status.set_text("Active · Indefinite")
             except Exception:
-                self.lbl_caff_status.set_text("Status: Active")
+                self.lbl_caff_status.set_text("Active")
+            self.lbl_caff_sub.set_text("Screen sleep and lock paused")
         else:
-            self.lbl_caff_status.set_text("Status: Inactive")
+            self.caff_status_banner.set_css_classes(["cc-status-banner-off"])
+            self.lbl_caff_status.set_text("Inactive")
+            self.lbl_caff_sub.set_text("Display sleep follows hypridle")
         sel = getattr(self, "_caff_selected", 0) if active else None
         for mins, b in getattr(self, "caff_presets", {}).items():
             if mins == sel:
-                b.add_css_class("preset-selected")
+                b.add_css_class("is-active")
             else:
-                b.remove_css_class("preset-selected")
+                b.remove_css_class("is-active")
 
     def on_switch_caff_set(self, switch, state):
         if getattr(self, "_syncing_switches", False):
