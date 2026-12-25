@@ -8619,56 +8619,63 @@ class ControlCenterWindow(Adw.ApplicationWindow):
     # 5b. Power Mode Subpage
     # ---------------------------------------------------------
     def build_power_page(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        page.set_margin_top(14)
-        page.set_margin_bottom(14)
-        page.set_margin_start(14)
-        page.set_margin_end(14)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        self.btn_power_back = Gtk.Button(label="")
-        self.btn_power_back.set_css_classes(["icon-action-btn"])
-        self.btn_power_back.set_tooltip_text("Back")
+        # Header: [<-]  POWER MODE  [Stock]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        self.btn_power_back = Gtk.Button()
+        self.btn_power_back.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(self.btn_power_back, build_wifi_ui_svg("back", "#cfcfcf"), 14, "Back to Control Center")
         self.btn_power_back.connect("clicked", lambda b: self.go_back_to_main())
         hdr.append(self.btn_power_back)
 
-        lbl = Gtk.Label(label="Power Mode", xalign=0)
-        lbl.set_css_classes(["header-title"])
+        lbl = Gtk.Label(label="POWER MODE", xalign=0)
+        lbl.set_css_classes(["wifi-header-title"])
         lbl.set_hexpand(True)
         hdr.append(lbl)
 
         self.btn_power_reset = Gtk.Button(label="Stock")
-        self.btn_power_reset.set_css_classes(["small-action-btn"])
+        self.btn_power_reset.set_css_classes(["wifi-header-action"])
+        self.btn_power_reset.set_valign(Gtk.Align.CENTER)
+        self.btn_power_reset.set_size_request(-1, 28)
         self.btn_power_reset.set_tooltip_text("Reset CPU, iGPU, and RTX 2050 to factory stock limits")
+        _apply_control_affordance(self.btn_power_reset, "Reset power limits to stock")
         self.btn_power_reset.connect("clicked", lambda b: self.on_power_reset_stock())
         hdr.append(self.btn_power_reset)
         page.append(hdr)
 
         body_scroll = Gtk.ScrolledWindow()
         body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        body_scroll.set_overlay_scrolling(True)
         body_scroll.set_vexpand(True)
-        body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        body_box.set_margin_end(6)
+        body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         body_scroll.set_child(body_box)
         page.append(body_scroll)
 
         # Service inactive setup card
         self.power_setup_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.power_setup_card.set_css_classes(["card-box"])
+        self.power_setup_card.set_css_classes(["wifi-list-frame", "cc-card-pad"])
         lbl_setup_t = Gtk.Label(label="Power Service Inactive", xalign=0)
-        lbl_setup_t.set_css_classes(["card-title"])
+        lbl_setup_t.set_css_classes(["wifi-net-ssid"])
         self.power_setup_card.append(lbl_setup_t)
         self.lbl_power_setup_msg = Gtk.Label(
             label="Enable the background service once to switch CPU, iGPU, and RTX profiles in real time.",
             xalign=0,
         )
-        self.lbl_power_setup_msg.set_css_classes(["dim-label"])
+        self.lbl_power_setup_msg.set_css_classes(["wifi-hint-lbl"])
         self.lbl_power_setup_msg.set_wrap(True)
         self.lbl_power_setup_msg.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.lbl_power_setup_msg.set_max_width_chars(38)
+        self.lbl_power_setup_msg.set_max_width_chars(40)
         self.power_setup_card.append(self.lbl_power_setup_msg)
         self.btn_power_enable = Gtk.Button(label="Enable Power Service")
-        self.btn_power_enable.set_css_classes(["suggested-action"])
+        self.btn_power_enable.set_css_classes(["wifi-btn-primary"])
+        _apply_control_affordance(self.btn_power_enable, "Enable background power service")
         self.btn_power_enable.connect("clicked", lambda b: self.on_power_enable_service())
         self.power_setup_card.append(self.btn_power_enable)
         self.power_setup_card.set_visible(False)
@@ -8676,44 +8683,44 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
         # Plan B auto-recovery notice card
         self.power_notice_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.power_notice_card.set_css_classes(["card-box"])
+        self.power_notice_card.set_css_classes(["wifi-list-frame", "cc-card-pad"])
         notice_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         lbl_nt = Gtk.Label(label="Auto-Recovery Active", xalign=0)
-        lbl_nt.set_css_classes(["card-title"])
+        lbl_nt.set_css_classes(["wifi-net-ssid"])
         lbl_nt.set_hexpand(True)
         notice_hdr.append(lbl_nt)
         btn_dismiss = Gtk.Button(label="Dismiss")
-        btn_dismiss.set_css_classes(["small-action-btn"])
+        btn_dismiss.set_css_classes(["wifi-btn-compact"])
+        _apply_control_affordance(btn_dismiss, "Dismiss auto-recovery notice")
         btn_dismiss.connect("clicked", lambda b: self.on_power_clear_notice())
         notice_hdr.append(btn_dismiss)
         self.power_notice_card.append(notice_hdr)
         self.lbl_power_notice = Gtk.Label(label="", xalign=0)
-        self.lbl_power_notice.set_css_classes(["dim-label"])
+        self.lbl_power_notice.set_css_classes(["wifi-hint-lbl"])
         self.lbl_power_notice.set_wrap(True)
         self.lbl_power_notice.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.lbl_power_notice.set_max_width_chars(38)
+        self.lbl_power_notice.set_max_width_chars(40)
         self.power_notice_card.append(self.lbl_power_notice)
         self.power_notice_card.set_visible(False)
         body_box.append(self.power_notice_card)
 
-        # Profile selector card
-        mode_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        mode_card.set_css_classes(["card-box"])
+        # Profile section
+        mode_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         mode_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        lbl_m = Gtk.Label(label="Profile", xalign=0)
-        lbl_m.set_css_classes(["card-title"])
+        lbl_m = Gtk.Label(label="PROFILE", xalign=0)
+        lbl_m.set_css_classes(["wifi-section-lbl"])
         lbl_m.set_hexpand(True)
         mode_hdr.append(lbl_m)
         self.lbl_power_eff = Gtk.Label(label="Checking...", xalign=1.0)
-        self.lbl_power_eff.set_css_classes(["dim-label"])
+        self.lbl_power_eff.set_css_classes(["wifi-header-ssid"])
         mode_hdr.append(self.lbl_power_eff)
-        mode_card.append(mode_hdr)
+        mode_sec.append(mode_hdr)
 
         mgrid = Gtk.Grid()
         mgrid.set_column_spacing(8)
         mgrid.set_row_spacing(8)
         mgrid.set_column_homogeneous(True)
-        mode_card.append(mgrid)
+        mode_sec.append(mgrid)
 
         self.power_mode_btns = {}
         mode_items = [
@@ -8724,92 +8731,112 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         ]
         for key, title, col, row in mode_items:
             btn = Gtk.Button(label=title)
-            btn.set_css_classes(["preset-btn"])
+            btn.set_css_classes(["cc-mode-btn"])
+            _apply_control_affordance(btn, f"Set power mode to {title}")
             btn.connect("clicked", lambda b, k=key: self.on_power_select_mode(k))
             mgrid.attach(btn, col, row, 1, 1)
             self.power_mode_btns[key] = btn
 
         self.lbl_power_desc = Gtk.Label(label=POWER_MODE_DESCS["auto"], xalign=0)
-        self.lbl_power_desc.set_css_classes(["dim-label"])
+        self.lbl_power_desc.set_css_classes(["wifi-hint-lbl"])
         self.lbl_power_desc.set_wrap(True)
         self.lbl_power_desc.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.lbl_power_desc.set_max_width_chars(38)
-        mode_card.append(self.lbl_power_desc)
-        body_box.append(mode_card)
+        self.lbl_power_desc.set_max_width_chars(42)
+        mode_sec.append(self.lbl_power_desc)
+        body_box.append(mode_sec)
 
-        # Live Telemetry card (real sysfs / RAPL data)
-        tel_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        tel_card.set_css_classes(["card-box"])
+        # Live Telemetry table (Wi-Fi key-value table aesthetic)
+        tel_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         tel_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        lbl_tel = Gtk.Label(label="Live Telemetry", xalign=0)
-        lbl_tel.set_css_classes(["card-title"])
+        lbl_tel = Gtk.Label(label="LIVE TELEMETRY", xalign=0)
+        lbl_tel.set_css_classes(["wifi-section-lbl"])
         lbl_tel.set_hexpand(True)
         tel_hdr.append(lbl_tel)
         self.lbl_pwr_src = Gtk.Label(label="AC", xalign=1.0)
-        self.lbl_pwr_src.set_css_classes(["dim-label"])
+        self.lbl_pwr_src.set_css_classes(["wifi-header-ssid"])
         tel_hdr.append(self.lbl_pwr_src)
-        tel_card.append(tel_hdr)
+        tel_sec.append(tel_hdr)
 
-        tgrid = Gtk.Grid()
-        tgrid.set_column_spacing(10)
-        tgrid.set_row_spacing(4)
-        tgrid.set_column_homogeneous(True)
-        tel_card.append(tgrid)
+        tel_table = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        tel_table.set_css_classes(["wifi-list-frame"])
 
-        def _make_metric(title, col, row):
-            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            k = Gtk.Label(label=title, xalign=0)
-            k.set_css_classes(["dim-label"])
-            k.set_hexpand(True)
-            v = Gtk.Label(label="--", xalign=1.0)
-            v.set_css_classes(["slider-val"])
-            box.append(k)
-            box.append(v)
-            tgrid.attach(box, col, row, 1, 1)
-            return v
+        def _make_tel_pair(l_key: str, r_key: str):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            row.set_homogeneous(True)
+            row.set_css_classes(["cc-tel-row"])
 
-        self.lbl_pwr_freq = _make_metric("CPU Clock", 0, 0)
-        self.lbl_pwr_watt = _make_metric("CPU Power", 1, 0)
-        self.lbl_pwr_temp = _make_metric("CPU Temp", 0, 1)
-        self.lbl_pwr_load = _make_metric("CPU Load", 1, 1)
-        self.lbl_pwr_pl = _make_metric("RAPL Limit", 0, 2)
-        self.lbl_pwr_rtx = _make_metric("RTX 2050", 1, 2)
+            c1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            c1.set_css_classes(["cc-tel-cell"])
+            k1 = Gtk.Label(label=l_key, xalign=0)
+            k1.set_css_classes(["wifi-field-lbl"])
+            v1 = Gtk.Label(label="--", xalign=1.0)
+            v1.set_css_classes(["wifi-status-val"])
+            v1.set_hexpand(True)
+            c1.append(k1)
+            c1.append(v1)
 
+            c2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            c2.set_css_classes(["cc-tel-cell", "cc-tel-cell-right"])
+            k2 = Gtk.Label(label=r_key, xalign=0)
+            k2.set_css_classes(["wifi-field-lbl"])
+            v2 = Gtk.Label(label="--", xalign=1.0)
+            v2.set_css_classes(["wifi-status-val"])
+            v2.set_hexpand(True)
+            c2.append(k2)
+            c2.append(v2)
+
+            row.append(c1)
+            row.append(c2)
+            tel_table.append(row)
+            return v1, v2
+
+        self.lbl_pwr_freq, self.lbl_pwr_watt = _make_tel_pair("CLOCK", "POWER")
+        self.lbl_pwr_temp, self.lbl_pwr_load = _make_tel_pair("TEMP", "LOAD")
+        self.lbl_pwr_pl, self.lbl_pwr_rtx = _make_tel_pair("RAPL", "RTX")
+
+        meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        meta_row.set_css_classes(["wifi-status-row", "wifi-row-last"])
         self.lbl_pwr_meta = Gtk.Label(
-            label="Display locked at 165 Hz  |  Animations active",
+            label="Display 165 Hz · Animations on",
             xalign=0,
         )
-        self.lbl_pwr_meta.set_css_classes(["dim-label"])
+        self.lbl_pwr_meta.set_css_classes(["wifi-hint-lbl"])
         self.lbl_pwr_meta.set_wrap(True)
         self.lbl_pwr_meta.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.lbl_pwr_meta.set_max_width_chars(38)
-        tel_card.append(self.lbl_pwr_meta)
-        body_box.append(tel_card)
+        self.lbl_pwr_meta.set_max_width_chars(42)
+        meta_row.append(self.lbl_pwr_meta)
+        tel_table.append(meta_row)
+        tel_sec.append(tel_table)
+        body_box.append(tel_sec)
 
-        # RTX 2050 Efficiency card (no overclock)
-        gpu_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        gpu_card.set_css_classes(["card-box"])
-        lbl_g = Gtk.Label(label="RTX 2050 Efficiency (No Overclock)", xalign=0)
-        lbl_g.set_css_classes(["card-title"])
-        gpu_card.append(lbl_g)
+        # RTX 2050 Efficiency presets
+        gpu_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lbl_g = Gtk.Label(label="RTX 2050 EFFICIENCY", xalign=0)
+        lbl_g.set_css_classes(["wifi-section-lbl"])
+        gpu_sec.append(lbl_g)
 
         ggrid = Gtk.Grid()
-        ggrid.set_column_spacing(8)
-        ggrid.set_row_spacing(8)
+        ggrid.set_column_spacing(6)
+        ggrid.set_row_spacing(6)
         ggrid.set_column_homogeneous(True)
-        gpu_card.append(ggrid)
+        gpu_sec.append(ggrid)
 
         self.power_gpu_btns = {}
         gpu_items = [
-            ("stock", "Stock 2100 MHz", 0, 0, 1),
-            ("cap1800", "Cap 1800 MHz", 1, 0, 1),
-            ("uv75", "1800 + UV 75", 0, 1, 1),
-            ("uv100", "1800 + UV 100", 1, 1, 1),
-            ("uv125", "1800 + UV 125", 0, 2, 2),
+            ("stock",   "Stock 2100 · 60W", "2100 MHz factory cap, 0 MHz offset, 60 W power limit",    0, 0, 1),
+            ("cap1800", "Cap 1800 · 50W",   "1800 MHz cap, 0 MHz offset, 50 W power limit",            1, 0, 1),
+            ("uv75",    "1800 UV75 · 50W",  "1800 MHz cap, +75 MHz V/F offset, 50 W power limit",      0, 1, 1),
+            ("uv100",   "1800 UV100 · 50W", "1800 MHz cap, +100 MHz V/F offset, 50 W power limit",     1, 1, 1),
+            ("uv125",   "1800 UV125 · 50W", "1800 MHz cap, +125 MHz V/F offset, 50 W power limit",     0, 2, 1),
+            ("cool42",  "1650 UV75 · 42W",  "1650 MHz cap, +75 MHz V/F offset, 42 W power limit",      1, 2, 1),
+            ("cool38",  "1600 UV100 · 38W", "1600 MHz cap, +100 MHz V/F offset, 38 W power limit",     0, 3, 1),
+            ("cool35",  "1550 UV125 · 35W", "1550 MHz cap, +125 MHz V/F offset, 35 W power limit",     1, 3, 1),
         ]
-        for key, title, col, row, span in gpu_items:
+        for key, title, tip, col, row, span in gpu_items:
             btn = Gtk.Button(label=title)
-            btn.set_css_classes(["preset-btn"])
+            btn.set_tooltip_text(tip)
+            btn.set_css_classes(["wifi-dns-preset"])
+            _apply_control_affordance(btn, f"RTX 2050 preset {title}")
             btn.connect("clicked", lambda b, k=key: self.on_power_select_gpu(k))
             ggrid.attach(btn, col, row, span, 1)
             self.power_gpu_btns[key] = btn
@@ -8818,30 +8845,38 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             label="Applies only while RTX 2050 is active. Never wakes the GPU from D3 sleep.",
             xalign=0,
         )
-        lbl_g_desc.set_css_classes(["dim-label"])
+        lbl_g_desc.set_css_classes(["wifi-hint-lbl"])
         lbl_g_desc.set_wrap(True)
         lbl_g_desc.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        lbl_g_desc.set_max_width_chars(38)
-        gpu_card.append(lbl_g_desc)
-        body_box.append(gpu_card)
+        lbl_g_desc.set_max_width_chars(42)
+        gpu_sec.append(lbl_g_desc)
+        body_box.append(gpu_sec)
 
-        # Audio power save card
-        aud_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        aud_card.set_css_classes(["card-box"])
+        # Options section (Wi-Fi Advanced style)
+        opt_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lbl_opt = Gtk.Label(label="OPTIONS", xalign=0)
+        lbl_opt.set_css_classes(["wifi-section-lbl"])
+        opt_sec.append(lbl_opt)
+
+        aud_frame = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        aud_frame.set_css_classes(["wifi-list-frame", "cc-row-pad"])
         aud_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         aud_vbox.set_hexpand(True)
-        lbl_aud_t = Gtk.Label(label="Audio Power Save", xalign=0)
-        lbl_aud_t.set_css_classes(["card-title"])
+        lbl_aud_t = Gtk.Label(label="Audio power save", xalign=0)
+        lbl_aud_t.set_css_classes(["wifi-opt-lbl"])
         lbl_aud_s = Gtk.Label(label="Off by default to avoid speaker pop", xalign=0)
-        lbl_aud_s.set_css_classes(["dim-label"])
+        lbl_aud_s.set_css_classes(["wifi-hint-lbl"])
         aud_vbox.append(lbl_aud_t)
         aud_vbox.append(lbl_aud_s)
         self.switch_power_audio = Gtk.Switch()
+        self.switch_power_audio.set_css_classes(["wifi-toggle"])
         self.switch_power_audio.set_valign(Gtk.Align.CENTER)
+        _apply_control_affordance(self.switch_power_audio, "Toggle audio power save")
         self.switch_power_audio.connect("state-set", self.on_switch_power_audio_set)
-        aud_card.append(aud_vbox)
-        aud_card.append(self.switch_power_audio)
-        body_box.append(aud_card)
+        aud_frame.append(aud_vbox)
+        aud_frame.append(self.switch_power_audio)
+        opt_sec.append(aud_frame)
+        body_box.append(opt_sec)
 
         self.stack.add_named(page, "power")
 
@@ -8878,16 +8913,16 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         for key, btn in self.power_mode_btns.items():
             btn.set_sensitive(active)
             if active and key == mode:
-                btn.add_css_class("preset-selected")
+                btn.add_css_class("is-active")
             else:
-                btn.remove_css_class("preset-selected")
+                btn.remove_css_class("is-active")
 
         for key, btn in self.power_gpu_btns.items():
             btn.set_sensitive(active)
             if active and key == gpu_preset:
-                btn.add_css_class("preset-selected")
+                btn.add_css_class("is-active")
             else:
-                btn.remove_css_class("preset-selected")
+                btn.remove_css_class("is-active")
 
         eff = st.get("effective_mode", "daemon inactive")
         self.lbl_power_eff.set_text(eff.title() if active else "Service Inactive")
@@ -8975,9 +9010,9 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         gen = self._power_ui_gen
         for key, btn in self.power_mode_btns.items():
             if key == mode:
-                btn.add_css_class("preset-selected")
+                btn.add_css_class("is-active")
             else:
-                btn.remove_css_class("preset-selected")
+                btn.remove_css_class("is-active")
         self.lbl_power_desc.set_text(POWER_MODE_DESCS.get(mode, ""))
 
         def _worker():
@@ -8997,9 +9032,9 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         gen = self._power_ui_gen
         for key, btn in self.power_gpu_btns.items():
             if key == preset:
-                btn.add_css_class("preset-selected")
+                btn.add_css_class("is-active")
             else:
-                btn.remove_css_class("preset-selected")
+                btn.remove_css_class("is-active")
 
         def _worker():
             _powerd_rpc(f"set-gpu {preset}")
