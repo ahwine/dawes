@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/dawes-snake.gif" width="100%" alt="Dawes ASCII dot snake banner">
+  <img src="assets/branding/dawes-banner.gif" width="100%" alt="Dawes ASCII dot snake banner">
 </p>
 
 <h1 align="center">Dawes</h1>
