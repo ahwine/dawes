@@ -270,99 +270,490 @@ def set_wifi_radio(state: bool):
                 _last_radio_state["wifi"] = False
         _notify_waybar_signals(9, 8)
 
-def get_wifi_details():
+def _get_wifi_iface() -> str:
     try:
-        with open("/sys/class/net/wlan0/operstate") as f:
+        out = run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE", "dev", "status"], timeout=2)
+        for line in out.splitlines():
+            parts = line.split(":")
+            if len(parts) >= 2 and parts[1].strip() == "wifi" and parts[0].strip():
+                return parts[0].strip()
+    except Exception:
+        pass
+    return "wlan0"
+
+
+def _unescape_nmcli(val: str) -> str:
+    return val.replace("\\:", ":").replace("\\\\", "\\")
+
+
+def _split_nmcli_escaped(line: str) -> list[str]:
+    parts = []
+    buf = []
+    esc = False
+    for ch in line:
+        if esc:
+            buf.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _freq_to_band(freq_str: str) -> str:
+    m = re.search(r"(\d+)", freq_str or "")
+    if not m:
+        return ""
+    mhz = int(m.group(1))
+    if mhz >= 5925:
+        return "6 GHz"
+    if mhz >= 4900:
+        return "5 GHz"
+    if mhz >= 2400:
+        return "2.4 GHz"
+    return ""
+
+
+def _normalize_wifi_security(sec: str) -> str:
+    s = (sec or "").strip()
+    if not s or s == "--":
+        return "Open"
+    up = s.upper()
+    if "WPA3" in up:
+        return "WPA3"
+    if "WPA2" in up:
+        return "WPA2"
+    if "WPA1" in up or "WPA" in up:
+        return "WPA"
+    if "WEP" in up:
+        return "WEP"
+    return s
+
+
+def _validate_ipv4(addr: str) -> bool:
+    parts = (addr or "").strip().split(".")
+    if len(parts) != 4:
+        return False
+    for p in parts:
+        if not p.isdigit():
+            return False
+        n = int(p)
+        if n < 0 or n > 255 or (len(p) > 1 and p.startswith("0")):
+            return False
+    return True
+
+
+def _get_con_props(conn_name: str) -> dict:
+    props = {}
+    if not conn_name:
+        return props
+    fields = (
+        "connection.id,connection.uuid,connection.metered,"
+        "802-11-wireless.ssid,802-11-wireless.cloned-mac-address,"
+        "ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns,ipv4.ignore-auto-dns,"
+        "IP4.ADDRESS,IP4.GATEWAY,IP4.DNS"
+    )
+    out = run_cmd(["nmcli", "-t", "-f", fields, "con", "show", "id", conn_name], timeout=2)
+    for line in out.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k = k.strip()
+            v = _unescape_nmcli(v.strip())
+            if v == "--":
+                v = ""
+            if k not in props:
+                props[k] = v
+            else:
+                if isinstance(props[k], list):
+                    props[k].append(v)
+                else:
+                    props[k] = [props[k], v]
+    return props
+
+
+def _find_saved_connection_for_ssid(ssid: str) -> str:
+    if not ssid:
+        return ""
+    saved = get_saved_wifi_connections()
+    if ssid in saved:
+        return ssid
+    try:
+        out = run_cmd(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"], timeout=2)
+        for line in out.splitlines():
+            parts = _split_nmcli_escaped(line)
+            if len(parts) >= 2 and parts[1].strip() == "802-11-wireless":
+                cname = parts[0].strip()
+                c_ssid = run_cmd(["nmcli", "-g", "802-11-wireless.ssid", "con", "show", "id", cname], timeout=1.5).strip()
+                if c_ssid == ssid:
+                    return cname
+    except Exception:
+        pass
+    return ""
+
+
+def get_wifi_connection_config(ssid: str, active_details: dict | None = None) -> dict:
+    cfg = {
+        "exists": False,
+        "conn_name": "",
+        "ip_method": "auto",
+        "ip_addr": "",
+        "prefix": "24",
+        "gateway": "",
+        "dns_mode": "auto",
+        "dns_primary": "",
+        "dns_secondary": "",
+        "metered": False,
+        "mac_random": False,
+        "assigned_ip": "",
+        "assigned_gw": "",
+        "assigned_dns": "",
+    }
+    if active_details and active_details.get("ssid") == ssid:
+        cfg["assigned_ip"] = active_details.get("ip", "")
+        cfg["assigned_gw"] = active_details.get("gw", "")
+        cfg["assigned_dns"] = active_details.get("dns_all", active_details.get("dns", ""))
+
+    cname = _find_saved_connection_for_ssid(ssid)
+    if not cname:
+        if cfg["assigned_ip"] and "/" in cfg["assigned_ip"]:
+            ip_p, pre_p = cfg["assigned_ip"].split("/", 1)
+            cfg["ip_addr"] = ip_p
+            cfg["prefix"] = pre_p
+        if cfg["assigned_gw"] and cfg["assigned_gw"] != "Unknown":
+            cfg["gateway"] = cfg["assigned_gw"]
+        return cfg
+
+    props = _get_con_props(cname)
+    cfg["exists"] = True
+    cfg["conn_name"] = cname
+
+    method = str(props.get("ipv4.method", "auto") or "auto").strip().lower()
+    cfg["ip_method"] = "manual" if method == "manual" else "auto"
+
+    raw_addr = props.get("ipv4.addresses", "")
+    if isinstance(raw_addr, list):
+        raw_addr = raw_addr[0] if raw_addr else ""
+    raw_addr = str(raw_addr or "").split(",")[0].strip()
+    if raw_addr and "/" in raw_addr:
+        cfg["ip_addr"], cfg["prefix"] = raw_addr.split("/", 1)
+    elif raw_addr:
+        cfg["ip_addr"] = raw_addr
+    elif cfg["assigned_ip"] and "/" in cfg["assigned_ip"]:
+        cfg["ip_addr"], cfg["prefix"] = cfg["assigned_ip"].split("/", 1)
+
+    raw_gw = str(props.get("ipv4.gateway", "") or "").strip()
+    cfg["gateway"] = raw_gw or (cfg["assigned_gw"] if cfg["assigned_gw"] != "Unknown" else "")
+
+    ignore_auto_dns = str(props.get("ipv4.ignore-auto-dns", "no") or "no").strip().lower() == "yes"
+    raw_dns = props.get("ipv4.dns", "")
+    if isinstance(raw_dns, list):
+        dns_tokens = [x.strip() for part in raw_dns for x in re.split(r"[\s,]+", str(part)) if x.strip()]
+    else:
+        dns_tokens = [x.strip() for x in re.split(r"[\s,]+", str(raw_dns or "")) if x.strip()]
+
+    cfg["dns_mode"] = "manual" if (ignore_auto_dns or bool(dns_tokens)) else "auto"
+    if dns_tokens:
+        cfg["dns_primary"] = dns_tokens[0]
+        if len(dns_tokens) > 1:
+            cfg["dns_secondary"] = dns_tokens[1]
+
+    metered_val = str(props.get("connection.metered", "unknown") or "unknown").strip().lower()
+    cfg["metered"] = metered_val in ("yes", "1", "true")
+
+    cloned_mac = str(props.get("802-11-wireless.cloned-mac-address", "") or "").strip().lower()
+    cfg["mac_random"] = cloned_mac in ("random", "stable")
+
+    # Fill runtime assigned values if available on this profile
+    rt_ip = str(props.get("IP4.ADDRESS[1]", "") or "").strip()
+    rt_gw = str(props.get("IP4.GATEWAY", "") or "").strip()
+    rt_dns1 = str(props.get("IP4.DNS[1]", "") or "").strip()
+    rt_dns2 = str(props.get("IP4.DNS[2]", "") or "").strip()
+    if rt_ip and not cfg["assigned_ip"]:
+        cfg["assigned_ip"] = rt_ip
+    if rt_gw and not cfg["assigned_gw"]:
+        cfg["assigned_gw"] = rt_gw
+    if rt_dns1 and not cfg["assigned_dns"]:
+        cfg["assigned_dns"] = ", ".join(x for x in (rt_dns1, rt_dns2) if x)
+    return cfg
+
+
+def apply_wifi_advanced(ssid: str, cfg: dict, is_connected: bool = False) -> tuple[bool, str]:
+    ip_method = cfg.get("ip_method", "auto")
+    dns_mode = cfg.get("dns_mode", "auto")
+    ip_addr = str(cfg.get("ip_addr", "") or "").strip()
+    prefix = str(cfg.get("prefix", "") or "").strip()
+    gateway = str(cfg.get("gateway", "") or "").strip()
+    dns_primary = str(cfg.get("dns_primary", "") or "").strip()
+    dns_secondary = str(cfg.get("dns_secondary", "") or "").strip()
+    metered = bool(cfg.get("metered", False))
+    mac_random = bool(cfg.get("mac_random", False))
+
+    if ip_method == "manual":
+        if not _validate_ipv4(ip_addr):
+            return False, "Enter a valid IPv4 address (e.g. 192.168.1.42)."
+        if not prefix.isdigit() or not (1 <= int(prefix) <= 32):
+            return False, "Prefix length must be between 1 and 32."
+        if gateway and not _validate_ipv4(gateway):
+            return False, "Enter a valid gateway IPv4 address."
+
+    dns_entries = []
+    if dns_mode == "manual":
+        if not _validate_ipv4(dns_primary):
+            return False, "Enter a valid primary DNS IPv4 address."
+        dns_entries.append(dns_primary)
+        if dns_secondary:
+            if not _validate_ipv4(dns_secondary):
+                return False, "Enter a valid secondary DNS IPv4 address."
+            dns_entries.append(dns_secondary)
+
+    cname = cfg.get("conn_name") or _find_saved_connection_for_ssid(ssid)
+    if not cname:
+        return False, "Network profile not saved yet."
+
+    cmd = ["nmcli", "connection", "modify", "id", cname]
+    if ip_method == "manual":
+        cmd.extend(["ipv4.method", "manual", "ipv4.addresses", f"{ip_addr}/{int(prefix)}"])
+        cmd.extend(["ipv4.gateway", gateway if gateway else ""])
+    else:
+        cmd.extend(["ipv4.method", "auto", "ipv4.addresses", "", "ipv4.gateway", ""])
+
+    if dns_mode == "manual":
+        cmd.extend(["ipv4.dns", " ".join(dns_entries), "ipv4.ignore-auto-dns", "yes"])
+    else:
+        cmd.extend(["ipv4.dns", "", "ipv4.ignore-auto-dns", "no"])
+
+    cmd.extend(["connection.metered", "yes" if metered else "no"])
+    cmd.extend(["802-11-wireless.cloned-mac-address", "random" if mac_random else ""])
+
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=6)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "Failed to update connection profile.").strip()
+            return False, err.splitlines()[0]
+        if is_connected:
+            up = subprocess.run(
+                ["nmcli", "connection", "up", "id", cname],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=12,
+            )
+            _notify_waybar_signals(9)
+            if up.returncode != 0:
+                err = (up.stderr or up.stdout or "Saved, but reconnect failed.").strip()
+                return False, err.splitlines()[0]
+        return True, "Settings applied."
+    except Exception as exc:
+        return False, str(exc)
+
+
+def get_wifi_details():
+    iface = _get_wifi_iface()
+    try:
+        with open(f"/sys/class/net/{iface}/operstate") as f:
             if f.read().strip() != "up":
                 return None
     except OSError:
         return None
     try:
-        sig = "0%"
+        sig_pct = 0
+        band = ""
+        active_ssid = ""
         try:
-            with open("/proc/net/wireless") as f:
-                for line in f:
-                    if line.strip().startswith("wlan0:"):
-                        parts = line.split()
-                        if len(parts) >= 3:
-                            link = float(parts[2].rstrip("."))
-                            pct = max(0, min(100, int(round(link * 100.0 / 70.0))))
-                            sig = f"{pct}%"
-                        break
+            ap_out = run_cmd(
+                ["nmcli", "-t", "-e", "yes", "-f", "ACTIVE,SSID,SIGNAL,FREQ", "dev", "wifi", "list", "--rescan", "no"],
+                timeout=2,
+            )
+            for line in ap_out.splitlines():
+                parts = _split_nmcli_escaped(line)
+                if len(parts) >= 4 and parts[0].strip().lower() == "yes":
+                    active_ssid = parts[1].strip()
+                    try:
+                        sig_pct = max(0, min(100, int(parts[2].strip())))
+                    except Exception:
+                        sig_pct = 0
+                    band = _freq_to_band(parts[3].strip())
+                    break
         except Exception:
             pass
 
-        dev_out = run_cmd(["nmcli", "-t", "-f", "GENERAL.CONNECTION,GENERAL.HWADDR,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS", "dev", "show", "wlan0"], timeout=2)
+        if sig_pct == 0:
+            try:
+                with open("/proc/net/wireless") as f:
+                    for line in f:
+                        if line.strip().startswith(f"{iface}:"):
+                            parts = line.split()
+                            if len(parts) >= 3:
+                                link = float(parts[2].rstrip("."))
+                                sig_pct = max(0, min(100, int(round(link * 100.0 / 70.0))))
+                            break
+            except Exception:
+                pass
+
+        dev_out = run_cmd(
+            ["nmcli", "-t", "-f", "GENERAL.CONNECTION,GENERAL.HWADDR,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS", "dev", "show", iface],
+            timeout=2,
+        )
         data = {}
+        dns_list = []
         for line in dev_out.splitlines():
             if ":" in line:
                 k, v = line.split(":", 1)
                 k = k.strip()
-                if k not in data:
-                    data[k] = v.strip()
+                v = _unescape_nmcli(v.strip())
+                if k.startswith("IP4.DNS"):
+                    if v and v != "--":
+                        dns_list.append(v)
+                elif k not in data:
+                    data[k] = v
 
-        connected_ssid = data.get("GENERAL.CONNECTION", "")
-        if not connected_ssid or connected_ssid == "--":
+        conn_name = data.get("GENERAL.CONNECTION", "")
+        if not conn_name or conn_name == "--":
             return None
 
+        props = _get_con_props(conn_name)
+        ssid = active_ssid or str(props.get("802-11-wireless.ssid", "") or "").strip() or conn_name
+        ip_method = "manual" if str(props.get("ipv4.method", "auto")).lower() == "manual" else "auto"
+        ignore_auto_dns = str(props.get("ipv4.ignore-auto-dns", "no")).lower() == "yes"
+        cfg_dns_raw = props.get("ipv4.dns", "")
+        dns_manual = ignore_auto_dns or bool(str(cfg_dns_raw).strip())
+        metered = str(props.get("connection.metered", "unknown")).lower() in ("yes", "1", "true")
+        cloned_mac = str(props.get("802-11-wireless.cloned-mac-address", "") or "").strip().lower()
+        mac_random = cloned_mac in ("random", "stable")
+
+        dns_primary = dns_list[0] if dns_list else "Automatic"
+        dns_all = ", ".join(dns_list) if dns_list else "Automatic"
+
         return {
-            "ssid": connected_ssid,
-            "signal": sig,
+            "ssid": ssid,
+            "conn_name": conn_name,
+            "signal": f"{sig_pct}%",
+            "signal_pct": sig_pct,
+            "band": band,
             "mac": data.get("GENERAL.HWADDR", "Unknown"),
+            "mac_random": mac_random,
             "ip": data.get("IP4.ADDRESS[1]", "Unknown"),
+            "ip_method": ip_method,
             "gw": data.get("IP4.GATEWAY", "Unknown"),
-            "dns": data.get("IP4.DNS[1]", "Default (DHCP)")
+            "dns": dns_primary,
+            "dns_all": dns_all,
+            "dns_manual": dns_manual,
+            "metered": metered,
         }
     except Exception:
         return None
+
 
 def get_saved_wifi_connections():
     try:
         out = run_cmd(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"], timeout=2)
         saved = set()
         for line in out.splitlines():
-            p = line.split(":")
-            if len(p) >= 2 and p[1] == "802-11-wireless":
+            p = _split_nmcli_escaped(line)
+            if len(p) >= 2 and p[1].strip() == "802-11-wireless":
                 saved.add(p[0].strip())
         return saved
     except Exception:
         return set()
 
+
 def scan_wifi_networks(rescan=False):
     try:
-        cmd = ["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY", "dev", "wifi", "list"]
-        if not rescan:
+        cmd = ["nmcli", "-t", "-e", "yes", "-f", "SSID,SIGNAL,FREQ,SECURITY", "dev", "wifi", "list"]
+        if rescan:
+            cmd.extend(["--rescan", "yes"])
+        else:
             cmd.extend(["--rescan", "no"])
-        out = run_cmd(cmd, timeout=3)
-        networks = []
-        seen = set()
+        out = run_cmd(cmd, timeout=8 if rescan else 3)
+        best = {}
         for line in out.splitlines():
-            p = line.split(":")
-            if len(p) >= 3:
+            p = _split_nmcli_escaped(line)
+            if len(p) >= 4:
                 ssid = p[0].strip()
-                sig = p[1].strip()
-                sec = p[2].strip()
-                if ssid and ssid not in seen:
-                    seen.add(ssid)
-                    networks.append((ssid, sig, sec))
-        return networks
+                if not ssid:
+                    continue
+                try:
+                    sig_int = max(0, min(100, int(p[1].strip())))
+                except Exception:
+                    sig_int = 0
+                band = _freq_to_band(p[2].strip())
+                sec = _normalize_wifi_security(p[3].strip())
+                prev = best.get(ssid)
+                if prev is None or sig_int > prev[1]:
+                    best[ssid] = (ssid, sig_int, band, sec)
+        return sorted(best.values(), key=lambda x: (-x[1], x[0].lower()))
     except Exception:
         return []
 
+
 def set_wifi_dns(dns_value: str):
-    run_cmd(["nmcli", "dev", "modify", "wlan0", "ipv4.dns", dns_value])
+    iface = _get_wifi_iface()
+    run_cmd(["nmcli", "dev", "modify", iface, "ipv4.dns", dns_value])
+
 
 def disconnect_wifi():
-    run_cmd(["nmcli", "dev", "disconnect", "wlan0"])
+    iface = _get_wifi_iface()
+    run_cmd(["nmcli", "dev", "disconnect", iface])
     _notify_waybar_signals(9)
+
 
 def forget_wifi_network(ssid: str):
-    run_cmd(["nmcli", "connection", "delete", "id", ssid])
+    cname = _find_saved_connection_for_ssid(ssid) or ssid
+    run_cmd(["nmcli", "connection", "delete", "id", cname])
     _notify_waybar_signals(9)
 
-def connect_saved_wifi(ssid: str):
-    run_cmd(["nmcli", "connection", "up", "id", ssid])
-    _notify_waybar_signals(9)
+
+def connect_saved_wifi(ssid: str) -> tuple[bool, str]:
+    cname = _find_saved_connection_for_ssid(ssid) or ssid
+    try:
+        res = subprocess.run(
+            ["nmcli", "connection", "up", "id", cname],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        _notify_waybar_signals(9)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "Could not connect to saved network.").strip()
+            return False, err.splitlines()[0]
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def connect_wifi_network(ssid: str, password: str = "", hidden: bool = False, adv_cfg: dict | None = None) -> tuple[bool, str]:
+    iface = _get_wifi_iface()
+    cmd = ["nmcli", "dev", "wifi", "connect", ssid, "ifname", iface]
+    if password:
+        cmd.extend(["password", password])
+    if hidden:
+        cmd.extend(["hidden", "yes"])
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "Failed to connect to Wi-Fi.").strip()
+            low = err.lower()
+            if "secrets were required" in low or "wrong" in low or "authentication" in low or "psk" in low:
+                return False, "Incorrect security key or authentication failed."
+            if "no network with ssid" in low:
+                return False, f"Network '{ssid}' was not found."
+            return False, err.splitlines()[0]
+        if adv_cfg:
+            ok_adv, msg_adv = apply_wifi_advanced(ssid, adv_cfg, is_connected=True)
+            if not ok_adv:
+                return False, f"Connected, but advanced settings failed: {msg_adv}"
+        _notify_waybar_signals(9)
+        return True, ""
+    except subprocess.TimeoutExpired:
+        return False, "Connection timed out. Check the security key and try again."
+    except Exception as exc:
+        return False, str(exc)
 
 def is_bt_rfkill_blocked() -> bool:
     found = False
