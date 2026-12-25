@@ -7096,6 +7096,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
     # ---------------------------------------------------------
     def build_bluetooth_page(self):
         self._bt_active_tab = "bluetooth"
+        self._bt_scanning = False
         self._pad_list = []
         self._pad_denied = []
         self._pad_loading = False
@@ -7106,96 +7107,122 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self._pad_ui_widgets = {}
         self._pad_syncing_dz = False
 
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        page.set_margin_top(14)
-        page.set_margin_bottom(14)
-        page.set_margin_start(14)
-        page.set_margin_end(14)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
 
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.btn_bt_back = Gtk.Button(label="")
-        self.btn_bt_back.set_css_classes(["icon-action-btn"])
-        self.btn_bt_back.set_tooltip_text("Back to Control Center (Esc)")
-        _apply_control_affordance(self.btn_bt_back, "Back to Control Center")
+        # Header: [<-]  BLUETOOTH  [switch]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        self.btn_bt_back = Gtk.Button()
+        self.btn_bt_back.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(self.btn_bt_back, build_wifi_ui_svg("back", "#cfcfcf"), 14, "Back to Control Center")
         self.btn_bt_back.connect("clicked", lambda b: self.go_back_to_main())
         hdr.append(self.btn_bt_back)
 
-        self.lbl_bt_hdr_title = Gtk.Label(label="Bluetooth & Controllers", xalign=0)
-        self.lbl_bt_hdr_title.set_css_classes(["header-title"])
+        self.lbl_bt_hdr_title = Gtk.Label(label="BLUETOOTH", xalign=0)
+        self.lbl_bt_hdr_title.set_css_classes(["wifi-header-title"])
         self.lbl_bt_hdr_title.set_hexpand(True)
         hdr.append(self.lbl_bt_hdr_title)
 
-        self.btn_bt_refresh = Gtk.Button(label="󰑐")
-        self.btn_bt_refresh.set_css_classes(["icon-action-btn"])
-        self.btn_bt_refresh.set_tooltip_text("Rescan devices")
-        _apply_control_affordance(self.btn_bt_refresh, "Rescan devices")
-        self.btn_bt_refresh.connect("clicked", lambda b: self._on_bt_header_refresh())
-        hdr.append(self.btn_bt_refresh)
+        self.switch_bt = Gtk.Switch()
+        self.switch_bt.set_css_classes(["wifi-toggle"])
+        self.switch_bt.set_valign(Gtk.Align.CENTER)
+        _apply_control_affordance(self.switch_bt, "Toggle Bluetooth")
+        self.switch_bt.set_tooltip_text("Toggle Bluetooth")
+        self.switch_bt.connect("state-set", self.on_switch_bt_set)
+        hdr.append(self.switch_bt)
         page.append(hdr)
 
-        tabs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # Segmented Sub-tabs: Bluetooth | Controllers
+        tabs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         tabs_box.set_homogeneous(True)
-        self.btn_bt_tab_radio = Gtk.Button(label="󰂯 Bluetooth")
-        self.btn_bt_tab_radio.set_css_classes(["pad-tab-btn", "tab-active"])
+        tabs_box.set_css_classes(["wifi-seg-box"])
+
+        self.btn_bt_tab_radio = Gtk.Button(label="Bluetooth")
+        self.btn_bt_tab_radio.set_css_classes(["wifi-seg-btn", "is-active"])
         _apply_control_affordance(self.btn_bt_tab_radio, "Bluetooth devices tab")
         self.btn_bt_tab_radio.connect("clicked", lambda b: self.set_bt_subtab("bluetooth"))
         tabs_box.append(self.btn_bt_tab_radio)
 
-        self.btn_bt_tab_pad = Gtk.Button(label="󰊴 Controllers")
-        self.btn_bt_tab_pad.set_css_classes(["pad-tab-btn"])
+        self.btn_bt_tab_pad = Gtk.Button(label="Controllers")
+        self.btn_bt_tab_pad.set_css_classes(["wifi-seg-btn"])
         _apply_control_affordance(self.btn_bt_tab_pad, "Game controllers tester tab")
         self.btn_bt_tab_pad.connect("clicked", lambda b: self.set_bt_subtab("controllers"))
         tabs_box.append(self.btn_bt_tab_pad)
         page.append(tabs_box)
 
+        # Scrollable body (no visible scrollbar)
         self.bt_body_scroll = Gtk.ScrolledWindow()
         self.bt_body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        self.bt_body_scroll.set_overlay_scrolling(True)
         self.bt_body_scroll.set_vexpand(True)
-        body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        body_box.set_margin_end(4)
+        body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.bt_body_scroll.set_child(body_box)
         page.append(self.bt_body_scroll)
 
-        self.bt_radio_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.bt_radio_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         body_box.append(self.bt_radio_view)
 
-        self.pwr_bt_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        self.pwr_bt_card.set_css_classes(["card-box"])
-
-        self.lbl_bt_icon = Gtk.Label(label="󰂯")
-        self.lbl_bt_icon.set_css_classes(["slider-icon"])
-        self.pwr_bt_card.append(self.lbl_bt_icon)
-
-        vbox_pwr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        vbox_pwr.set_hexpand(True)
-        lbl_pwr_title = Gtk.Label(label="Bluetooth Power", xalign=0)
-        lbl_pwr_title.set_css_classes(["card-title"])
-        self.lbl_bt_status = Gtk.Label(label="Checking...", xalign=0)
-        self.lbl_bt_status.set_css_classes(["dim-label"])
-        vbox_pwr.append(lbl_pwr_title)
-        vbox_pwr.append(self.lbl_bt_status)
-        self.pwr_bt_card.append(vbox_pwr)
-
-        self.switch_bt = Gtk.Switch()
-        _apply_control_affordance(self.switch_bt, "Bluetooth power")
-        self.switch_bt.connect("state-set", self.on_switch_bt_set)
-        self.pwr_bt_card.append(self.switch_bt)
-        self.bt_radio_view.append(self.pwr_bt_card)
-
-        self.bt_content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.bt_content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.bt_radio_view.append(self.bt_content_box)
 
-        self.bt_pad_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.bt_pad_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.bt_pad_view.set_visible(False)
         body_box.append(self.bt_pad_view)
 
+        # Pinned footer (Bluetooth tab: bluetuith | Scan; Controllers tab: Rescan Input)
+        self.bt_footer_radio = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.bt_footer_radio.set_homogeneous(True)
+
+        self.btn_bt_tui = Gtk.Button(label="bluetuith")
+        self.btn_bt_tui.set_css_classes(["wifi-btn-secondary"])
+        self.btn_bt_tui.set_tooltip_text("Open TUI Bluetooth Manager (bluetuith)")
+        _apply_control_affordance(self.btn_bt_tui, "Open bluetuith TUI Bluetooth Manager")
+        self.btn_bt_tui.connect(
+            "clicked",
+            lambda b: (self.hide_panel(), subprocess.Popen(["kitty", "--title", "bluetuith", "-e", "bluetuith"])),
+        )
+        self.bt_footer_radio.append(self.btn_bt_tui)
+
+        self.btn_bt_scan = Gtk.Button(label="Scan")
+        self.btn_bt_scan.set_css_classes(["wifi-btn-secondary"])
+        self.btn_bt_scan.set_tooltip_text("Scan for nearby Bluetooth devices")
+        _apply_control_affordance(self.btn_bt_scan, "Scan for nearby Bluetooth devices")
+        self.btn_bt_scan.connect("clicked", lambda b: self._on_bt_scan_clicked())
+        self.bt_footer_radio.append(self.btn_bt_scan)
+        page.append(self.bt_footer_radio)
+
+        self.bt_footer_pad = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.bt_footer_pad.set_visible(False)
+        self.btn_pad_rescan = Gtk.Button(label="Rescan Input")
+        self.btn_pad_rescan.set_css_classes(["wifi-btn-secondary"])
+        self.btn_pad_rescan.set_hexpand(True)
+        self.btn_pad_rescan.set_tooltip_text("Rescan USB and Bluetooth controllers")
+        _apply_control_affordance(self.btn_pad_rescan, "Rescan USB and Bluetooth controllers")
+        self.btn_pad_rescan.connect("clicked", lambda b: self.refresh_controllers_tab(force_rescan=True))
+        self.bt_footer_pad.append(self.btn_pad_rescan)
+        page.append(self.bt_footer_pad)
+
         self.stack.add_named(page, "bluetooth")
+
+    def _on_bt_scan_clicked(self):
+        if self._bt_scanning:
+            return
+        self._bt_scanning = True
+        if hasattr(self, "btn_bt_scan"):
+            self.btn_bt_scan.set_label("Scanning...")
+            self.btn_bt_scan.set_sensitive(False)
+        self.refresh_bluetooth_page(rescan=True)
 
     def _on_bt_header_refresh(self):
         if getattr(self, "_bt_active_tab", "bluetooth") == "controllers":
             self.refresh_controllers_tab(force_rescan=True)
         else:
-            self.refresh_bluetooth_page(rescan=True)
+            self._on_bt_scan_clicked()
 
     def set_bt_subtab(self, tab: str):
         self._bt_active_tab = tab
@@ -7203,27 +7230,31 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         if vadj:
             vadj.set_value(0.0)
         if tab == "controllers":
-            self.btn_bt_tab_radio.set_css_classes(["pad-tab-btn"])
-            self.btn_bt_tab_pad.set_css_classes(["pad-tab-btn", "tab-active"])
+            self.btn_bt_tab_radio.set_css_classes(["wifi-seg-btn"])
+            self.btn_bt_tab_pad.set_css_classes(["wifi-seg-btn", "is-active"])
             self.bt_radio_view.set_visible(False)
             self.bt_pad_view.set_visible(True)
-            self.btn_bt_refresh.set_tooltip_text("Rescan USB & Bluetooth controllers")
+            self.bt_footer_radio.set_visible(False)
+            self.bt_footer_pad.set_visible(True)
+            self.lbl_bt_hdr_title.set_text("CONTROLLERS")
             self.refresh_controllers_tab(force_rescan=True)
             self._start_controller_poll()
         else:
             self._stop_controller_poll(close_device=True)
-            self.btn_bt_tab_radio.set_css_classes(["pad-tab-btn", "tab-active"])
-            self.btn_bt_tab_pad.set_css_classes(["pad-tab-btn"])
+            self.btn_bt_tab_radio.set_css_classes(["wifi-seg-btn", "is-active"])
+            self.btn_bt_tab_pad.set_css_classes(["wifi-seg-btn"])
             self.bt_pad_view.set_visible(False)
             self.bt_radio_view.set_visible(True)
-            self.btn_bt_refresh.set_tooltip_text("Rescan Bluetooth devices")
+            self.bt_footer_pad.set_visible(False)
+            self.bt_footer_radio.set_visible(True)
+            self.lbl_bt_hdr_title.set_text("BLUETOOTH")
             self.refresh_bluetooth_page(rescan=False)
 
     def _update_controller_tab_badge(self, count: int = None):
         if count is None:
             pads, _ = discover_gamepads()
             count = len(pads)
-        lbl = f"󰊴 Controllers ({count})" if count > 0 else "󰊴 Controllers"
+        lbl = f"Controllers ({count})" if count > 0 else "Controllers"
         if hasattr(self, "btn_bt_tab_pad"):
             self.btn_bt_tab_pad.set_label(lbl)
 
@@ -7238,201 +7269,218 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         threading.Thread(target=task, daemon=True).start()
 
     def _update_bluetooth_ui(self, bt_on, ctrl, paired, nearby, pad_count=0):
+        self._bt_scanning = False
         self._update_controller_tab_badge(pad_count)
         self._syncing_switches = True
         self.switch_bt.set_active(bt_on)
         self._syncing_switches = False
 
-        if bt_on:
-            self.lbl_bt_icon.set_label("󰂯")
-            self.lbl_bt_status.set_label("Active • Discoverable")
-        else:
-            self.lbl_bt_icon.set_label("󰂲")
-            self.lbl_bt_status.set_label("Off • Radio Disabled")
-        self.lbl_bt_status.set_ellipsize(Pango.EllipsizeMode.END)
-        self.lbl_bt_status.set_max_width_chars(25)
+        if hasattr(self, "btn_bt_scan"):
+            self.btn_bt_scan.set_label("Scan")
+            self.btn_bt_scan.set_sensitive(bool(bt_on))
 
-        while child := self.bt_content_box.get_first_child():
-            self.bt_content_box.remove(child)
+        self._clear_box(self.bt_content_box)
 
         if not bt_on:
-            empty_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            empty_card.set_css_classes(["card-box"])
-            empty_card.set_margin_top(6)
-            empty_card.set_margin_bottom(6)
-            empty_card.set_valign(Gtk.Align.CENTER)
-
-            lbl_empty_icon = Gtk.Label(label="󰂲")
-            lbl_empty_icon.set_css_classes(["slider-icon"])
-            lbl_empty_icon.set_margin_top(8)
-            empty_card.append(lbl_empty_icon)
-
-            lbl_t = Gtk.Label(label="Bluetooth is Off", xalign=0.5)
-            lbl_t.set_css_classes(["card-title"])
-            empty_card.append(lbl_t)
-
+            banner_off = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            banner_off.set_css_classes(["cc-status-banner-off"])
+            lbl_t = Gtk.Label(label="Bluetooth is Off", xalign=0)
+            lbl_t.set_css_classes(["cc-status-banner-title"])
             lbl_d = Gtk.Label(
-                label="Turn on Bluetooth above for wireless devices. Wired USB gamepads work anytime in the Controllers tab.",
-                xalign=0.5,
-                wrap=True
+                label="Turn on Bluetooth above to manage wireless devices. Wired USB controllers work anytime in the Controllers tab.",
+                xalign=0,
+                wrap=True,
             )
             lbl_d.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            lbl_d.set_max_width_chars(35)
-            lbl_d.set_css_classes(["dim-label"])
-            lbl_d.set_justify(Gtk.Justification.CENTER)
-            lbl_d.set_margin_start(12)
-            lbl_d.set_margin_end(12)
-            lbl_d.set_margin_bottom(8)
-            empty_card.append(lbl_d)
-
-            self.bt_content_box.append(empty_card)
+            lbl_d.set_css_classes(["wifi-hint-lbl"])
+            lbl_d.set_margin_top(4)
+            banner_off.append(lbl_t)
+            banner_off.append(lbl_d)
+            self.bt_content_box.append(banner_off)
             return
 
-        adapter_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        adapter_card.set_css_classes(["card-box"])
+        connected_devs = [d for d in paired if d["connected"]]
+        disconnected_devs = [d for d in paired if not d["connected"]]
 
-        v_ad = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        v_ad.set_hexpand(True)
-        lbl_ad_title = Gtk.Label(label=f"󰂯 {ctrl['name']} (This Laptop)", xalign=0)
-        lbl_ad_title.set_css_classes(["card-title"])
-        lbl_ad_title.set_ellipsize(Pango.EllipsizeMode.END)
-        lbl_ad_title.set_max_width_chars(20)
-        status_info = "Discoverable" if ctrl.get("discoverable") else "Visible"
-        lbl_ad_sub = Gtk.Label(label=f"{status_info} • {ctrl['mac']}", xalign=0)
-        lbl_ad_sub.set_css_classes(["dim-label"])
-        lbl_ad_sub.set_ellipsize(Pango.EllipsizeMode.END)
-        lbl_ad_sub.set_max_width_chars(25)
-        v_ad.append(lbl_ad_title)
-        v_ad.append(lbl_ad_sub)
-        adapter_card.append(v_ad)
+        # Connected devices as Wi-Fi-style inverted white banners + attached action bar
+        for dev in connected_devs:
+            grp = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            grp.set_tooltip_text(f"{dev['name']}\n{dev.get('category_label', '')}\nMAC: {dev['mac']}")
 
-        btn_mgr = Gtk.Button(label="bluetuith")
-        btn_mgr.set_css_classes(["small-action-btn"])
-        btn_mgr.set_tooltip_text("Open TUI Bluetooth Manager (bluetuith)")
-        _apply_control_affordance(btn_mgr, "Open bluetuith TUI Bluetooth Manager")
-        btn_mgr.connect("clicked", lambda b: (self.hide_panel(), subprocess.Popen(["kitty", "--title", "bluetuith", "-e", "bluetuith"])))
-        adapter_card.append(btn_mgr)
-        self.bt_content_box.append(adapter_card)
+            banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            banner.set_css_classes(["cc-status-banner"])
 
-        hdr_paired = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        lbl_paired = Gtk.Label(label="Paired Devices", xalign=0)
-        lbl_paired.set_css_classes(["section-title"])
-        lbl_paired.set_hexpand(True)
-        hdr_paired.append(lbl_paired)
+            ic = Gtk.Label(label=dev.get("icon", "󰂯"))
+            ic.set_css_classes(["cc-status-banner-title"])
+            banner.append(ic)
 
-        btn_scan = Gtk.Button(label="󰑐 Scan")
-        btn_scan.set_css_classes(["small-action-btn"])
-        btn_scan.set_tooltip_text("Scan for nearby devices")
-        _apply_control_affordance(btn_scan, "Scan for nearby Bluetooth devices")
-        btn_scan.connect("clicked", lambda b: self.refresh_bluetooth_page(rescan=True))
-        hdr_paired.append(btn_scan)
-        self.bt_content_box.append(hdr_paired)
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vb.set_hexpand(True)
+            lbl_name = Gtk.Label(label=dev["name"], xalign=0)
+            lbl_name.set_css_classes(["cc-status-banner-title"])
+            lbl_name.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl_name.set_max_width_chars(24)
+            sub_txt = f"{dev.get('category_label', 'Device')} · {bt_status_text(dev)}"
+            lbl_sub = Gtk.Label(label=sub_txt, xalign=0)
+            lbl_sub.set_css_classes(["cc-status-banner-sub"])
+            lbl_sub.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl_sub.set_max_width_chars(32)
+            vb.append(lbl_name)
+            vb.append(lbl_sub)
+            banner.append(vb)
+            grp.append(banner)
 
-        if not paired:
-            lbl_nopaired = Gtk.Label(label="No paired devices. Click 'Scan' to search for nearby devices.", xalign=0, wrap=True)
-            lbl_nopaired.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            lbl_nopaired.set_max_width_chars(35)
-            lbl_nopaired.set_css_classes(["dim-label"])
-            self.bt_content_box.append(lbl_nopaired)
+            act_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            act_wrap.set_css_classes(["wifi-status-table", "cc-row-pad"])
+            act_wrap.set_homogeneous(True)
+
+            if dev.get("icon") == "󰊴":
+                btn_test = Gtk.Button(label="Test")
+                btn_test.set_css_classes(["wifi-btn-compact"])
+                btn_test.set_tooltip_text("Open live controller tester")
+                _apply_control_affordance(btn_test, f"Test controller {dev['name']}")
+                btn_test.connect("clicked", lambda b: self.set_bt_subtab("controllers"))
+                act_wrap.append(btn_test)
+
+            btn_disc = Gtk.Button(label="Disconnect")
+            btn_disc.set_css_classes(["cc-btn-danger-compact"])
+            _apply_control_affordance(btn_disc, f"Disconnect {dev['name']}")
+            btn_disc.connect("clicked", lambda b, m=dev["mac"]: (self._busy(b), self.on_bt_disconnect(m)))
+            act_wrap.append(btn_disc)
+
+            btn_forget = Gtk.Button(label="Forget")
+            btn_forget.set_css_classes(["wifi-btn-compact"])
+            _apply_control_affordance(btn_forget, f"Forget {dev['name']}")
+            btn_forget.connect("clicked", lambda b, m=dev["mac"]: (self._busy(b), self.on_bt_forget(m)))
+            act_wrap.append(btn_forget)
+
+            grp.append(act_wrap)
+            self.bt_content_box.append(grp)
+
+        # Adapter info table (Wi-Fi status table style)
+        lbl_ad_sec = Gtk.Label(label="ADAPTER", xalign=0)
+        lbl_ad_sec.set_css_classes(["wifi-section-lbl"])
+        self.bt_content_box.append(lbl_ad_sec)
+
+        ad_table = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        ad_table.set_css_classes(["wifi-list-frame"])
+        vis_str = "Discoverable" if ctrl.get("discoverable") else "Visible"
+        ad_rows = (
+            ("DEVICE", f"{ctrl['name']} (This PC)"),
+            ("ADDRESS", ctrl["mac"]),
+            ("STATUS", vis_str),
+        )
+        for idx, (rk, rv) in enumerate(ad_rows):
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            cls = ["wifi-status-row", "wifi-row-last"] if idx == len(ad_rows) - 1 else ["wifi-status-row"]
+            r.set_css_classes(cls)
+            lk = Gtk.Label(label=rk, xalign=0)
+            lk.set_css_classes(["wifi-status-key"])
+            lv = Gtk.Label(label=rv, xalign=1)
+            lv.set_css_classes(["wifi-status-val"])
+            lv.set_hexpand(True)
+            lv.set_ellipsize(Pango.EllipsizeMode.END)
+            r.append(lk)
+            r.append(lv)
+            ad_table.append(r)
+        self.bt_content_box.append(ad_table)
+
+        # Paired (disconnected) devices frame
+        lbl_paired = Gtk.Label(label="PAIRED DEVICES", xalign=0)
+        lbl_paired.set_css_classes(["wifi-section-lbl"])
+        self.bt_content_box.append(lbl_paired)
+
+        paired_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        paired_frame.set_css_classes(["wifi-list-frame"])
+
+        if not disconnected_devs:
+            empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            empty_box.set_css_classes(["wifi-empty-box"])
+            msg = (
+                "All paired devices are currently connected."
+                if connected_devs
+                else "No paired devices yet. Click Scan below to find nearby devices."
+            )
+            lbl_empty = Gtk.Label(label=msg, xalign=0, wrap=True)
+            lbl_empty.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl_empty.set_css_classes(["wifi-hint-lbl"])
+            empty_box.append(lbl_empty)
+            paired_frame.append(empty_box)
         else:
-            for dev in paired:
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-                row.set_css_classes(["list-row", "row-connected"] if dev["connected"] else ["list-row"])
-                row.set_tooltip_text(f"{dev['name']}\n{dev.get('category_label', '')}\nMAC: {dev['mac']}")
-
-                lbl_icon = Gtk.Label(label=dev.get("icon", "󰂯"))
-                lbl_icon.set_css_classes(["list-icon"])
-                row.append(lbl_icon)
+            for idx, dev in enumerate(disconnected_devs):
+                item = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                item_cls = ["wifi-net-item", "cc-row-pad", "wifi-row-last"] if idx == len(disconnected_devs) - 1 else ["wifi-net-item", "cc-row-pad"]
+                item.set_css_classes(item_cls)
+                item.set_tooltip_text(f"{dev['name']}\n{dev.get('category_label', '')}\nMAC: {dev['mac']}")
 
                 vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 vbox.set_hexpand(True)
                 lbl_name = Gtk.Label(label=dev["name"], xalign=0)
-                lbl_name.set_css_classes(["list-title"])
+                lbl_name.set_css_classes(["wifi-net-ssid"])
                 lbl_name.set_ellipsize(Pango.EllipsizeMode.END)
-                lbl_name.set_max_width_chars(15)
-                lbl_cat = Gtk.Label(label=dev.get("category_label", "Other Device"), xalign=0)
-                lbl_cat.set_css_classes(["list-sub"])
-                lbl_cat.set_ellipsize(Pango.EllipsizeMode.END)
-                lbl_cat.set_max_width_chars(22)
-                lbl_stat = Gtk.Label(label=bt_status_text(dev), xalign=0)
-                stat_cls = ["list-sub"]
-                if dev["connected"]:
-                    stat_cls.append("bt-battery")
-                    b = dev.get("battery")
-                    if b is not None and b <= 20:
-                        stat_cls.append("bt-battery-low")
-                lbl_stat.set_css_classes(stat_cls)
-                lbl_stat.set_ellipsize(Pango.EllipsizeMode.END)
-                lbl_stat.set_max_width_chars(22)
+                lbl_name.set_max_width_chars(18)
+                lbl_sub = Gtk.Label(label=f"{dev.get('category_label', 'Device')} · {bt_status_text(dev)}", xalign=0)
+                lbl_sub.set_css_classes(["wifi-net-sub"])
+                lbl_sub.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl_sub.set_max_width_chars(24)
                 vbox.append(lbl_name)
-                vbox.append(lbl_cat)
-                vbox.append(lbl_stat)
-                row.append(vbox)
+                vbox.append(lbl_sub)
+                item.append(vbox)
 
                 btns_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                btns_box.set_valign(Gtk.Align.CENTER)
 
-                if dev["connected"] and dev.get("icon") == "󰊴":
-                    btn_test = Gtk.Button(label="Test")
-                    btn_test.set_css_classes(["pad-action-btn"])
-                    btn_test.set_tooltip_text("Open live controller tester")
-                    _apply_control_affordance(btn_test, f"Test controller {dev['name']}")
-                    btn_test.connect("clicked", lambda b: self.set_bt_subtab("controllers"))
-                    btns_box.append(btn_test)
-
-                if dev["connected"]:
-                    btn_act = Gtk.Button(label="Disconnect")
-                    btn_act.set_css_classes(["danger-btn"])
-                    _apply_control_affordance(btn_act, f"Disconnect {dev['name']}")
-                    btn_act.connect("clicked", lambda b, m=dev["mac"]: (self._busy(b), self.on_bt_disconnect(m)))
-                    btns_box.append(btn_act)
-                else:
-                    btn_act = Gtk.Button(label="Connect")
-                    btn_act.set_css_classes(["small-action-btn"])
-                    _apply_control_affordance(btn_act, f"Connect {dev['name']}")
-                    btn_act.connect("clicked", lambda b, m=dev["mac"]: (self._busy(b), self.on_bt_connect(m)))
-                    btns_box.append(btn_act)
+                btn_conn = Gtk.Button(label="Connect")
+                btn_conn.set_css_classes(["wifi-btn-compact"])
+                _apply_control_affordance(btn_conn, f"Connect {dev['name']}")
+                btn_conn.connect("clicked", lambda b, m=dev["mac"]: (self._busy(b), self.on_bt_connect(m)))
+                btns_box.append(btn_conn)
 
                 btn_forget = Gtk.Button(label="Forget")
-                btn_forget.set_css_classes(["small-action-btn"])
+                btn_forget.set_css_classes(["wifi-btn-compact"])
                 _apply_control_affordance(btn_forget, f"Forget {dev['name']}")
                 btn_forget.connect("clicked", lambda b, m=dev["mac"]: (self._busy(b), self.on_bt_forget(m)))
                 btns_box.append(btn_forget)
 
-                row.append(btns_box)
-                self.bt_content_box.append(row)
+                item.append(btns_box)
+                paired_frame.append(item)
 
+        self.bt_content_box.append(paired_frame)
+
+        # Nearby devices (after Scan)
         if nearby:
-            lbl_near = Gtk.Label(label="Nearby Devices", xalign=0)
-            lbl_near.set_css_classes(["section-title"])
+            lbl_near = Gtk.Label(label="NEARBY DEVICES", xalign=0)
+            lbl_near.set_css_classes(["wifi-section-lbl"])
             self.bt_content_box.append(lbl_near)
 
-            for dev in nearby:
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-                row.set_css_classes(["list-row"])
-
-                lbl_icon = Gtk.Label(label=dev.get("icon", "󰂯"))
-                lbl_icon.set_css_classes(["list-icon"])
-                row.append(lbl_icon)
+            near_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            near_frame.set_css_classes(["wifi-list-frame"])
+            for idx, dev in enumerate(nearby):
+                item = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                item_cls = ["wifi-net-item", "cc-row-pad", "wifi-row-last"] if idx == len(nearby) - 1 else ["wifi-net-item", "cc-row-pad"]
+                item.set_css_classes(item_cls)
 
                 vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 vbox.set_hexpand(True)
                 lbl_name = Gtk.Label(label=dev["name"], xalign=0)
-                lbl_name.set_css_classes(["list-title"])
+                lbl_name.set_css_classes(["wifi-net-ssid"])
                 lbl_name.set_ellipsize(Pango.EllipsizeMode.END)
-                lbl_name.set_max_width_chars(15)
-                lbl_stat = Gtk.Label(label=f"{dev.get('category_label', 'Other Device')} • Ready to Pair", xalign=0)
-                lbl_stat.set_css_classes(["list-sub"])
+                lbl_name.set_max_width_chars(20)
+                lbl_stat = Gtk.Label(label=f"{dev.get('category_label', 'Device')} · Ready to pair", xalign=0)
+                lbl_stat.set_css_classes(["wifi-net-sub"])
                 vbox.append(lbl_name)
                 vbox.append(lbl_stat)
-                row.append(vbox)
+                item.append(vbox)
 
                 btn_pair = Gtk.Button(label="Pair")
-                btn_pair.set_css_classes(["small-action-btn"])
+                btn_pair.set_css_classes(["wifi-btn-compact"])
+                btn_pair.set_valign(Gtk.Align.CENTER)
                 _apply_control_affordance(btn_pair, f"Pair {dev['name']}")
                 btn_pair.connect("clicked", lambda b, m=dev["mac"]: (self._busy(b), self.on_bt_pair(m)))
-                row.append(btn_pair)
+                item.append(btn_pair)
 
-                self.bt_content_box.append(row)
+                near_frame.append(item)
+            self.bt_content_box.append(near_frame)
 
     def _start_controller_poll(self):
         if self._pad_poll_timer_id is None:
