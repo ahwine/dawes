@@ -5063,6 +5063,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         # Build Pages
         self.build_main_page()
         self.build_wifi_page()
+        self.build_wifi_advanced_page()
         self.build_bluetooth_page()
         self.build_nightlight_page()
         self.build_caffeine_page()
@@ -5097,6 +5098,9 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             elif page_name == "wifi":
                 if hasattr(self, "switch_wifi"):
                     self.switch_wifi.grab_focus()
+            elif page_name == "wifi_advanced":
+                if hasattr(self, "btn_wifi_adv_back"):
+                    self.btn_wifi_adv_back.grab_focus()
             elif page_name == "bluetooth":
                 if getattr(self, "_bt_active_tab", "bluetooth") == "controllers":
                     if hasattr(self, "btn_bt_tab_pad"):
@@ -5132,13 +5136,41 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         GLib.idle_add(_do_grab)
 
     def on_key_pressed(self, controller, keyval, keycode, state):
+        focused = self.get_focus()
+        in_text_input = isinstance(focused, (Gtk.Entry, Gtk.Text, Gtk.PasswordEntry, Gtk.Editable))
+
         if keyval == Gdk.KEY_Escape:
-            if self.stack.get_visible_child_name() != "main":
+            cur_page = self.stack.get_visible_child_name()
+            if cur_page == "wifi_advanced":
+                self.open_subpage("wifi")
+            elif cur_page == "wifi" and (
+                getattr(self, "_wifi_expanded_ssid", None)
+                or getattr(self, "_wifi_hidden_open", False)
+            ):
+                self._wifi_expanded_ssid = None
+                self._wifi_hidden_open = False
+                self._wifi_inline_error = ""
+                self._render_wifi_view()
+                self.grab_page_focus("wifi")
+            elif cur_page != "main":
                 self.go_back_to_main()
             else:
                 self.hide_panel()
             return True
-        elif keyval in [Gdk.KEY_Down, Gdk.KEY_j]:
+
+        if in_text_input:
+            if keyval == Gdk.KEY_Tab:
+                if state & Gdk.ModifierType.SHIFT_MASK:
+                    self.child_focus(Gtk.DirectionType.TAB_BACKWARD)
+                else:
+                    self.child_focus(Gtk.DirectionType.TAB_FORWARD)
+                return True
+            if keyval == Gdk.KEY_ISO_Left_Tab:
+                self.child_focus(Gtk.DirectionType.TAB_BACKWARD)
+                return True
+            return False
+
+        if keyval in [Gdk.KEY_Down, Gdk.KEY_j]:
             if not self.child_focus(Gtk.DirectionType.DOWN):
                 if not self.child_focus(Gtk.DirectionType.TAB_FORWARD):
                     self.set_focus(None)
@@ -6407,6 +6439,412 @@ class ControlCenterWindow(Adw.ApplicationWindow):
     # ---------------------------------------------------------
     # 2b. Wi-Fi Advanced Configuration Subpage
     # ---------------------------------------------------------
+    WIFI_DNS_PRESETS = (
+        ("Cloudflare", "1.1.1.1", "1.0.0.1"),
+        ("Google", "8.8.8.8", "8.8.4.4"),
+        ("Quad9", "9.9.9.9", "149.112.112.112"),
+        ("AdGuard", "94.140.14.14", "94.140.15.15"),
+    )
+
+    def build_wifi_advanced_page(self):
+        self._adv_ssid = ""
+        self._adv_is_connected = False
+        self._adv_conn_exists = False
+        self._adv_conn_name = ""
+        self._adv_ip_method = "auto"
+        self._adv_dns_mode = "auto"
+        self._adv_assigned_ip = ""
+        self._adv_assigned_gw = ""
+        self._adv_assigned_dns = ""
+
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
+
+        # Header: [<-] ADVANCED  <SSID>
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        self.btn_wifi_adv_back = Gtk.Button()
+        self.btn_wifi_adv_back.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(self.btn_wifi_adv_back, build_wifi_ui_svg("back", "#cfcfcf"), 14, "Back to Wi-Fi")
+        self.btn_wifi_adv_back.connect("clicked", lambda b: self.open_subpage("wifi"))
+        hdr.append(self.btn_wifi_adv_back)
+
+        lbl_title = Gtk.Label(label="ADVANCED", xalign=0)
+        lbl_title.set_css_classes(["wifi-header-title"])
+        lbl_title.set_hexpand(True)
+        hdr.append(lbl_title)
+
+        self.lbl_wifi_adv_ssid = Gtk.Label(label="", xalign=1)
+        self.lbl_wifi_adv_ssid.set_css_classes(["wifi-header-ssid"])
+        self.lbl_wifi_adv_ssid.set_ellipsize(Pango.EllipsizeMode.END)
+        self.lbl_wifi_adv_ssid.set_max_width_chars(18)
+        hdr.append(self.lbl_wifi_adv_ssid)
+        page.append(hdr)
+
+        # Scrollable settings form
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        scroll.set_child(body)
+        page.append(scroll)
+
+        # ---- IP ASSIGNMENT ----
+        ip_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lbl_ip_sec = Gtk.Label(label="IP ASSIGNMENT", xalign=0)
+        lbl_ip_sec.set_css_classes(["wifi-section-lbl"])
+        ip_sec.append(lbl_ip_sec)
+
+        ip_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        ip_seg.set_homogeneous(True)
+        ip_seg.set_css_classes(["wifi-seg-box"])
+        self.btn_adv_ip_auto = Gtk.Button(label="Automatic (DHCP)")
+        self.btn_adv_ip_manual = Gtk.Button(label="Manual")
+        self.btn_adv_ip_auto.set_cursor_from_name("pointer")
+        self.btn_adv_ip_manual.set_cursor_from_name("pointer")
+        self.btn_adv_ip_auto.connect("clicked", lambda b: self._set_adv_ip_method("auto"))
+        self.btn_adv_ip_manual.connect("clicked", lambda b: self._set_adv_ip_method("manual"))
+        ip_seg.append(self.btn_adv_ip_auto)
+        ip_seg.append(self.btn_adv_ip_manual)
+        ip_sec.append(ip_seg)
+
+        self.lbl_adv_ip_auto_info = Gtk.Label(label="", xalign=0, wrap=True)
+        self.lbl_adv_ip_auto_info.set_css_classes(["wifi-hint-lbl"])
+        ip_sec.append(self.lbl_adv_ip_auto_info)
+
+        self.box_adv_ip_manual = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lbl_ip = Gtk.Label(label="IP ADDRESS", xalign=0)
+        lbl_ip.set_css_classes(["wifi-field-lbl"])
+        self.ent_adv_ip = Gtk.Entry()
+        self.ent_adv_ip.set_css_classes(["wifi-entry"])
+        self.ent_adv_ip.set_placeholder_text("192.168.1.42")
+        self.box_adv_ip_manual.append(lbl_ip)
+        self.box_adv_ip_manual.append(self.ent_adv_ip)
+
+        row_pg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        col_pre = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        lbl_pre = Gtk.Label(label="PREFIX", xalign=0)
+        lbl_pre.set_css_classes(["wifi-field-lbl"])
+        self.ent_adv_prefix = Gtk.Entry()
+        self.ent_adv_prefix.set_css_classes(["wifi-entry"])
+        self.ent_adv_prefix.set_width_chars(6)
+        self.ent_adv_prefix.set_max_width_chars(6)
+        self.ent_adv_prefix.set_placeholder_text("24")
+        col_pre.append(lbl_pre)
+        col_pre.append(self.ent_adv_prefix)
+
+        col_gw = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        col_gw.set_hexpand(True)
+        lbl_gw = Gtk.Label(label="GATEWAY", xalign=0)
+        lbl_gw.set_css_classes(["wifi-field-lbl"])
+        self.ent_adv_gw = Gtk.Entry()
+        self.ent_adv_gw.set_css_classes(["wifi-entry"])
+        self.ent_adv_gw.set_hexpand(True)
+        self.ent_adv_gw.set_placeholder_text("192.168.1.1")
+        col_gw.append(lbl_gw)
+        col_gw.append(self.ent_adv_gw)
+
+        row_pg.append(col_pre)
+        row_pg.append(col_gw)
+        self.box_adv_ip_manual.append(row_pg)
+        ip_sec.append(self.box_adv_ip_manual)
+        body.append(ip_sec)
+
+        # ---- DNS ----
+        dns_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lbl_dns_sec = Gtk.Label(label="DNS", xalign=0)
+        lbl_dns_sec.set_css_classes(["wifi-section-lbl"])
+        dns_sec.append(lbl_dns_sec)
+
+        dns_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        dns_seg.set_homogeneous(True)
+        dns_seg.set_css_classes(["wifi-seg-box"])
+        self.btn_adv_dns_auto = Gtk.Button(label="Automatic")
+        self.btn_adv_dns_manual = Gtk.Button(label="Manual")
+        self.btn_adv_dns_auto.set_cursor_from_name("pointer")
+        self.btn_adv_dns_manual.set_cursor_from_name("pointer")
+        self.btn_adv_dns_auto.connect("clicked", lambda b: self._set_adv_dns_mode("auto"))
+        self.btn_adv_dns_manual.connect("clicked", lambda b: self._set_adv_dns_mode("manual"))
+        dns_seg.append(self.btn_adv_dns_auto)
+        dns_seg.append(self.btn_adv_dns_manual)
+        dns_sec.append(dns_seg)
+
+        self.lbl_adv_dns_auto_info = Gtk.Label(label="", xalign=0, wrap=True)
+        self.lbl_adv_dns_auto_info.set_css_classes(["wifi-hint-lbl"])
+        dns_sec.append(self.lbl_adv_dns_auto_info)
+
+        self.box_adv_dns_manual = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        preset_row.set_homogeneous(True)
+        self.adv_dns_preset_btns = {}
+        for pname, p1, p2 in self.WIFI_DNS_PRESETS:
+            pbtn = Gtk.Button(label=pname)
+            pbtn.set_css_classes(["wifi-dns-preset"])
+            pbtn.set_cursor_from_name("pointer")
+            pbtn.connect("clicked", lambda b, a=p1, c=p2: self._select_adv_dns_preset(a, c))
+            preset_row.append(pbtn)
+            self.adv_dns_preset_btns[pname] = pbtn
+        self.box_adv_dns_manual.append(preset_row)
+
+        row_dns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_dns.set_homogeneous(True)
+        col_d1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        lbl_d1 = Gtk.Label(label="PRIMARY", xalign=0)
+        lbl_d1.set_css_classes(["wifi-field-lbl"])
+        self.ent_adv_dns1 = Gtk.Entry()
+        self.ent_adv_dns1.set_css_classes(["wifi-entry"])
+        self.ent_adv_dns1.set_placeholder_text("1.1.1.1")
+        self.ent_adv_dns1.connect("changed", lambda e: self._sync_adv_dns_preset_highlight())
+        col_d1.append(lbl_d1)
+        col_d1.append(self.ent_adv_dns1)
+
+        col_d2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        lbl_d2 = Gtk.Label(label="SECONDARY", xalign=0)
+        lbl_d2.set_css_classes(["wifi-field-lbl"])
+        self.ent_adv_dns2 = Gtk.Entry()
+        self.ent_adv_dns2.set_css_classes(["wifi-entry"])
+        self.ent_adv_dns2.set_placeholder_text("1.0.0.1")
+        self.ent_adv_dns2.connect("changed", lambda e: self._sync_adv_dns_preset_highlight())
+        col_d2.append(lbl_d2)
+        col_d2.append(self.ent_adv_dns2)
+
+        row_dns.append(col_d1)
+        row_dns.append(col_d2)
+        self.box_adv_dns_manual.append(row_dns)
+        dns_sec.append(self.box_adv_dns_manual)
+        body.append(dns_sec)
+
+        # ---- OPTIONS ----
+        opt_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        lbl_opt = Gtk.Label(label="OPTIONS", xalign=0)
+        lbl_opt.set_css_classes(["wifi-section-lbl"])
+        opt_sec.append(lbl_opt)
+
+        opt_m = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        opt_m.set_css_classes(["wifi-opt-row"])
+        lbl_m = Gtk.Label(label="Metered connection", xalign=0)
+        lbl_m.set_css_classes(["wifi-opt-lbl"])
+        lbl_m.set_hexpand(True)
+        self.switch_adv_metered = Gtk.Switch()
+        self.switch_adv_metered.set_css_classes(["wifi-toggle"])
+        self.switch_adv_metered.set_valign(Gtk.Align.CENTER)
+        self.switch_adv_metered.set_cursor_from_name("pointer")
+        opt_m.append(lbl_m)
+        opt_m.append(self.switch_adv_metered)
+        opt_sec.append(opt_m)
+
+        opt_mac = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        opt_mac.set_css_classes(["wifi-opt-row", "wifi-row-last"])
+        lbl_mac = Gtk.Label(label="Randomize MAC address", xalign=0)
+        lbl_mac.set_css_classes(["wifi-opt-lbl"])
+        lbl_mac.set_hexpand(True)
+        self.switch_adv_mac = Gtk.Switch()
+        self.switch_adv_mac.set_css_classes(["wifi-toggle"])
+        self.switch_adv_mac.set_valign(Gtk.Align.CENTER)
+        self.switch_adv_mac.set_cursor_from_name("pointer")
+        opt_mac.append(lbl_mac)
+        opt_mac.append(self.switch_adv_mac)
+        opt_sec.append(opt_mac)
+        body.append(opt_sec)
+
+        self.lbl_adv_feedback = Gtk.Label(label="", xalign=0, wrap=True)
+        self.lbl_adv_feedback.set_css_classes(["wifi-err-lbl"])
+        self.lbl_adv_feedback.set_visible(False)
+        body.append(self.lbl_adv_feedback)
+
+        # Pinned footer: Apply | Cancel
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        footer.set_homogeneous(True)
+
+        self.btn_adv_apply = Gtk.Button(label="Apply")
+        self.btn_adv_apply.set_css_classes(["wifi-btn-primary"])
+        self.btn_adv_apply.set_cursor_from_name("pointer")
+        self.btn_adv_apply.connect("clicked", self._on_wifi_adv_apply)
+        footer.append(self.btn_adv_apply)
+
+        self.btn_adv_cancel = Gtk.Button(label="Cancel")
+        self.btn_adv_cancel.set_css_classes(["wifi-btn-secondary"])
+        self.btn_adv_cancel.set_cursor_from_name("pointer")
+        self.btn_adv_cancel.connect("clicked", lambda b: self.open_subpage("wifi"))
+        footer.append(self.btn_adv_cancel)
+        page.append(footer)
+
+        self.stack.add_named(page, "wifi_advanced")
+
+    def open_wifi_advanced(self, ssid: str, is_connected: bool = False):
+        self._adv_ssid = ssid
+        self._adv_is_connected = bool(is_connected)
+        self.lbl_wifi_adv_ssid.set_text(ssid)
+        self.lbl_adv_feedback.set_visible(False)
+        self.btn_adv_apply.set_label("Apply")
+        self.btn_adv_apply.set_sensitive(False)
+        self.stack.set_visible_child_name("wifi_advanced")
+        self.grab_page_focus("wifi_advanced")
+
+        pending = self._wifi_pending_adv.get(ssid)
+        details = self._wifi_details_cache
+
+        def load_task():
+            cfg = get_wifi_connection_config(ssid, active_details=details)
+            if pending:
+                cfg.update(pending)
+            GLib.idle_add(self._populate_wifi_advanced, cfg)
+
+        threading.Thread(target=load_task, daemon=True).start()
+
+    def _populate_wifi_advanced(self, cfg: dict):
+        self._adv_conn_exists = bool(cfg.get("exists", False))
+        self._adv_conn_name = str(cfg.get("conn_name", "") or "")
+        self._adv_assigned_ip = str(cfg.get("assigned_ip", "") or "")
+        self._adv_assigned_gw = str(cfg.get("assigned_gw", "") or "")
+        self._adv_assigned_dns = str(cfg.get("assigned_dns", "") or "")
+
+        self.ent_adv_ip.set_text(str(cfg.get("ip_addr", "") or ""))
+        self.ent_adv_prefix.set_text(str(cfg.get("prefix", "24") or "24"))
+        self.ent_adv_gw.set_text(str(cfg.get("gateway", "") or ""))
+        self.ent_adv_dns1.set_text(str(cfg.get("dns_primary", "") or ""))
+        self.ent_adv_dns2.set_text(str(cfg.get("dns_secondary", "") or ""))
+        self.switch_adv_metered.set_active(bool(cfg.get("metered", False)))
+        self.switch_adv_mac.set_active(bool(cfg.get("mac_random", False)))
+
+        if self._adv_assigned_ip and self._adv_assigned_gw:
+            self.lbl_adv_ip_auto_info.set_text(
+                f"Assigned: {self._adv_assigned_ip} · gateway {self._adv_assigned_gw}"
+            )
+        elif self._adv_assigned_ip:
+            self.lbl_adv_ip_auto_info.set_text(f"Assigned: {self._adv_assigned_ip}")
+        else:
+            self.lbl_adv_ip_auto_info.set_text("IP address will be assigned automatically by DHCP.")
+
+        if self._adv_assigned_dns and self._adv_assigned_dns != "Automatic":
+            self.lbl_adv_dns_auto_info.set_text(f"Assigned by router: {self._adv_assigned_dns}")
+        elif self._adv_assigned_gw:
+            self.lbl_adv_dns_auto_info.set_text(f"Assigned by router: {self._adv_assigned_gw}")
+        else:
+            self.lbl_adv_dns_auto_info.set_text("DNS servers will be assigned by the router.")
+
+        self._set_adv_ip_method(cfg.get("ip_method", "auto"))
+        self._set_adv_dns_mode(cfg.get("dns_mode", "auto"))
+        self._sync_adv_dns_preset_highlight()
+        self.btn_adv_apply.set_sensitive(True)
+        return False
+
+    def _set_adv_ip_method(self, method: str):
+        self._adv_ip_method = "manual" if method == "manual" else "auto"
+        is_man = (self._adv_ip_method == "manual")
+        self.btn_adv_ip_auto.set_css_classes(["wifi-seg-btn"] if is_man else ["wifi-seg-btn", "is-active"])
+        self.btn_adv_ip_manual.set_css_classes(["wifi-seg-btn", "is-active"] if is_man else ["wifi-seg-btn"])
+        self.lbl_adv_ip_auto_info.set_visible(not is_man)
+        self.box_adv_ip_manual.set_visible(is_man)
+
+    def _set_adv_dns_mode(self, mode: str):
+        self._adv_dns_mode = "manual" if mode == "manual" else "auto"
+        is_man = (self._adv_dns_mode == "manual")
+        self.btn_adv_dns_auto.set_css_classes(["wifi-seg-btn"] if is_man else ["wifi-seg-btn", "is-active"])
+        self.btn_adv_dns_manual.set_css_classes(["wifi-seg-btn", "is-active"] if is_man else ["wifi-seg-btn"])
+        self.lbl_adv_dns_auto_info.set_visible(not is_man)
+        self.box_adv_dns_manual.set_visible(is_man)
+        if is_man and not self.ent_adv_dns1.get_text().strip():
+            self._select_adv_dns_preset("1.1.1.1", "1.0.0.1")
+
+    def _select_adv_dns_preset(self, primary: str, secondary: str):
+        self.ent_adv_dns1.set_text(primary)
+        self.ent_adv_dns2.set_text(secondary)
+        self._sync_adv_dns_preset_highlight()
+
+    def _sync_adv_dns_preset_highlight(self):
+        d1 = self.ent_adv_dns1.get_text().strip()
+        d2 = self.ent_adv_dns2.get_text().strip()
+        for pname, p1, p2 in self.WIFI_DNS_PRESETS:
+            btn = self.adv_dns_preset_btns.get(pname)
+            if not btn:
+                continue
+            if d1 == p1 and (d2 == p2 or d2 == ""):
+                btn.set_css_classes(["wifi-dns-preset", "is-active"])
+            else:
+                btn.set_css_classes(["wifi-dns-preset"])
+
+    def _on_wifi_adv_apply(self, _btn=None):
+        cfg = {
+            "conn_name": self._adv_conn_name,
+            "ip_method": self._adv_ip_method,
+            "ip_addr": self.ent_adv_ip.get_text().strip(),
+            "prefix": self.ent_adv_prefix.get_text().strip(),
+            "gateway": self.ent_adv_gw.get_text().strip(),
+            "dns_mode": self._adv_dns_mode,
+            "dns_primary": self.ent_adv_dns1.get_text().strip(),
+            "dns_secondary": self.ent_adv_dns2.get_text().strip(),
+            "metered": self.switch_adv_metered.get_active(),
+            "mac_random": self.switch_adv_mac.get_active(),
+        }
+
+        # Validate locally first for instant feedback
+        if cfg["ip_method"] == "manual":
+            if not _validate_ipv4(cfg["ip_addr"]):
+                self.lbl_adv_feedback.set_text("Enter a valid IPv4 address (e.g. 192.168.1.42).")
+                self.lbl_adv_feedback.set_visible(True)
+                self.ent_adv_ip.grab_focus()
+                return
+            if not cfg["prefix"].isdigit() or not (1 <= int(cfg["prefix"]) <= 32):
+                self.lbl_adv_feedback.set_text("Prefix length must be between 1 and 32.")
+                self.lbl_adv_feedback.set_visible(True)
+                self.ent_adv_prefix.grab_focus()
+                return
+            if cfg["gateway"] and not _validate_ipv4(cfg["gateway"]):
+                self.lbl_adv_feedback.set_text("Enter a valid gateway IPv4 address.")
+                self.lbl_adv_feedback.set_visible(True)
+                self.ent_adv_gw.grab_focus()
+                return
+        if cfg["dns_mode"] == "manual":
+            if not _validate_ipv4(cfg["dns_primary"]):
+                self.lbl_adv_feedback.set_text("Enter a valid primary DNS IPv4 address.")
+                self.lbl_adv_feedback.set_visible(True)
+                self.ent_adv_dns1.grab_focus()
+                return
+            if cfg["dns_secondary"] and not _validate_ipv4(cfg["dns_secondary"]):
+                self.lbl_adv_feedback.set_text("Enter a valid secondary DNS IPv4 address.")
+                self.lbl_adv_feedback.set_visible(True)
+                self.ent_adv_dns2.grab_focus()
+                return
+
+        self.lbl_adv_feedback.set_visible(False)
+
+        # Unsaved network: queue advanced settings to apply immediately on Connect
+        if not self._adv_conn_exists:
+            self._wifi_pending_adv[self._adv_ssid] = cfg
+            self.stack.set_visible_child_name("wifi")
+            self._render_wifi_view()
+            return
+
+        self.btn_adv_apply.set_label("Applying...")
+        self.btn_adv_apply.set_sensitive(False)
+        self.btn_adv_cancel.set_sensitive(False)
+
+        ssid = self._adv_ssid
+        is_conn = self._adv_is_connected
+
+        def task():
+            ok, msg = apply_wifi_advanced(ssid, cfg, is_connected=is_conn)
+            def finish():
+                self.btn_adv_apply.set_label("Apply")
+                self.btn_adv_apply.set_sensitive(True)
+                self.btn_adv_cancel.set_sensitive(True)
+                if ok:
+                    self._wifi_pending_adv.pop(ssid, None)
+                    self.open_subpage("wifi")
+                    self.async_refresh_state()
+                else:
+                    self.lbl_adv_feedback.set_text(msg or "Failed to apply settings.")
+                    self.lbl_adv_feedback.set_visible(True)
+                return False
+            GLib.idle_add(finish)
+
+        threading.Thread(target=task, daemon=True).start()
+
     def on_wifi_portal_login_clicked(self):
         self.hide_panel()
         subprocess.Popen(
