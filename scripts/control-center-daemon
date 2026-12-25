@@ -5633,6 +5633,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self.stack.set_visible_child_name(name)
         if name == "wifi":
             self.refresh_wifi_page(rescan=False)
+            self._auto_rescan_wifi_once()
         elif name == "bluetooth":
             self.refresh_bluetooth_page()
             if getattr(self, "_bt_active_tab", "bluetooth") == "controllers":
@@ -5654,104 +5655,151 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self.grab_page_focus(name)
 
     # ---------------------------------------------------------
-    # 2. Wi-Fi Subpage
+    # 2. Wi-Fi Subpage & Advanced Network Configuration
     # ---------------------------------------------------------
+    def _set_btn_svg(self, btn: Gtk.Button, svg_str: str, size: int = 14, accessible_label: str = ""):
+        img = Gtk.Image.new_from_pixbuf(render_svg_pixbuf(svg_str))
+        img.set_pixel_size(size)
+        btn.set_child(img)
+        btn.set_cursor_from_name("pointer")
+        if accessible_label:
+            btn.set_tooltip_text(accessible_label)
+            try:
+                btn.update_property([Gtk.AccessibleProperty.LABEL], [accessible_label])
+            except Exception:
+                pass
+
+    def _wifi_svg_img(self, svg_str: str, w: int, h: int) -> Gtk.Image:
+        img = Gtk.Image.new_from_pixbuf(render_svg_pixbuf(svg_str))
+        img.set_size_request(w, h)
+        img.set_halign(Gtk.Align.CENTER)
+        img.set_valign(Gtk.Align.CENTER)
+        return img
+
     def build_wifi_page(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        page.set_margin_top(14)
-        page.set_margin_bottom(14)
-        page.set_margin_start(14)
-        page.set_margin_end(14)
+        self._wifi_on_cache = True
+        self._wifi_details_cache = None
+        self._wifi_saved_cache = set()
+        self._wifi_networks_cache = []
+        self._wifi_conn_state_cache = 4
+        self._wifi_loading = False
+        self._wifi_scanning = False
+        self._wifi_status_expanded = False
+        self._wifi_expanded_ssid = None
+        self._wifi_expanded_kind = None  # "password" or "saved"
+        self._wifi_password_drafts = {}
+        self._wifi_password_visible = {}
+        self._wifi_inline_error = ""
+        self._wifi_connecting_ssid = None
+        self._wifi_hidden_open = False
+        self._wifi_hidden_secured = True
+        self._wifi_hidden_pw_visible = False
+        self._wifi_hidden_error = ""
+        self._wifi_pending_adv = {}
 
-        # Header: Back, Title, Refresh
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        btn_back = Gtk.Button(label="")
-        btn_back.set_css_classes(["icon-action-btn"])
-        btn_back.connect("clicked", lambda b: self.go_back_to_main())
-        hdr.append(btn_back)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
 
-        lbl = Gtk.Label(label="Wi-Fi Settings", xalign=0)
-        lbl.set_css_classes(["header-title"])
+        # Header: [<-]  WI-FI  [switch]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        self.btn_wifi_back = Gtk.Button()
+        self.btn_wifi_back.set_css_classes(["wifi-back-btn"])
+        self._set_btn_svg(self.btn_wifi_back, build_wifi_ui_svg("back", "#cfcfcf"), 14, "Back to Control Center")
+        self.btn_wifi_back.connect("clicked", lambda b: self.go_back_to_main())
+        hdr.append(self.btn_wifi_back)
+
+        lbl = Gtk.Label(label="WI-FI", xalign=0)
+        lbl.set_css_classes(["wifi-header-title"])
         lbl.set_hexpand(True)
         hdr.append(lbl)
 
-        btn_refresh = Gtk.Button(label="󰑐")
-        btn_refresh.set_css_classes(["icon-action-btn"])
-        btn_refresh.set_tooltip_text("Rescan Networks")
-        btn_refresh.connect("clicked", lambda b: self.refresh_wifi_page(rescan=True))
-        hdr.append(btn_refresh)
+        self.switch_wifi = Gtk.Switch()
+        self.switch_wifi.set_css_classes(["wifi-toggle"])
+        self.switch_wifi.set_valign(Gtk.Align.CENTER)
+        self.switch_wifi.set_cursor_from_name("pointer")
+        self.switch_wifi.set_tooltip_text("Toggle Wi-Fi")
+        self.switch_wifi.connect("state-set", self.on_switch_wifi_set)
+        hdr.append(self.switch_wifi)
         page.append(hdr)
 
-        # Scrolled body to keep window height fixed at 440px
-        body_scroll = Gtk.ScrolledWindow()
-        body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        body_scroll.set_vexpand(True)
-        body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        body_box.set_margin_end(6)
-        body_scroll.set_child(body_box)
-        page.append(body_scroll)
+        # Scrollable main area (connected card + status + available list + hidden drawer)
+        self.wifi_scroll = Gtk.ScrolledWindow()
+        self.wifi_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.wifi_scroll.set_vexpand(True)
+        self.wifi_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.wifi_scroll.set_child(self.wifi_body)
+        page.append(self.wifi_scroll)
 
-        # Power Switch Row
-        pwr_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        pwr_card.set_css_classes(["card-box"])
-        lbl_pwr = Gtk.Label(label="Wi-Fi Radio", xalign=0)
-        lbl_pwr.set_hexpand(True)
-        self.switch_wifi = Gtk.Switch()
-        self.switch_wifi.connect("state-set", self.on_switch_wifi_set)
-        pwr_card.append(lbl_pwr)
-        pwr_card.append(self.switch_wifi)
-        body_box.append(pwr_card)
+        # Connected section container
+        self.wifi_conn_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.wifi_body.append(self.wifi_conn_container)
 
-        # Current Connection Details Card
-        self.wifi_detail_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.wifi_detail_card.set_css_classes(["card-box"])
-        body_box.append(self.wifi_detail_card)
+        # Available section label
+        self.lbl_wifi_avail = Gtk.Label(label="AVAILABLE", xalign=0)
+        self.lbl_wifi_avail.set_css_classes(["wifi-section-lbl"])
+        self.lbl_wifi_avail.set_margin_top(2)
+        self.wifi_body.append(self.lbl_wifi_avail)
 
-        # DNS Configuration Presets Card
-        dns_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        dns_card.set_css_classes(["card-box"])
-        lbl_dns_title = Gtk.Label(label="Quick DNS Presets", xalign=0)
-        lbl_dns_title.set_css_classes(["card-title"])
-        dns_card.append(lbl_dns_title)
+        # Hidden network inline drawer container (shown on demand)
+        self.wifi_hidden_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.wifi_body.append(self.wifi_hidden_container)
 
-        dns_grid = Gtk.Grid()
-        dns_grid.set_column_spacing(8)
-        dns_grid.set_row_spacing(8)
-        dns_grid.set_column_homogeneous(True)
-        dns_card.append(dns_grid)
+        # Available networks bordered frame
+        self.wifi_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.wifi_list_box.set_css_classes(["wifi-list-frame"])
+        self.wifi_body.append(self.wifi_list_box)
 
-        btn_cf = Gtk.Button(label="Cloudflare (1.1.1.1)")
-        btn_cf.set_css_classes(["preset-btn"])
-        btn_cf.connect("clicked", lambda b: self.apply_dns("1.1.1.1 1.0.0.1", "Cloudflare (1.1.1.1)"))
-        dns_grid.attach(btn_cf, 0, 0, 1, 1)
+        # Pinned footer: Hidden network.. | Rescan
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        footer.set_homogeneous(True)
 
-        btn_gg = Gtk.Button(label="Google (8.8.8.8)")
-        btn_gg.set_css_classes(["preset-btn"])
-        btn_gg.connect("clicked", lambda b: self.apply_dns("8.8.8.8 8.8.4.4", "Google (8.8.8.8)"))
-        dns_grid.attach(btn_gg, 1, 0, 1, 1)
+        self.btn_wifi_hidden = Gtk.Button(label="Hidden network..")
+        self.btn_wifi_hidden.set_css_classes(["wifi-btn-secondary"])
+        self.btn_wifi_hidden.set_cursor_from_name("pointer")
+        self.btn_wifi_hidden.connect("clicked", self._on_wifi_hidden_toggle)
+        footer.append(self.btn_wifi_hidden)
 
-        btn_q9 = Gtk.Button(label="Quad9 (9.9.9.9)")
-        btn_q9.set_css_classes(["preset-btn"])
-        btn_q9.connect("clicked", lambda b: self.apply_dns("9.9.9.9 149.112.112.112", "Quad9 (9.9.9.9)"))
-        dns_grid.attach(btn_q9, 0, 1, 1, 1)
-
-        btn_dhcp = Gtk.Button(label="Reset to DHCP")
-        btn_dhcp.set_css_classes(["preset-btn"])
-        btn_dhcp.connect("clicked", lambda b: self.apply_dns("", "DHCP Default"))
-        dns_grid.attach(btn_dhcp, 1, 1, 1, 1)
-        body_box.append(dns_card)
-
-        # Available Networks List
-        lbl_avail = Gtk.Label(label="Available Networks", xalign=0)
-        lbl_avail.set_css_classes(["section-title"])
-        body_box.append(lbl_avail)
-
-        self.wifi_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        body_box.append(self.wifi_list_box)
+        self.btn_wifi_rescan = Gtk.Button(label="Rescan")
+        self.btn_wifi_rescan.set_css_classes(["wifi-btn-secondary"])
+        self.btn_wifi_rescan.set_cursor_from_name("pointer")
+        self.btn_wifi_rescan.connect("clicked", self._on_wifi_rescan_clicked)
+        footer.append(self.btn_wifi_rescan)
+        page.append(footer)
 
         self.stack.add_named(page, "wifi")
 
+    def _auto_rescan_wifi_once(self):
+        now = time.time()
+        if self._wifi_scanning or (now - getattr(self, "_wifi_last_rescan_ts", 0.0)) < 15.0:
+            return
+        self._wifi_last_rescan_ts = now
+        self._on_wifi_rescan_clicked()
+
+    def _on_wifi_rescan_clicked(self, _btn=None):
+        if self._wifi_scanning:
+            return
+        self._wifi_scanning = True
+        self._wifi_last_rescan_ts = time.time()
+        self.btn_wifi_rescan.set_label("Scanning...")
+        self.btn_wifi_rescan.set_sensitive(False)
+        self.refresh_wifi_page(rescan=True)
+
+    def _on_wifi_hidden_toggle(self, _btn=None):
+        if not self._wifi_on_cache:
+            return
+        self._wifi_hidden_open = not self._wifi_hidden_open
+        if self._wifi_hidden_open:
+            self._wifi_expanded_ssid = None
+            self._wifi_hidden_error = ""
+        self._render_wifi_view()
+
     def refresh_wifi_page(self, rescan=False):
+        self._wifi_loading = True
         def fetch_task():
             wifi_on = is_wifi_on()
             details = get_wifi_details() if wifi_on else None
@@ -5763,149 +5811,602 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         threading.Thread(target=fetch_task, daemon=True).start()
 
     def _update_wifi_ui(self, wifi_on, details, saved, networks, conn_state=4):
+        was_scanning = self._wifi_scanning
+        self._wifi_loading = False
+        self._wifi_scanning = False
+        self._wifi_on_cache = bool(wifi_on)
+        self._wifi_details_cache = details
+        self._wifi_saved_cache = set(saved or ())
+        self._wifi_networks_cache = list(networks or [])
+        self._wifi_conn_state_cache = conn_state
+
+        self.btn_wifi_rescan.set_label("Rescan")
+        self.btn_wifi_rescan.set_sensitive(bool(wifi_on))
+        self.btn_wifi_hidden.set_sensitive(bool(wifi_on))
+
+        if not wifi_on:
+            self._wifi_expanded_ssid = None
+            self._wifi_hidden_open = False
+            self._wifi_status_expanded = False
+        elif details and self._wifi_expanded_ssid == details.get("ssid"):
+            self._wifi_expanded_ssid = None
+            self._wifi_inline_error = ""
+
+        # Do not rebuild inline text inputs while the user is actively typing.
+        focused = self.get_focus()
+        if (
+            not was_scanning
+            and wifi_on
+            and self.stack.get_visible_child_name() == "wifi"
+            and (self._wifi_expanded_ssid or self._wifi_hidden_open)
+            and isinstance(focused, (Gtk.Entry, Gtk.Text, Gtk.PasswordEntry, Gtk.Editable))
+        ):
+            return False
+
+        self._render_wifi_view()
+        return False
+
+    def _clear_box(self, box: Gtk.Box):
+        while child := box.get_first_child():
+            box.remove(child)
+
+    def _render_wifi_view(self):
+        wifi_on = self._wifi_on_cache
+        details = self._wifi_details_cache
+        saved = self._wifi_saved_cache
+        networks = self._wifi_networks_cache
+        conn_state = self._wifi_conn_state_cache
         portal_required = (conn_state == 2)
         no_internet = (conn_state in (1, 2, 3))
+
         self._syncing_switches = True
         self.switch_wifi.set_active(wifi_on)
         self._syncing_switches = False
 
-        while child := self.wifi_detail_card.get_first_child():
-            self.wifi_detail_card.remove(child)
+        self._clear_box(self.wifi_conn_container)
+        self._clear_box(self.wifi_hidden_container)
+        self._clear_box(self.wifi_list_box)
 
-        connected_ssid = details['ssid'] if (wifi_on and details) else None
+        connected_ssid = details["ssid"] if (wifi_on and details) else None
 
+        # 1. Connected Network Card + Expandable Status Table
         if wifi_on and details:
-            top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            conn_prefix = "No Internet:" if no_internet else "Connected:"
-            lbl_conn = Gtk.Label(label=f"󰤨 {conn_prefix} {details['ssid']} ({details['signal']})", xalign=0)
-            lbl_conn.set_css_classes(["card-title"])
-            lbl_conn.set_hexpand(True)
-            top_row.append(lbl_conn)
-            self.wifi_detail_card.append(top_row)
+            self.wifi_conn_container.set_visible(True)
+            sig_pct = int(details.get("signal_pct", 70) or 0)
+            band = details.get("band", "")
 
-            if portal_required:
-                lbl_portal = Gtk.Label(label="󰌾 Wi-Fi sign-in required (Captive Portal)", xalign=0)
-                lbl_portal.set_css_classes(["dim-label"])
-                self.wifi_detail_card.append(lbl_portal)
+            conn_btn = Gtk.Button()
+            conn_btn.set_css_classes(["wifi-conn-btn"])
+            conn_btn.set_cursor_from_name("pointer")
+            conn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            conn_row.set_valign(Gtk.Align.CENTER)
 
-            grid = Gtk.Grid()
-            grid.set_column_spacing(12)
-            grid.set_row_spacing(4)
-            grid.attach(Gtk.Label(label="IP Address:", xalign=0, css_classes=["dim-label"]), 0, 0, 1, 1)
-            grid.attach(Gtk.Label(label=details['ip'], xalign=0), 1, 0, 1, 1)
-            grid.attach(Gtk.Label(label="Gateway:", xalign=0, css_classes=["dim-label"]), 0, 1, 1, 1)
-            grid.attach(Gtk.Label(label=details['gw'], xalign=0), 1, 1, 1, 1)
-            grid.attach(Gtk.Label(label="MAC:", xalign=0, css_classes=["dim-label"]), 0, 2, 1, 1)
-            grid.attach(Gtk.Label(label=details['mac'], xalign=0), 1, 2, 1, 1)
-            grid.attach(Gtk.Label(label="DNS:", xalign=0, css_classes=["dim-label"]), 0, 3, 1, 1)
-            grid.attach(Gtk.Label(label=details['dns'], xalign=0), 1, 3, 1, 1)
-            self.wifi_detail_card.append(grid)
+            conn_row.append(self._wifi_svg_img(build_wifi_signal_svg(sig_pct, "#0a0a0a"), 18, 15))
 
-            # Action buttons: Login Portal (if needed), Disconnect & Forget
-            act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            act_box.set_margin_top(4)
+            text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text_col.set_hexpand(True)
+            lbl_ssid = Gtk.Label(label=details["ssid"], xalign=0)
+            lbl_ssid.set_css_classes(["wifi-conn-ssid"])
+            lbl_ssid.set_ellipsize(Pango.EllipsizeMode.END)
+            text_col.append(lbl_ssid)
 
-            if portal_required:
-                btn_portal = Gtk.Button(label="Login Wi-Fi")
-                btn_portal.set_css_classes(["preset-btn"])
-                btn_portal.connect("clicked", lambda b: self.on_wifi_portal_login_clicked())
-                act_box.append(btn_portal)
+            if self._wifi_status_expanded:
+                sub_txt = "No Internet" if no_internet else "Connected"
+            else:
+                prefix = "No Internet" if no_internet else "Connected"
+                sub_txt = f"{prefix} · {band}" if band else prefix
+            lbl_sub = Gtk.Label(label=sub_txt, xalign=0)
+            lbl_sub.set_css_classes(["wifi-conn-sub"])
+            text_col.append(lbl_sub)
+            conn_row.append(text_col)
 
-            btn_disc = Gtk.Button(label="Disconnect")
-            btn_disc.set_css_classes(["danger-btn"])
-            btn_disc.connect("clicked", lambda b: (self._busy(b), self.on_wifi_disconnect_clicked()))
-            act_box.append(btn_disc)
+            chev_kind = "chev_up" if self._wifi_status_expanded else "chev_down"
+            conn_row.append(self._wifi_svg_img(build_wifi_ui_svg(chev_kind, "#0a0a0a"), 14, 14))
+            conn_btn.set_child(conn_row)
+            conn_btn.connect("clicked", self._on_wifi_connected_card_toggle)
+            self.wifi_conn_container.append(conn_btn)
 
-            if details['ssid'] in saved:
+            if self._wifi_status_expanded:
+                table = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                table.set_css_classes(["wifi-status-table"])
+
+                sig_display = f"{band} · {details['signal']}" if band else details["signal"]
+                ip_assign_display = "Manual" if details.get("ip_method") == "manual" else "Automatic (DHCP)"
+                rows_spec = [
+                    ("SIGNAL", sig_display, ""),
+                    ("IP ASSIGN", ip_assign_display, ""),
+                    ("IP ADDRESS", details.get("ip", "Unknown"), ""),
+                    ("GATEWAY", details.get("gw", "Unknown"), ""),
+                    ("DNS", details.get("dns", "Automatic"), "MANUAL" if details.get("dns_manual") else ""),
+                    ("MAC", details.get("mac", "Unknown"), "RANDOM" if details.get("mac_random") else ""),
+                ]
+                for idx, (k_txt, v_txt, tag_txt) in enumerate(rows_spec):
+                    rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    rclasses = ["wifi-status-row"]
+                    if idx == len(rows_spec) - 1:
+                        rclasses.append("wifi-row-last")
+                    rbox.set_css_classes(rclasses)
+                    lk = Gtk.Label(label=k_txt, xalign=0)
+                    lk.set_css_classes(["wifi-status-key"])
+                    lv = Gtk.Label(label=v_txt, xalign=0)
+                    lv.set_css_classes(["wifi-status-val"])
+                    lv.set_hexpand(True)
+                    lv.set_ellipsize(Pango.EllipsizeMode.END)
+                    rbox.append(lk)
+                    rbox.append(lv)
+                    if tag_txt:
+                        lt = Gtk.Label(label=tag_txt)
+                        lt.set_css_classes(["wifi-status-tag"])
+                        rbox.append(lt)
+                    table.append(rbox)
+                self.wifi_conn_container.append(table)
+
+                if portal_required:
+                    btn_portal = Gtk.Button(label="Sign In to Network")
+                    btn_portal.set_css_classes(["wifi-btn-primary"])
+                    btn_portal.set_margin_top(8)
+                    btn_portal.set_cursor_from_name("pointer")
+                    btn_portal.connect("clicked", lambda b: self.on_wifi_portal_login_clicked())
+                    self.wifi_conn_container.append(btn_portal)
+
+                act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                act_row.set_homogeneous(True)
+                act_row.set_margin_top(10)
+
+                btn_adv = Gtk.Button(label="Advanced")
+                btn_adv.set_css_classes(["wifi-btn-compact"])
+                btn_adv.set_cursor_from_name("pointer")
+                btn_adv.connect("clicked", lambda b, s=details["ssid"]: self.open_wifi_advanced(s, is_connected=True))
+                act_row.append(btn_adv)
+
+                btn_disc = Gtk.Button(label="Disconnect")
+                btn_disc.set_css_classes(["wifi-btn-compact"])
+                btn_disc.set_cursor_from_name("pointer")
+                btn_disc.connect("clicked", lambda b: (self._busy(b, "..."), self.on_wifi_disconnect_clicked()))
+                act_row.append(btn_disc)
+
                 btn_forget = Gtk.Button(label="Forget Network")
-                btn_forget.set_css_classes(["small-action-btn"])
-                btn_forget.connect("clicked", lambda b, s=details['ssid']: (self._busy(b), self.on_wifi_forget_clicked(s)))
-                act_box.append(btn_forget)
+                btn_forget.set_css_classes(["wifi-btn-compact"])
+                btn_forget.set_cursor_from_name("pointer")
+                btn_forget.connect("clicked", lambda b, s=details["ssid"]: (self._busy(b, "..."), self.on_wifi_forget_clicked(s)))
+                act_row.append(btn_forget)
 
-            self.wifi_detail_card.append(act_box)
+                self.wifi_conn_container.append(act_row)
         else:
-            lbl_no = Gtk.Label(label="No Wi-Fi Connection" if wifi_on else "Wi-Fi is turned off", xalign=0)
-            lbl_no.set_css_classes(["dim-label"])
-            self.wifi_detail_card.append(lbl_no)
+            self.wifi_conn_container.set_visible(False)
 
-        while child := self.wifi_list_box.get_first_child():
-            self.wifi_list_box.remove(child)
+        # 2. Hidden Network Inline Form (no modal!)
+        if wifi_on and self._wifi_hidden_open:
+            self.wifi_hidden_container.set_visible(True)
+            self._build_wifi_hidden_inline()
+        else:
+            self.wifi_hidden_container.set_visible(False)
 
-        if not networks:
-            lbl_empty = Gtk.Label(label="No networks found.", xalign=0)
-            lbl_empty.set_css_classes(["dim-label"])
-            self.wifi_list_box.append(lbl_empty)
+        # 3. Available Networks List
+        self.lbl_wifi_avail.set_visible(True)
+        if not wifi_on:
+            empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            empty.set_css_classes(["wifi-empty-box"])
+            l1 = Gtk.Label(label="Wi-Fi is turned off.", xalign=0)
+            l1.set_css_classes(["wifi-prompt-lbl"])
+            l2 = Gtk.Label(label="Enable the Wi-Fi switch above to scan nearby networks.", xalign=0, wrap=True)
+            l2.set_css_classes(["wifi-hint-lbl"])
+            empty.append(l1)
+            empty.append(l2)
+            self.wifi_list_box.append(empty)
             return
 
-        for ssid, sig, sec in networks:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            row.set_css_classes(["list-row"])
+        avail = [n for n in networks if n[0] != connected_ssid]
+        if not avail:
+            empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            empty.set_css_classes(["wifi-empty-box"])
+            msg = "Scanning for nearby networks..." if self._wifi_scanning else "No other networks found."
+            l1 = Gtk.Label(label=msg, xalign=0)
+            l1.set_css_classes(["wifi-prompt-lbl"])
+            l2 = Gtk.Label(label="Click Rescan below or connect to a Hidden network.", xalign=0, wrap=True)
+            l2.set_css_classes(["wifi-hint-lbl"])
+            empty.append(l1)
+            empty.append(l2)
+            self.wifi_list_box.append(empty)
+            return
 
-            try:
-                sig_int = int(sig)
-            except Exception:
-                sig_int = 50
-            icon = "󰤨" if sig_int > 60 else ("󰤥" if sig_int > 30 else "󰤢")
-            lbl_icon = Gtk.Label(label=icon)
-            lbl_icon.set_css_classes(["list-icon"])
-            row.append(lbl_icon)
+        for idx, (ssid, sig_int, band, sec) in enumerate(avail):
+            is_saved = ssid in saved
+            is_open = (sec.lower() == "open")
+            is_expanded = (self._wifi_expanded_ssid == ssid)
 
-            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            vbox.set_hexpand(True)
+            item_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            iclasses = ["wifi-net-item"]
+            if idx == len(avail) - 1:
+                iclasses.append("wifi-row-last")
+            if is_expanded:
+                iclasses.append("wifi-net-expanded")
+            item_box.set_css_classes(iclasses)
 
-            title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            lbl_s = Gtk.Label(label=ssid, xalign=0)
-            lbl_s.set_css_classes(["list-title"])
-            lbl_s.set_ellipsize(Pango.EllipsizeMode.END)
-            lbl_s.set_max_width_chars(16)
-            title_row.append(lbl_s)
+            # Row Header Button
+            row_btn = Gtk.Button()
+            row_btn.set_css_classes(["wifi-net-btn"])
+            row_btn.set_cursor_from_name("pointer")
+            rcontent = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            rcontent.set_valign(Gtk.Align.CENTER)
 
-            is_connected = (ssid == connected_ssid)
-            is_saved = (ssid in saved)
+            rcontent.append(self._wifi_svg_img(build_wifi_signal_svg(sig_int, "#cfcfcf"), 18, 15))
 
-            if is_connected:
-                badge = Gtk.Label(label="No Internet" if no_internet else "Connected")
-                badge.set_css_classes(["badge-tag"])
-                title_row.append(badge)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            col.set_hexpand(True)
+            l_ssid = Gtk.Label(label=ssid, xalign=0)
+            l_ssid.set_css_classes(["wifi-net-ssid"])
+            l_ssid.set_ellipsize(Pango.EllipsizeMode.END)
+            col.append(l_ssid)
+
+            if self._wifi_connecting_ssid == ssid:
+                sub_text = "Connecting..."
+            elif is_expanded and not is_saved and not is_open:
+                sub_text = "Secured"
             elif is_saved:
-                badge = Gtk.Label(label="Saved")
-                badge.set_css_classes(["badge-tag"])
-                title_row.append(badge)
-
-            vbox.append(title_row)
-
-            lbl_info = Gtk.Label(label=f"Signal: {sig}% • {sec}", xalign=0)
-            lbl_info.set_css_classes(["list-sub"])
-            vbox.append(lbl_info)
-            row.append(vbox)
-
-            btns_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-
-            if is_connected:
-                btn_disc = Gtk.Button(label="Disconnect")
-                btn_disc.set_css_classes(["danger-btn"])
-                btn_disc.connect("clicked", lambda b: (self._busy(b), self.on_wifi_disconnect_clicked()))
-                btns_box.append(btn_disc)
-            elif is_saved:
-                btn_conn = Gtk.Button(label="Connect")
-                btn_conn.set_css_classes(["small-action-btn"])
-                btn_conn.connect("clicked", lambda b, s=ssid: (self._busy(b), self.on_wifi_connect_saved(s)))
-                btns_box.append(btn_conn)
+                sub_text = f"Saved · {sec}"
             else:
-                btn_conn = Gtk.Button(label="Connect")
-                btn_conn.set_css_classes(["small-action-btn"])
-                btn_conn.connect("clicked", lambda b, s=ssid, sc=sec: self.prompt_connect_wifi(s, sc))
-                btns_box.append(btn_conn)
+                sub_text = sec
+            l_sub = Gtk.Label(label=sub_text, xalign=0)
+            l_sub.set_css_classes(["wifi-net-sub"])
+            col.append(l_sub)
+            rcontent.append(col)
 
-            if is_saved:
-                btn_forget = Gtk.Button(label="Forget")
-                btn_forget.set_css_classes(["small-action-btn"])
-                btn_forget.connect("clicked", lambda b, s=ssid: (self._busy(b), self.on_wifi_forget_clicked(s)))
-                btns_box.append(btn_forget)
+            if is_open:
+                l_open = Gtk.Label(label="OPEN")
+                l_open.set_css_classes(["wifi-open-lbl"])
+                rcontent.append(l_open)
+            else:
+                rcontent.append(self._wifi_svg_img(build_wifi_ui_svg("lock", "#cfcfcf"), 12, 12))
 
-            row.append(btns_box)
-            self.wifi_list_box.append(row)
+            row_btn.set_child(rcontent)
+            row_btn.connect(
+                "clicked",
+                lambda b, s=ssid, sv=is_saved, op=is_open: self._on_wifi_network_row_clicked(s, sv, op),
+            )
+            item_box.append(row_btn)
 
+            # Inline expanded panel (Password entry or Saved network actions)
+            if is_expanded:
+                inline = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                inline.set_css_classes(["wifi-inline-box"])
+
+                if not is_saved and not is_open:
+                    lbl_prompt = Gtk.Label(label="Enter the network security key", xalign=0)
+                    lbl_prompt.set_css_classes(["wifi-prompt-lbl"])
+                    inline.append(lbl_prompt)
+
+                    pw_vis = bool(self._wifi_password_visible.get(ssid, False))
+                    pass_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+                    pass_wrap.set_css_classes(["wifi-pass-wrap"])
+
+                    entry = Gtk.Entry()
+                    entry.set_css_classes(["wifi-entry-bare"])
+                    entry.set_hexpand(True)
+                    entry.set_visibility(pw_vis)
+                    entry.set_invisible_char("▪")
+                    entry.set_text(self._wifi_password_drafts.get(ssid, ""))
+                    entry.set_placeholder_text("Security key")
+                    entry.connect("changed", lambda e, s=ssid: self._wifi_password_drafts.__setitem__(s, e.get_text()))
+
+                    eye_btn = Gtk.Button()
+                    eye_classes = ["wifi-eye-btn"]
+                    if pw_vis:
+                        eye_classes.append("is-visible")
+                    eye_btn.set_css_classes(eye_classes)
+                    self._set_btn_svg(
+                        eye_btn,
+                        build_wifi_ui_svg("eye", "#f2f2f2" if pw_vis else "#8a8a8a"),
+                        15,
+                        "Hide security key" if pw_vis else "Show security key",
+                    )
+
+                    def _toggle_eye(btn, ent=entry, s=ssid):
+                        nv = not ent.get_visibility()
+                        ent.set_visibility(nv)
+                        self._wifi_password_visible[s] = nv
+                        if nv:
+                            btn.add_css_class("is-visible")
+                        else:
+                            btn.remove_css_class("is-visible")
+                        self._set_btn_svg(
+                            btn,
+                            build_wifi_ui_svg("eye", "#f2f2f2" if nv else "#8a8a8a"),
+                            15,
+                            "Hide security key" if nv else "Show security key",
+                        )
+
+                    eye_btn.connect("clicked", _toggle_eye)
+                    pass_wrap.append(entry)
+                    pass_wrap.append(eye_btn)
+                    inline.append(pass_wrap)
+
+                    if self._wifi_inline_error:
+                        lbl_hint = Gtk.Label(label=self._wifi_inline_error, xalign=0, wrap=True)
+                        lbl_hint.set_css_classes(["wifi-err-lbl"])
+                    else:
+                        adv_note = " Advanced settings queued." if ssid in self._wifi_pending_adv else ""
+                        lbl_hint = Gtk.Label(label=f"Case-sensitive. Minimum 8 characters.{adv_note}", xalign=0, wrap=True)
+                        lbl_hint.set_css_classes(["wifi-hint-lbl"])
+                    inline.append(lbl_hint)
+
+                    btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    btn_row.set_homogeneous(True)
+                    btn_row.set_margin_top(2)
+
+                    btn_conn = Gtk.Button(label="Connecting..." if self._wifi_connecting_ssid == ssid else "Connect")
+                    btn_conn.set_css_classes(["wifi-btn-primary"])
+                    btn_conn.set_cursor_from_name("pointer")
+                    btn_conn.set_sensitive(self._wifi_connecting_ssid != ssid)
+                    btn_conn.connect("clicked", lambda b, s=ssid, e=entry: self._submit_inline_password(s, e.get_text()))
+                    entry.connect("activate", lambda e, s=ssid: self._submit_inline_password(s, e.get_text()))
+                    btn_row.append(btn_conn)
+
+                    btn_cancel = Gtk.Button(label="Cancel")
+                    btn_cancel.set_css_classes(["wifi-btn-secondary"])
+                    btn_cancel.set_cursor_from_name("pointer")
+                    btn_cancel.connect("clicked", lambda b: self._collapse_wifi_inline())
+                    btn_row.append(btn_cancel)
+                    inline.append(btn_row)
+
+                    adv_btn = Gtk.Button()
+                    adv_btn.set_css_classes(["wifi-adv-row-btn"])
+                    adv_btn.set_cursor_from_name("pointer")
+                    adv_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    adv_lbl = Gtk.Label(
+                        label="Advanced (configured)" if ssid in self._wifi_pending_adv else "Advanced",
+                        xalign=0,
+                    )
+                    adv_lbl.set_hexpand(True)
+                    adv_inner.append(adv_lbl)
+                    adv_inner.append(self._wifi_svg_img(build_wifi_ui_svg("chev_right", "#9a9a9a"), 12, 12))
+                    adv_btn.set_child(adv_inner)
+                    adv_btn.connect("clicked", lambda b, s=ssid: self.open_wifi_advanced(s, is_connected=False))
+                    inline.append(adv_btn)
+
+                    GLib.idle_add(lambda e=entry: (e.grab_focus(), e.set_position(-1), False)[2])
+                else:
+                    # Saved network inline controls
+                    if self._wifi_inline_error:
+                        lbl_err = Gtk.Label(label=self._wifi_inline_error, xalign=0, wrap=True)
+                        lbl_err.set_css_classes(["wifi-err-lbl"])
+                        inline.append(lbl_err)
+
+                    btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    btn_row.set_homogeneous(True)
+
+                    btn_conn = Gtk.Button(label="Connecting..." if self._wifi_connecting_ssid == ssid else "Connect")
+                    btn_conn.set_css_classes(["wifi-btn-primary"])
+                    btn_conn.set_cursor_from_name("pointer")
+                    btn_conn.set_sensitive(self._wifi_connecting_ssid != ssid)
+                    btn_conn.connect("clicked", lambda b, s=ssid: self.on_wifi_connect_saved(s))
+                    btn_row.append(btn_conn)
+
+                    btn_forget = Gtk.Button(label="Forget")
+                    btn_forget.set_css_classes(["wifi-btn-secondary"])
+                    btn_forget.set_cursor_from_name("pointer")
+                    btn_forget.connect("clicked", lambda b, s=ssid: (self._busy(b, "..."), self.on_wifi_forget_clicked(s)))
+                    btn_row.append(btn_forget)
+                    inline.append(btn_row)
+
+                    adv_btn = Gtk.Button()
+                    adv_btn.set_css_classes(["wifi-adv-row-btn"])
+                    adv_btn.set_cursor_from_name("pointer")
+                    adv_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    adv_lbl = Gtk.Label(label="Advanced", xalign=0)
+                    adv_lbl.set_hexpand(True)
+                    adv_inner.append(adv_lbl)
+                    adv_inner.append(self._wifi_svg_img(build_wifi_ui_svg("chev_right", "#9a9a9a"), 12, 12))
+                    adv_btn.set_child(adv_inner)
+                    adv_btn.connect("clicked", lambda b, s=ssid: self.open_wifi_advanced(s, is_connected=False))
+                    inline.append(adv_btn)
+
+                item_box.append(inline)
+
+            self.wifi_list_box.append(item_box)
+
+    def _build_wifi_hidden_inline(self):
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        frame.set_css_classes(["wifi-list-frame"])
+        frame.set_margin_bottom(2)
+
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        inner.set_margin_top(12)
+        inner.set_margin_bottom(12)
+        inner.set_margin_start(14)
+        inner.set_margin_end(14)
+
+        lbl_h = Gtk.Label(label="HIDDEN NETWORK", xalign=0)
+        lbl_h.set_css_classes(["wifi-section-lbl"])
+        inner.append(lbl_h)
+
+        lbl_s = Gtk.Label(label="NETWORK NAME (SSID)", xalign=0)
+        lbl_s.set_css_classes(["wifi-field-lbl"])
+        inner.append(lbl_s)
+
+        ent_ssid = Gtk.Entry()
+        ent_ssid.set_css_classes(["wifi-entry"])
+        ent_ssid.set_placeholder_text("Enter hidden network SSID")
+        inner.append(ent_ssid)
+
+        seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        seg.set_homogeneous(True)
+        seg.set_css_classes(["wifi-seg-box"])
+        btn_sec = Gtk.Button(label="Secured")
+        btn_open = Gtk.Button(label="Open")
+        btn_sec.set_cursor_from_name("pointer")
+        btn_open.set_cursor_from_name("pointer")
+        btn_sec.set_css_classes(["wifi-seg-btn", "is-active"] if self._wifi_hidden_secured else ["wifi-seg-btn"])
+        btn_open.set_css_classes(["wifi-seg-btn"] if self._wifi_hidden_secured else ["wifi-seg-btn", "is-active"])
+        btn_sec.connect("clicked", lambda b: (setattr(self, "_wifi_hidden_secured", True), self._render_wifi_view()))
+        btn_open.connect("clicked", lambda b: (setattr(self, "_wifi_hidden_secured", False), self._render_wifi_view()))
+        seg.append(btn_sec)
+        seg.append(btn_open)
+        inner.append(seg)
+
+        ent_pw = None
+        if self._wifi_hidden_secured:
+            lbl_p = Gtk.Label(label="SECURITY KEY", xalign=0)
+            lbl_p.set_css_classes(["wifi-field-lbl"])
+            inner.append(lbl_p)
+
+            pw_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            pw_wrap.set_css_classes(["wifi-pass-wrap"])
+            ent_pw = Gtk.Entry()
+            ent_pw.set_css_classes(["wifi-entry-bare"])
+            ent_pw.set_hexpand(True)
+            ent_pw.set_visibility(self._wifi_hidden_pw_visible)
+            ent_pw.set_invisible_char("▪")
+            ent_pw.set_placeholder_text("Minimum 8 characters")
+
+            eye_btn = Gtk.Button()
+            eye_btn.set_css_classes(["wifi-eye-btn", "is-visible"] if self._wifi_hidden_pw_visible else ["wifi-eye-btn"])
+            self._set_btn_svg(
+                eye_btn,
+                build_wifi_ui_svg("eye", "#f2f2f2" if self._wifi_hidden_pw_visible else "#8a8a8a"),
+                15,
+                "Hide security key" if self._wifi_hidden_pw_visible else "Show security key",
+            )
+
+            def _toggle_hpw(btn, ent=ent_pw):
+                nv = not ent.get_visibility()
+                ent.set_visibility(nv)
+                self._wifi_hidden_pw_visible = nv
+                if nv:
+                    btn.add_css_class("is-visible")
+                else:
+                    btn.remove_css_class("is-visible")
+                self._set_btn_svg(
+                    btn,
+                    build_wifi_ui_svg("eye", "#f2f2f2" if nv else "#8a8a8a"),
+                    15,
+                    "Hide security key" if nv else "Show security key",
+                )
+
+            eye_btn.connect("clicked", _toggle_hpw)
+            pw_wrap.append(ent_pw)
+            pw_wrap.append(eye_btn)
+            inner.append(pw_wrap)
+
+        if self._wifi_hidden_error:
+            lbl_e = Gtk.Label(label=self._wifi_hidden_error, xalign=0, wrap=True)
+            lbl_e.set_css_classes(["wifi-err-lbl"])
+            inner.append(lbl_e)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btns.set_homogeneous(True)
+
+        def _submit_hidden(*_args):
+            ssid_val = ent_ssid.get_text().strip()
+            pw_val = ent_pw.get_text() if ent_pw is not None else ""
+            if not ssid_val:
+                self._wifi_hidden_error = "Enter the hidden network SSID."
+                self._render_wifi_view()
+                return
+            if self._wifi_hidden_secured and len(pw_val) < 8:
+                self._wifi_hidden_error = "Security key must be at least 8 characters."
+                self._render_wifi_view()
+                return
+            self._wifi_hidden_error = ""
+            btn_go.set_label("Connecting...")
+            btn_go.set_sensitive(False)
+
+            def task():
+                ok, err = connect_wifi_network(ssid_val, pw_val if self._wifi_hidden_secured else "", hidden=True)
+                def finish():
+                    if ok:
+                        self._wifi_hidden_open = False
+                        self._wifi_hidden_error = ""
+                        self.refresh_wifi_page(rescan=False)
+                        self.async_refresh_state()
+                    else:
+                        self._wifi_hidden_error = err or "Could not connect to hidden network."
+                        self._render_wifi_view()
+                    return False
+                GLib.idle_add(finish)
+            threading.Thread(target=task, daemon=True).start()
+
+        btn_go = Gtk.Button(label="Connect")
+        btn_go.set_css_classes(["wifi-btn-primary"])
+        btn_go.set_cursor_from_name("pointer")
+        btn_go.connect("clicked", _submit_hidden)
+        ent_ssid.connect("activate", _submit_hidden)
+        if ent_pw is not None:
+            ent_pw.connect("activate", _submit_hidden)
+        btns.append(btn_go)
+
+        btn_cancel = Gtk.Button(label="Cancel")
+        btn_cancel.set_css_classes(["wifi-btn-secondary"])
+        btn_cancel.set_cursor_from_name("pointer")
+        btn_cancel.connect("clicked", lambda b: (setattr(self, "_wifi_hidden_open", False), setattr(self, "_wifi_hidden_error", ""), self._render_wifi_view()))
+        btns.append(btn_cancel)
+        inner.append(btns)
+
+        frame.append(inner)
+        self.wifi_hidden_container.append(frame)
+        GLib.idle_add(lambda e=ent_ssid: (e.grab_focus(), False)[1])
+
+    def _on_wifi_connected_card_toggle(self, _btn=None):
+        self._wifi_status_expanded = not self._wifi_status_expanded
+        self._render_wifi_view()
+
+    def _on_wifi_network_row_clicked(self, ssid: str, is_saved: bool, is_open: bool):
+        if is_open and not is_saved:
+            self._wifi_connecting_ssid = ssid
+            self._wifi_inline_error = ""
+            self._render_wifi_view()
+            self._connect_wifi_inline(ssid, "")
+            return
+        if self._wifi_expanded_ssid == ssid:
+            self._collapse_wifi_inline()
+        else:
+            self._wifi_hidden_open = False
+            self._wifi_expanded_ssid = ssid
+            self._wifi_expanded_kind = "saved" if is_saved else "password"
+            self._wifi_inline_error = ""
+            self._render_wifi_view()
+
+    def _collapse_wifi_inline(self):
+        self._wifi_expanded_ssid = None
+        self._wifi_inline_error = ""
+        self._render_wifi_view()
+
+    def _submit_inline_password(self, ssid: str, password: str):
+        self._wifi_password_drafts[ssid] = password
+        if len(password) < 8:
+            self._wifi_inline_error = "Security key must be at least 8 characters."
+            self._render_wifi_view()
+            return
+        self._wifi_inline_error = ""
+        self._wifi_connecting_ssid = ssid
+        self._render_wifi_view()
+        self._connect_wifi_inline(ssid, password)
+
+    def _connect_wifi_inline(self, ssid: str, password: str):
+        adv_cfg = self._wifi_pending_adv.get(ssid)
+        def task():
+            ok, err = connect_wifi_network(ssid, password, hidden=False, adv_cfg=adv_cfg)
+            def finish():
+                self._wifi_connecting_ssid = None
+                if ok:
+                    self._wifi_password_drafts.pop(ssid, None)
+                    self._wifi_password_visible.pop(ssid, None)
+                    self._wifi_pending_adv.pop(ssid, None)
+                    self._wifi_expanded_ssid = None
+                    self._wifi_inline_error = ""
+                    self.refresh_wifi_page(rescan=False)
+                    self.async_refresh_state()
+                else:
+                    self._wifi_expanded_ssid = ssid
+                    self._wifi_inline_error = err or "Failed to connect."
+                    self._render_wifi_view()
+                return False
+            GLib.idle_add(finish)
+        threading.Thread(target=task, daemon=True).start()
+
+    # ---------------------------------------------------------
+    # 2b. Wi-Fi Advanced Configuration Subpage
+    # ---------------------------------------------------------
     def on_wifi_portal_login_clicked(self):
         self.hide_panel()
         subprocess.Popen(
@@ -5927,65 +6428,35 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         def task():
             forget_wifi_network(ssid)
             time.sleep(0.4)
-            GLib.idle_add(lambda: self.refresh_wifi_page(rescan=False))
-            GLib.idle_add(self.async_refresh_state)
+            def finish():
+                if self._wifi_expanded_ssid == ssid:
+                    self._wifi_expanded_ssid = None
+                self._wifi_status_expanded = False
+                self.refresh_wifi_page(rescan=False)
+                self.async_refresh_state()
+                return False
+            GLib.idle_add(finish)
         threading.Thread(target=task, daemon=True).start()
 
     def on_wifi_connect_saved(self, ssid):
+        self._wifi_connecting_ssid = ssid
+        self._wifi_inline_error = ""
+        self._render_wifi_view()
         def task():
-            connect_saved_wifi(ssid)
-            time.sleep(1.0)
-            GLib.idle_add(lambda: self.refresh_wifi_page(rescan=False))
-            GLib.idle_add(self.async_refresh_state)
-        threading.Thread(target=task, daemon=True).start()
-
-    def prompt_connect_wifi(self, ssid, security):
-        if "WPA" in security or "WEP" in security:
-            dialog = Gtk.Window(transient_for=self, modal=True, title=f"Connect to {ssid}")
-            dialog.set_default_size(300, 160)
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            box.set_margin_top(16)
-            box.set_margin_bottom(16)
-            box.set_margin_start(16)
-            box.set_margin_end(16)
-            dialog.set_child(box)
-
-            lbl = Gtk.Label(label=f"Enter Password for '{ssid}':", xalign=0)
-            entry = Gtk.PasswordEntry()
-            box.append(lbl)
-            box.append(entry)
-
-            btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            btn_box.set_halign(Gtk.Align.END)
-            btn_cancel = Gtk.Button(label="Cancel")
-            btn_cancel.connect("clicked", lambda b: dialog.close())
-            btn_ok = Gtk.Button(label="Connect")
-            btn_ok.set_css_classes(["suggested-action"])
-            btn_ok.connect("clicked", lambda b: self._connect_wifi_pass(ssid, entry.get_text(), dialog))
-            btn_box.append(btn_cancel)
-            btn_box.append(btn_ok)
-            box.append(btn_box)
-            dialog.present()
-        else:
-            self._connect_wifi_pass(ssid, "", None)
-
-    def _connect_wifi_pass(self, ssid, password, dialog):
-        if dialog:
-            dialog.close()
-        def task():
-            if password:
-                run_cmd(["nmcli", "dev", "wifi", "connect", ssid, "password", password])
-            else:
-                run_cmd(["nmcli", "dev", "wifi", "connect", ssid])
-            time.sleep(1.0)
-            GLib.idle_add(lambda: self.refresh_wifi_page(rescan=False))
-            GLib.idle_add(self.async_refresh_state)
-        threading.Thread(target=task, daemon=True).start()
-
-    def apply_dns(self, dns_val, label):
-        def task():
-            set_wifi_dns(dns_val)
-            GLib.idle_add(lambda: self.refresh_wifi_page(rescan=False))
+            ok, err = connect_saved_wifi(ssid)
+            time.sleep(0.6)
+            def finish():
+                self._wifi_connecting_ssid = None
+                if ok:
+                    self._wifi_expanded_ssid = None
+                    self._wifi_inline_error = ""
+                    self.refresh_wifi_page(rescan=False)
+                    self.async_refresh_state()
+                else:
+                    self._wifi_inline_error = err or "Failed to connect."
+                    self._render_wifi_view()
+                return False
+            GLib.idle_add(finish)
         threading.Thread(target=task, daemon=True).start()
 
     def on_switch_wifi_set(self, switch, state):
