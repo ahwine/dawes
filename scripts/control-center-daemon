@@ -3533,6 +3533,12 @@ def build_wifi_ui_svg(kind: str, col: str) -> str:
             f'<path d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6-10-6-10-6z"/>'
             f'<circle cx="12" cy="12" r="2.8"/><path d="M4 4l16 16"/></svg>'
         )
+    if kind == "refresh":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" '
+            f'fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="miter" stroke-linecap="square">'
+            f'<path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.5"/><path d="M20 4v4.5h-4.5"/></svg>'
+        )
     return ""
 
 
@@ -3909,10 +3915,10 @@ stack, scrolledwindow, viewport {{
 
 /* Cards (for subpages) */
 .card-box {{
-    background-color: {c['hover']};
-    border: 1px solid {c['sel']};
+    background-color: #121212;
+    border: 1px solid #2a2a2a;
     border-radius: 0px;
-    padding: 10px 12px;
+    padding: 12px 14px;
 }}
 
 .slider-icon {{
@@ -4066,18 +4072,23 @@ stack, scrolledwindow, viewport {{
 }}
 
 scale {{
-    min-height: 24px;
+    min-height: 22px;
     padding: 0;
     margin: 0;
 }}
+scale:focus-visible {{
+    outline: 1px solid #f2f2f2;
+    outline-offset: 2px;
+}}
 
 scale trough {{
-    background-color: {c['sel']};
-    min-height: 6px;
+    background-color: #242424;
+    border: 1px solid #3a3a3a;
+    min-height: 8px;
     border-radius: 0px;
 }}
 scale highlight {{
-    background-color: {c['accent']};
+    background-color: #f2f2f2;
     border-radius: 0px;
 }}
 scale slider {{
@@ -4280,21 +4291,22 @@ button:disabled {{
     font-weight: 700;
 }}
 
-/* Scroller & List Rows */
-scrollbar {{
-    background-color: transparent;
-    padding: 0px;
-}}
-scrollbar.vertical {{
-    min-width: 4px;
-}}
+/* Scrollbars hidden globally (scroll still works via wheel/touchpad/keyboard) */
+scrollbar,
+scrollbar.vertical,
+scrollbar.horizontal,
+scrollbar trough,
+scrollbar range,
 scrollbar slider {{
-    min-width: 4px;
-    background-color: #242424;
-    border-radius: 0px;
-}}
-scrollbar slider:hover {{
-    background-color: #666677;
+    min-width: 0px;
+    min-height: 0px;
+    padding: 0px;
+    margin: 0px;
+    border: none;
+    background: transparent;
+    background-color: transparent;
+    box-shadow: none;
+    opacity: 0;
 }}
 
 .scroller-box {{
@@ -4478,6 +4490,7 @@ scrollbar slider:hover {{
 .pad-trig-seg.seg-active {{
     background-color: {c['accent']};
 }}
+
 /* ---- Redesigned Wi-Fi & Wi-Fi Advanced Views ---- */
 .wifi-back-btn {{
     background-color: transparent;
@@ -4931,6 +4944,174 @@ entry.wifi-entry placeholder {{
     padding: 18px 14px;
 }}
 
+/* ---- Unified Brutalist Subpage Tokens (matching Wi-Fi) ---- */
+.wifi-header-action {{
+    background-color: #141414;
+    color: #cfcfcf;
+    border: 1px solid #3a3a3a;
+    font-size: 10.5px;
+    font-weight: 600;
+    min-height: 28px;
+    padding: 0px 10px;
+    box-shadow: none;
+}}
+.wifi-header-action:hover {{
+    background-color: #222222;
+    border-color: #666666;
+    color: #f2f2f2;
+}}
+.wifi-header-action:focus-visible {{
+    border-color: #f2f2f2;
+    outline: 2px solid #f2f2f2;
+    outline-offset: -1px;
+}}
+.wifi-header-action:active,
+.wifi-header-action.is-active {{
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+    border-color: #f2f2f2;
+    font-weight: 700;
+}}
+
+.cc-status-banner {{
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+    border: 1px solid #f2f2f2;
+    padding: 11px 14px;
+}}
+.cc-status-banner-title {{
+    font-size: 12px;
+    font-weight: 700;
+    color: #0a0a0a;
+}}
+.cc-status-banner-sub {{
+    font-size: 10px;
+    color: #4a4a4a;
+}}
+
+.cc-status-banner-off {{
+    background-color: #121212;
+    color: #f2f2f2;
+    border: 1px solid #2a2a2a;
+    padding: 11px 14px;
+}}
+.cc-status-banner-off .cc-status-banner-title {{
+    color: #f2f2f2;
+}}
+.cc-status-banner-off .cc-status-banner-sub {{
+    color: #9a9a9a;
+}}
+
+.cc-card-pad {{
+    padding: 12px 14px;
+}}
+
+.cc-row-pad {{
+    padding: 10px 14px;
+}}
+
+.cc-mode-btn {{
+    background-color: #121212;
+    color: #cfcfcf;
+    border: 1px solid #3a3a3a;
+    font-size: 11px;
+    font-weight: 600;
+    min-height: 34px;
+    padding: 6px 10px;
+    box-shadow: none;
+}}
+.cc-mode-btn:hover {{
+    background-color: #202020;
+    border-color: #777777;
+    color: #f2f2f2;
+}}
+.cc-mode-btn:focus-visible {{
+    outline: 2px solid #f2f2f2;
+    outline-offset: -1px;
+}}
+.cc-mode-btn.is-active {{
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+    border: 1px solid #f2f2f2;
+    font-weight: 700;
+}}
+.cc-mode-btn.is-active:hover {{
+    background-color: #ffffff;
+}}
+.cc-mode-btn.is-active:focus-visible {{
+    outline: 2px solid #0a0a0a;
+    outline-offset: -3px;
+}}
+
+.cc-tag-active {{
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+    border: 1px solid #f2f2f2;
+    padding: 3px 8px;
+}}
+
+.cc-use-btn {{
+    background-color: #141414;
+    color: #cfcfcf;
+    border: 1px solid #3a3a3a;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.6px;
+    min-height: 24px;
+    padding: 2px 12px;
+    box-shadow: none;
+}}
+.cc-use-btn:hover {{
+    background-color: #222222;
+    border-color: #666666;
+    color: #f2f2f2;
+}}
+.cc-use-btn:focus-visible {{
+    border-color: #f2f2f2;
+    outline: 2px solid #f2f2f2;
+    outline-offset: -1px;
+}}
+.cc-use-btn:active {{
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+}}
+
+.cc-btn-danger-compact {{
+    background-color: #1a1012;
+    color: #fca5a5;
+    border: 1px solid #7f1d1d;
+    font-size: 10.5px;
+    font-weight: 600;
+    min-height: 30px;
+    padding: 4px 8px;
+    box-shadow: none;
+}}
+.cc-btn-danger-compact:hover {{
+    background-color: #dc2626;
+    border-color: #ef4444;
+    color: #ffffff;
+}}
+.cc-btn-danger-compact:focus-visible {{
+    border-color: #f2f2f2;
+    outline: 2px solid #f2f2f2;
+    outline-offset: -1px;
+}}
+
+.cc-tel-cell {{
+    padding: 7px 12px;
+}}
+.cc-tel-cell-right {{
+    border-left: 1px solid #242424;
+}}
+.cc-tel-row {{
+    border-bottom: 1px solid #242424;
+}}
+.cc-tel-row.wifi-row-last {{
+    border-bottom: none;
+}}
 """.encode('utf-8')
 
 
@@ -5761,7 +5942,8 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
         # Scrollable main area (connected card + status + available list + hidden drawer)
         self.wifi_scroll = Gtk.ScrolledWindow()
-        self.wifi_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.wifi_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        self.wifi_scroll.set_overlay_scrolling(True)
         self.wifi_scroll.set_vexpand(True)
         self.wifi_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.wifi_scroll.set_child(self.wifi_body)
@@ -6487,7 +6669,8 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
         # Scrollable settings form
         scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        scroll.set_overlay_scrolling(True)
         scroll.set_vexpand(True)
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         scroll.set_child(body)
@@ -6966,7 +7149,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         page.append(tabs_box)
 
         self.bt_body_scroll = Gtk.ScrolledWindow()
-        self.bt_body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.bt_body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         self.bt_body_scroll.set_vexpand(True)
         body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         body_box.set_margin_end(4)
@@ -8343,7 +8526,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         page.append(hdr)
 
         body_scroll = Gtk.ScrolledWindow()
-        body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         body_scroll.set_vexpand(True)
         body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         body_box.set_margin_end(6)
@@ -8830,7 +9013,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         page.append(tabs_box)
 
         body_scroll = Gtk.ScrolledWindow()
-        body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         body_scroll.set_vexpand(True)
         self.audio_devices_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.audio_devices_box.set_margin_end(4)
@@ -9164,7 +9347,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         page.append(hdr)
 
         body_scroll = Gtk.ScrolledWindow()
-        body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        body_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         body_scroll.set_vexpand(True)
         body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         body_box.set_margin_end(4)
@@ -9436,10 +9619,6 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._update_display_ui, info)
 
         threading.Thread(target=task, daemon=True).start()
-
-    def _clear_box(self, box):
-        while child := box.get_first_child():
-            box.remove(child)
 
     def _update_display_ui(self, info: dict):
         self._disp_info = info
