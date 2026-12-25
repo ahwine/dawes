@@ -1,109 +1,101 @@
-# HyprLua Brutalist Dotfiles
+<p align="center">
+  <img src="assets/branding/banner.svg" width="100%" alt="HyprLua Dotfiles monochrome brutalist banner">
+</p>
 
-A modular, universal **Hyprland (HyprLua)** desktop environment and terminal suite built around a high-contrast monochrome brutalist aesthetic, GTK4 layer-shell overlays, dynamic accent theming via Matugen, and native C helper utilities.
+<h1 align="center">HyprLua Dotfiles</h1>
 
-Designed to work cleanly on any Linux machine (Intel, AMD, NVIDIA, desktop, or laptop), with hardware-specific modules such as **Linuwu-Sense / DAMX** (Acer Nitro/Predator) and **standalone power tuning (`hypr-powerd`)** cleanly isolated under `optional/`.
+<p align="center">
+  <strong>A monochrome brutalist Hyprland desktop shell and CLI suite for Linux.</strong><br>
+  Modular HyprLua configuration, custom GTK4 layer-shell daemons, native C helpers, and opt-in hardware modules.
+</p>
+
+<p align="center">
+  <a href="https://github.com/ahwine/dotfiles/commits/main"><img src="https://img.shields.io/github/last-commit/ahwine/dotfiles/main?style=flat-square&labelColor=121212&color=2a2a2a" alt="Last commit"></a>
+  <a href="https://github.com/ahwine/dotfiles/stargazers"><img src="https://img.shields.io/github/stars/ahwine/dotfiles?style=flat-square&labelColor=121212&color=2a2a2a" alt="GitHub stars"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/ahwine/dotfiles?style=flat-square&labelColor=121212&color=2a2a2a" alt="License"></a>
+  <img src="https://img.shields.io/badge/Hyprland-HyprLua-f2f2f2?style=flat-square&labelColor=121212" alt="Hyprland HyprLua">
+  <img src="https://img.shields.io/badge/Shell-GTK4%20Layer--Shell-f2f2f2?style=flat-square&labelColor=121212" alt="GTK4 Layer-Shell">
+</p>
+
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#preview">Preview</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#stack">Stack</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#keybindings">Keybindings</a> ·
+  <a href="#optional-modules">Optional</a> ·
+  <a href="#project-structure">Structure</a>
+</p>
 
 ---
+
+## Overview
+
+This repository holds a complete Hyprland desktop setup built around a flat monochrome interface: zero border radius, `1px` structural borders, high-contrast black and off-white surfaces, and JetBrainsMono typography.
+
+Everything deployed by default is hardware-agnostic and works on Intel, AMD, or NVIDIA machines. Laptop-specific and vendor-specific integrations (Acer Linuwu-Sense / DAMX, `hypr-powerd`, per-GPU HyprLua overrides, Twin USB gamepad bridge, and upstream patches) live under `optional/` so you only install what your hardware needs.
 
 ## Preview
 
-### Desktop, System Tray & Recording Indicator
-![Desktop Overview](assets/screenshots/desktop.png)
+<p align="center">
+  <img src="assets/screenshots/desktop.png" width="100%" alt="HyprLua desktop with Waybar, collapsible system tray, and recording indicator">
+</p>
 
-### Brutalist Notification Popups (`notif-popup-daemon`: Hover `X`, `Show in Files`, Mention Variant)
-![Notification Popups](assets/screenshots/notification-popups.png)
+<p align="center">
+  <img src="assets/screenshots/control-center-subpages.png" width="100%" alt="Unified Control Center subpages: Night Light, Caffeine, Power Mode, and Display">
+</p>
 
-### Control Center (`SUPER + A`) & Media Player (`SUPER + SHIFT + M`)
-| Control Center | Media Player |
-| --- | --- |
-| ![Control Center](assets/screenshots/control-center.png) | ![Media Player](assets/screenshots/media-player.png) |
+<p align="center">
+  <img src="assets/screenshots/control-center.png" width="32%" alt="Control Center main view">
+  <img src="assets/screenshots/zunder-launcher.png" width="32%" alt="Zunder application launcher">
+  <img src="assets/screenshots/media-player.png" width="32%" alt="MPRIS media player panel">
+</p>
 
-### Zunder Launcher (`SUPER`) & Power Menu (`SUPER + X`)
-| Zunder Launcher (Thin Blinking Caret) | Power Menu |
-| --- | --- |
-| ![Zunder Launcher](assets/screenshots/zunder-launcher.png) | ![Power Menu](assets/screenshots/power-menu.png) |
-
----
+<p align="center">
+  <img src="assets/screenshots/notification-popups.png" width="49%" alt="Brutalist notification popups with hover close and Show in Files">
+  <img src="assets/screenshots/power-menu.png" width="49%" alt="Brutalist GTK4 power menu">
+</p>
 
 ## Features
 
-### Hyprland & Window Management (`config/hypr/`)
-- **Modular HyprLua architecture**: split cleanly across `monitors.lua`, `env.lua`, `core.lua`, `binds.lua`, `rules.lua`, `autostart.lua`, and `theme_colors.lua`, plus automatic loading of an optional per-machine `~/.config/hypr/modules/local.lua`.
-- **Universal defaults**: monitor auto-detection (`preferred, auto, auto`) and GPU-agnostic Wayland environment variables.
-- **Custom Nightlight shader**: real-time GLSL screen shader (`shaders/nightlight.frag`) controlled from the Control Center.
-- **Session security & power**: Hyprlock, Hypridle, idle-guard, and keyboard-layout-safe lock scripts.
+- Modular HyprLua configuration split across `monitors.lua`, `env.lua`, `core.lua`, `binds.lua`, `rules.lua`, `autostart.lua`, and `theme_colors.lua`, with automatic loading of `~/.config/hypr/modules/local.lua` for machine-specific tweaks.
+- Unified GTK4 Control Center (`SUPER + A`) with hidden scrollbars, inline Wi-Fi password and hidden-network drawers, an Advanced Wi-Fi page (DHCP/manual IPv4, Cloudflare/Google/Quad9/AdGuard DNS presets, metered flag, MAC randomization), Bluetooth and live gamepad tester, Night Light Kelvin shader, Caffeine timer, Location toggle, Power Mode telemetry, Sound mixer, and Display controls.
+- Native `org.freedesktop.Notifications` DBus server (`notif-popup-daemon`) and history panel (`SUPER + N`) with `12px` card spacing, inverted mention cards, hover-pause with header close button, `Show in Files` actions for saved captures, click-to-content `ActionInvoked` dispatch, and `agent-turn-notify` support for Codex, Antigravity, and OpenCode.
+- Collapsible GTK4 Layer-Shell system tray (`SUPER + B`) positioned next to the CPU meter, per-app activity dots, right-click `Open | Exit` strip, and a synchronized notification bell indicator.
+- Instant C Unix-socket triggers (`src/modals/`) keeping panel toggles responsive without Python cold-start latency, coordinated by `hypr-modal-mgr` so only one overlay stays open at a time.
+- Universal recording alerts and a blinking `REC MM:SS` top-bar indicator covering OBS Studio, Kooha, `wf-recorder`, `wl-screenrec`, `gpu-screen-recorder`, and `ffmpeg`.
+- Custom `LD_PRELOAD` enhancements for Thunar (`src/thunar-diskbar/`, adding a disk-usage bar and direct clipboard image paste) and Zunder (`src/zunder-block-cursor/`, rendering a thin blinking vertical caret).
+- Complete CLI and terminal suite including Kitty, modular Zsh, Neovim (`lazy.nvim`), Tmux, Yazi, Btop, Cava with custom shaders, Fastfetch, Bat, Fzf, and Zathura.
 
-### Custom GTK4 Desktop Shell (`scripts/` + `src/modals/`)
-- **Single-active modal manager (`hypr-modal-mgr`)**: ensures at most one overlay is visible at any time (`SUPER + N` followed by `SUPER + A` closes the previous panel automatically). Instant C Unix-socket IPC triggers eliminate Python startup lag.
-- **Control Center (`SUPER + A`)**: Wi-Fi, Bluetooth, Airplane Mode, Night Light color temperature, Caffeine, Location, Power Mode, block-style Brightness & Volume sliders, and live CPU/RAM meters.
-- **Brutalist Notification Server & Popups (`notif-popup-daemon`)**: full native `org.freedesktop.Notifications` DBus server (with `org.dunstproject.cmd0` compatibility for `dunstctl`) rendering `400px` cards with `12px` vertical gaps, inverted Mention cards, and `Show in Files` buttons for saved screenshots and recordings. Features smooth slide/fade enter & exit animations, pointer hover highlight with an animated header `X` close button, strict hover-pause, and live `ActionInvoked` dispatch so clicking a popup or history card jumps straight into the exact app workspace, window, and content (Discord channel/DM, Telegram chat, browser tab).
-- **Notification Center (`SUPER + N`) & Agent Turn Notifier**: unified notification history panel aligned cleanly with the Control Center (`404x524`, stable sizing with DND active), supporting both keyboard and pointer navigation (`Open` / `Delete` / `DND` / `Clear All`), persistent open state until explicitly dismissed or superseded, plus `agent-turn-notify` for cross-workspace Codex / Antigravity / OpenCode alerts with matching ASCII brand marks, automatic short task titles, and response summaries.
-- **Collapsible System Tray & Animated Notification Bell (`SUPER + B`)**: GTK4 Layer-Shell `StatusNotifierWatcher` tray drawer positioned flush left of CPU with per-app status badges (red dot for Discord/Telegram unread notifications, blinking red dot for OBS/Kooha recording, white dot for Spotify/VLC playback), right-click `Open | Exit` action strip, and a synchronized top-bar notification bell whose unread counter retracts smoothly into the bell on clear.
-- **Clock & Weather Popover**: interactive monthly calendar and Open-Meteo weather popover triggered from Waybar.
-- **Media Player Panel & Universal Screen Recording Notifications**: MPRIS controller with album art, progress bar, playback controls, a live blinking `REC MM:SS` top-bar indicator, and universal screen-recording detection (OBS Studio, Kooha, `wf-recorder`, `wl-screenrec`, `gpu-screen-recorder`, `ffmpeg`, and any app writing a video recording) that emits `Recording Started` and `Recording Saved` (with `Show in Files`) notifications automatically.
-- **System & Display OSDs**: live on-screen indicators for Volume, Microphone Mute, Brightness, Caps Lock, Num Lock, Touchpad, and Multi-Monitor display switching (`SUPER + P`).
-- **Power Menu, Emoji Picker & Polkit Agent**: unified brutalist GTK4 dialogs matching the desktop theme.
-- **Capture & Device Utilities**: `snipping-tool`, `grim-screenshot`, `screen-recorder`, `battery-monitor`, `device-monitor`, `bt-agent-daemon`, and `wifi-portal-login`.
+## Stack
 
-### Status Bar, Launcher & File Manager Enhancements
-- **Waybar (`config/waybar/`)**: sharp monochrome top bar with custom Python modules for Media, Wi-Fi, Bluetooth, Airplane Mode, Caffeine, Notification Bell spacer, and Battery (power icon intentionally omitted in favor of `SUPER + X`).
-- **Zunder Launcher (`config/zunder/` + `src/zunder-block-cursor/`)**: monochrome launcher theme paired with a custom `LD_PRELOAD` GTK4/Pango hook that renders a thin translucent vertical caret with idle blinking. Includes an optional clipboard-search optimization patch (`optional/zunder-patches/`).
-- **Thunar Enhanced (`config/Thunar/` + `src/thunar-diskbar/`)**: custom GTK3 `LD_PRELOAD` hook adding a disk-usage status bar, direct clipboard image pasting, and sequential dialog ordering so file-conflict prompts (`Confirm to replace files`) appear cleanly before the progress window.
+| Layer | Component | Notes |
+| :--- | :--- | :--- |
+| Compositor | Hyprland (HyprLua) | Modular Lua configs + custom `nightlight.frag` shader |
+| Status bar | Waybar | Monochrome top bar + custom status scripts |
+| App launcher | Zunder | Monochrome theme, clipboard history, custom caret hook |
+| Desktop overlays | Python + GTK4 + Libadwaita | Control Center, Notification Center/Popups, Tray, Media, Clock, OSDs, Power Menu |
+| Instant triggers | C (`src/modals/`) | Native Unix-socket IPC wrappers for zero-lag keybind toggles |
+| Terminal & shell | Kitty + Zsh | Firefox URL opener, Powerlevel10k / Starship, modular `~/.config/zsh/` |
+| Editor & files | Neovim + Yazi + Thunar | `lazy.nvim` config, Thunar diskbar & clipboard paste hook |
+| Theme sync | Matugen + GTK3/4 + Qt QSS | Dynamic color templates + bundled `zunder-monochrome` icon theme |
 
-### Full Terminal, Editor & CLI Suite
-- **Terminal & Shell**: `kitty` (Firefox default URL opener + monochrome theme), `zsh` (modular `~/.config/zsh/` + Powerlevel10k / Starship fallback), `tmux`, `fzf`, `bat`, `eza`.
-- **Monitoring & Media**: `btop`, `cava` (with custom shaders), `fastfetch`, `yazi`, `zathura`, `flameshot`.
-- **Editor**: `nvim` (`lazy.nvim` setup, `init.lua`, `lua/`, `after/`, `plugin/`).
-- **Unified Theming**: `matugen` templates, `gtk-3.0`, `gtk-4.0`, `qt-brutalist`, `waypaper`, `zunder-monochrome` icon theme, and `apply-sddm-theme`.
+## Installation
 
----
+Targeted at Arch Linux and Arch-based distributions (such as CachyOS). On other distributions, install the matching Wayland, Hyprland, GTK4 (`gtk4-layer-shell`), Python GObject, and `gcc`/`make` packages first.
 
-## Repository Structure
-
-```text
-dotfiles/
-├── install.sh                    # Universal interactive installer with automatic backup
-├── packages/
-│   ├── arch-official.txt         # Official Arch / CachyOS pacman packages
-│   └── arch-aur.txt              # AUR / third-party packages
-├── assets/
-│   ├── icons/zunder-monochrome/  # Bundled monochrome icon theme
-│   ├── screenshots/              # Preview screenshots
-│   └── wallpapers/default.jpeg   # Default desktop & lockscreen wallpaper
-├── config/                       # Deployed to ~/.config/
-├── home/                         # Deployed to ~/ (.zshrc, .p10k.zsh, .Xresources)
-├── scripts/                      # Deployed to ~/.local/bin/
-├── src/
-│   ├── modals/                   # Instant C IPC trigger binaries + Makefile
-│   ├── thunar-diskbar/           # Thunar GTK3 LD_PRELOAD enhancement + Makefile
-│   └── zunder-block-cursor/      # Zunder GTK4/Pango caret LD_PRELOAD hook + Makefile
-└── optional/
-    ├── linuwu-sense/             # Acer Nitro / Predator Linuwu-Sense + DAMX (opt-in)
-    ├── hypr-powerd/              # Standalone Intel + NVIDIA Optimus power/UV daemon (opt-in)
-    ├── gpu-profiles/             # Per-GPU HyprLua env snippets for modules/local.lua
-    ├── gamepad-bridge/           # Twin USB -> virtual Xbox 360 gamepad bridge (opt-in)
-    ├── zunder-patches/           # Zunder v0.6.0 clipboard search optimization patch
-    └── flameshot-patches/        # Flameshot v15.0.0 copy-after-save patch + build script
-```
-
----
-
-## Step-by-Step Installation (Arch / CachyOS)
-
-### 1. Install Required Packages
+### 1. Install packages
 
 ```bash
-# Official packages
+# Official Arch repositories
 sudo pacman -S --needed $(grep -vE '^\s*(#|$)' packages/arch-official.txt)
 
-# AUR packages (using paru or yay)
+# AUR packages (paru or yay)
 paru -S --needed $(grep -vE '^\s*(#|$)' packages/arch-aur.txt)
 ```
 
-> If you are on another Linux distribution, install the equivalent Wayland, GTK4 (`gtk4-layer-shell`), Hyprland/HyprLua, Python GObject, and `gcc`/`make` packages from your package manager before running `install.sh`.
-
-### 2. Clone & Run the Installer
+### 2. Clone and run the installer
 
 ```bash
 git clone https://github.com/ahwine/dotfiles.git ~/dotfiles
@@ -112,64 +104,86 @@ chmod +x install.sh
 ./install.sh
 ```
 
-What `install.sh` does automatically:
-1. Backs up any existing configs in `~/.config/` and `~/` to `~/.dotfiles-backup-YYYYMMDD-HHMMSS/`.
-2. Copies all universal configs, scripts, wallpaper, and the `zunder-monochrome` icon theme.
-3. Expands `__HOME__` path templates to your actual `$HOME` and compiles the cursor `dconf` profile.
-4. Compiles and installs all native C modal triggers (`src/modals/`), `libthunar-diskbar.so`, and `libzunder-block-cursor.so`.
-5. Prompts (optionally) for a GPU profile (`~/.config/hypr/modules/local.lua`) and optional hardware modules.
-6. Reloads and enables the systemd user services for the desktop shell daemons.
+Running `install.sh` performs these steps automatically:
 
-### 3. Log Into Hyprland
+1. Moves existing files in `~/.config/` and `~/` into `~/.dotfiles-backup-YYYYMMDD-HHMMSS/`.
+2. Copies all universal configs, scripts, default wallpaper, and the `zunder-monochrome` icon theme.
+3. Replaces `__HOME__` template paths with your actual `$HOME` and compiles the cursor `dconf` database.
+4. Builds and installs the C IPC triggers (`src/modals/`), `libthunar-diskbar.so`, and `libzunder-block-cursor.so`.
+5. Prompts optionally for a GPU profile (`~/.config/hypr/modules/local.lua`) and hardware-specific modules.
+6. Reloads systemd user units and enables the desktop shell daemons.
 
-Log out of your current session and sign in to **Hyprland** (or run `hyprctl reload` if already inside Hyprland).
+Set `NON_INTERACTIVE=1 ./install.sh` to skip interactive prompts and deploy universal defaults only.
 
----
+### 3. Start Hyprland
+
+Log out and select Hyprland at your display manager, or run `hyprctl reload` if you are already inside a Hyprland session.
 
 ## Keybindings
 
 | Shortcut | Action |
-| --- | --- |
-| `SUPER` (tap) | Toggle Zunder launcher / close active modal |
+| :--- | :--- |
+| `SUPER` (tap) | Toggle Zunder launcher or close the active overlay |
 | `SUPER + Q` | Open Kitty terminal |
 | `SUPER + E` | Open Thunar file manager |
 | `SUPER + Z` | Open Firefox |
 | `SUPER + A` | Toggle Control Center |
 | `SUPER + N` | Toggle Notification Center |
-| `SUPER + B` | Toggle System Tray |
+| `SUPER + B` | Toggle System Tray drawer |
 | `SUPER + X` | Toggle Power Menu |
-| `SUPER + V` | Open Clipboard History (Zunder) |
+| `SUPER + V` | Open Clipboard History |
 | `SUPER + .` | Toggle Emoji Picker |
 | `SUPER + W` | Toggle Waypaper wallpaper picker |
 | `SUPER + SHIFT + M` | Toggle Media Player panel |
-| `SUPER + P` | Display Switcher OSD |
-| `SUPER + SHIFT + S` / `Print` | Snipping Tool |
-| `SUPER + SHIFT + R` | Open OBS Studio |
-| `SUPER + L` | Lock screen (Hyprlock) |
+| `SUPER + P` | Open Display Switcher OSD |
+| `SUPER + SHIFT + S` / `Print` | Launch Snipping Tool |
+| `SUPER + SHIFT + R` | Launch OBS Studio |
+| `SUPER + L` | Lock screen with Hyprlock |
 | `SUPER + C` | Close active window |
-| `SUPER + Space` | Toggle floating window |
+| `SUPER + Space` | Toggle floating mode |
 | `SUPER + F` | Toggle fullscreen |
 | `SUPER + ALT + P` | Toggle pseudo-tiling |
+| `SUPER + R` | Enter window resize mode (`H/J/K/L` or arrows) |
 | `SUPER + 1..5` | Switch workspace |
-| `SUPER + SHIFT + 1..5` | Move window to workspace and follow |
-| `SUPER + R` | Enter window resize submap (`H/J/K/L` or arrows) |
+| `SUPER + SHIFT + 1..5` | Move active window to workspace |
 
----
+## Optional modules
 
-## Optional Modules
+All machine-specific configs and upstream source patches stay isolated under `optional/`:
 
-Every hardware-specific component is kept completely out of the default universal setup:
+| Module | Purpose |
+| :--- | :--- |
+| [Linuwu-Sense + DAMX](optional/linuwu-sense/README.md) | Kernel module auto-rebuild, systemd units, and NitroSense key handling for Acer Nitro/Predator laptops |
+| [hypr-powerd](optional/hypr-powerd/README.md) | Root power daemon for `auto`/`powersave`/`balanced`/`performance` profiles and NVIDIA RTX clock-cap/V-F presets |
+| [GPU Profiles](optional/gpu-profiles/README.md) | Ready-to-copy `local.lua` templates for Intel+NVIDIA hybrid, NVIDIA-only, AMD, and Intel systems |
+| [Gamepad Bridge](optional/gamepad-bridge/README.md) | Virtual Xbox 360 bridge for generic Twin USB (`0810:*`) controllers |
+| [Zunder v0.6.0 Patch](optional/zunder-patches/README.md) | Pinned clipboard history, clipboard search caching, tiered app ranking, and update-check removal |
+| [Flameshot v15.0.0 Patch](optional/flameshot-patches/README.md) | Adds `copyAfterSave` so `Ctrl+S` saves and silently copies to clipboard via `wl-copy` |
+| [OpenCode Notify](optional/opencode-notify/README.md) | Local OpenCode plugin forwarding turn completions to `agent-turn-notify` with click-to-focus |
 
-- **[Linuwu-Sense + DAMX](optional/linuwu-sense/README.md)**: Systemd services, auto-rebuild script for GCC/Clang kernels, and NitroSense key detection for **Acer Nitro / Predator** laptops.
-- **[Standalone Power Daemon (`hypr-powerd`)](optional/hypr-powerd/README.md)**: Optional root daemon providing `auto`, `powersave`, `balanced`, and `performance` CPU/iGPU profiles plus NVIDIA RTX clock-capping and V/F curve undervolting (`cap1800`, `uv75`, `uv100`, `uv125`). Without this module, the Control Center gracefully runs in standard mode and you can use `power-profiles-daemon` instead.
-- **[GPU Profiles](optional/gpu-profiles/README.md)**: Ready-made `local.lua` templates for Intel+NVIDIA hybrid, NVIDIA-only, AMD, and Intel GPUs.
-- **[Gamepad Bridge](optional/gamepad-bridge/README.md)**: Virtual Xbox 360 bridge for generic Twin USB (`0810:*`) controllers.
-- **[Zunder v0.6.0 Patch](optional/zunder-patches/README.md)**: Clipboard search caching, pinned clipboard history, tiered app search ranking, and update-check removal patch for Zunder `v0.6.0`.
-- **[Flameshot v15.0.0 Patch](optional/flameshot-patches/README.md)**: `copyAfterSave` patch so Ctrl+S saves the screenshot and also copies it to the clipboard (silently via `wl-copy`, no extra copy notification), while Ctrl+C stays copy-only.
-- **[OpenCode Notification Plugin](optional/opencode-notify/README.md)**: Local OpenCode (`v2.6+`) plugin forwarding turn completions to `agent-turn-notify` with the OpenCode ASCII logo, concise title, reply preview, and click-to-focus support.
+## Project structure
 
----
+```text
+dotfiles/
+├── install.sh                    # Interactive universal installer with automatic backups
+├── packages/
+│   ├── arch-official.txt         # Official Arch / CachyOS pacman package list
+│   └── arch-aur.txt              # AUR package list
+├── assets/
+│   ├── branding/                 # Monochrome brutalist banner SVG
+│   ├── icons/zunder-monochrome/  # Bundled monochrome icon theme
+│   ├── screenshots/              # Desktop and panel preview images
+│   └── wallpapers/               # Default desktop and lockscreen wallpaper
+├── config/                       # User configs deployed to ~/.config/
+├── home/                         # Home dotfiles (.zshrc, .p10k.zsh, .Xresources)
+├── scripts/                      # GTK4 shell daemons and utilities deployed to ~/.local/bin/
+├── src/
+│   ├── modals/                   # Native C Unix-socket IPC triggers
+│   ├── thunar-diskbar/           # Thunar GTK3 LD_PRELOAD enhancement
+│   └── zunder-block-cursor/      # Zunder GTK4/Pango caret LD_PRELOAD hook
+└── optional/                     # Opt-in hardware modules and upstream patches
+```
 
 ## License
 
-Released under the [MIT License](LICENSE).
+This repository is licensed under the [MIT License](./LICENSE).
