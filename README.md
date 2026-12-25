@@ -1,20 +1,20 @@
 <p align="center">
-  <img src="assets/branding/banner.svg" width="100%" alt="HyprLua Dotfiles monochrome brutalist banner">
+  <img src="assets/branding/dawes-snake.gif" width="100%" alt="Dawes ASCII dot snake banner">
 </p>
 
-<h1 align="center">HyprLua Dotfiles</h1>
+<h1 align="center">Dawes</h1>
 
 <p align="center">
-  <strong>A monochrome brutalist Hyprland desktop shell and CLI suite for Linux.</strong><br>
+  <strong>My personal monochrome brutalist Hyprland desktop environment.</strong><br>
   Modular HyprLua configuration, custom GTK4 layer-shell daemons, native C helpers, and opt-in hardware modules.
 </p>
 
 <p align="center">
-  <a href="https://github.com/ahwine/dotfiles/commits/main"><img src="https://img.shields.io/github/last-commit/ahwine/dotfiles/main?style=flat-square&labelColor=121212&color=2a2a2a" alt="Last commit"></a>
-  <a href="https://github.com/ahwine/dotfiles/stargazers"><img src="https://img.shields.io/github/stars/ahwine/dotfiles?style=flat-square&labelColor=121212&color=2a2a2a" alt="GitHub stars"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/github/license/ahwine/dotfiles?style=flat-square&labelColor=121212&color=2a2a2a" alt="License"></a>
-  <img src="https://img.shields.io/badge/Hyprland-HyprLua-f2f2f2?style=flat-square&labelColor=121212" alt="Hyprland HyprLua">
-  <img src="https://img.shields.io/badge/Shell-GTK4%20Layer--Shell-f2f2f2?style=flat-square&labelColor=121212" alt="GTK4 Layer-Shell">
+  <a href="https://github.com/ahwine/dotfiles/commits/main"><img src="https://img.shields.io/github/last-commit/ahwine/dotfiles/main?style=flat-square" alt="Last commit"></a>
+  <a href="https://github.com/ahwine/dotfiles/stargazers"><img src="https://img.shields.io/github/stars/ahwine/dotfiles?style=flat-square" alt="GitHub stars"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/ahwine/dotfiles?style=flat-square" alt="License"></a>
+  <img src="https://img.shields.io/badge/Hyprland-HyprLua-00a8e8?style=flat-square" alt="Hyprland HyprLua">
+  <img src="https://img.shields.io/badge/Shell-GTK4%20Layer--Shell-4a86cf?style=flat-square" alt="GTK4 Layer-Shell">
 </p>
 
 <p align="center">
@@ -32,9 +32,9 @@
 
 ## Overview
 
-This repository holds a complete Hyprland desktop setup built around a flat monochrome interface: zero border radius, `1px` structural borders, high-contrast black and off-white surfaces, and JetBrainsMono typography.
+**Dawes** is my personal Hyprland dotfiles repository, built around a flat monochrome interface: zero border radius, `1px` structural borders, high-contrast black and off-white surfaces, and JetBrainsMono typography.
 
-Everything deployed by default is hardware-agnostic and works on Intel, AMD, or NVIDIA machines. Laptop-specific and vendor-specific integrations (Acer Linuwu-Sense / DAMX, `hypr-powerd`, per-GPU HyprLua overrides, Twin USB gamepad bridge, and upstream patches) live under `optional/` so you only install what your hardware needs.
+Although tailored to my daily workflow on Arch/CachyOS, everything deployed by default is kept hardware-agnostic so it runs cleanly on Intel, AMD, or NVIDIA machines. Laptop-specific and vendor-specific extras (Acer Linuwu-Sense / DAMX, `hypr-powerd`, per-GPU HyprLua overrides, Twin USB gamepad bridge, and upstream patches) live under `optional/` so they stay out of the way unless explicitly enabled.
 
 ## Preview
 
@@ -170,7 +170,7 @@ dotfiles/
 │   ├── arch-official.txt         # Official Arch / CachyOS pacman package list
 │   └── arch-aur.txt              # AUR package list
 ├── assets/
-│   ├── branding/                 # Monochrome brutalist banner SVG
+│   ├── branding/                 # Dawes ASCII-dot snake banner GIF & SVG
 │   ├── icons/zunder-monochrome/  # Bundled monochrome icon theme
 │   ├── screenshots/              # Desktop and panel preview images
 │   └── wallpapers/               # Default desktop and lockscreen wallpaper
