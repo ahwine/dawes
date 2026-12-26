@@ -1826,13 +1826,9 @@ box:focus, box:focus-visible, box:focus-within {
 
         active, app_id, display_name, pid, out_path = detect_active_recording()
         managed_by_panel = False
-        if active and pid and GSR_MANAGED_STATE_FILE.exists():
-            try:
-                gst = json.loads(GSR_MANAGED_STATE_FILE.read_text(encoding="utf-8"))
-                if int(gst.get("pid", 0)) == pid:
-                    managed_by_panel = True
-            except Exception:
-                pass
+        if active and app_id in ("gpu-screen-reco", "gpu-screen-recorder"):
+            if os.path.exists("/tmp/hypr-screen-recorder.sock") or GSR_MANAGED_STATE_FILE.exists():
+                managed_by_panel = True
         if active:
             if not managed_by_panel:
                 key = (app_id, pid)

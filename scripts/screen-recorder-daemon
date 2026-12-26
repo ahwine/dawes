@@ -43,7 +43,7 @@ DEFAULT_CONFIG = {
     "monitor": "",                # empty = focused / primary monitor
     "fps": 120,                   # 30 | 60 | 90 | 120
     "resolution": "native",       # native | 1080p | 900p | 720p
-    "codec": "hevc",              # hevc | h264 | auto
+    "codec": "h264",              # h264 | hevc | auto
     "container": "mp4",           # mp4 | mkv
     "quality": "very_high",       # medium | high | very_high | ultra
     "frame_mode": "cfr",          # cfr | vfr
@@ -1174,14 +1174,19 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
         if is_rec:
             self.lbl_status_tag.set_text("RECORDING")
             self.lbl_status_tag.set_css_classes(["sr-status-tag", "is-rec"])
+            self.lbl_status_tag.set_visible(True)
             self.btn_rec_action.set_label("Stop Recording")
             self.btn_rec_action.set_css_classes(["sr-cta-stop"])
             f_name = os.path.basename(active.get("file") or "")
             summ = active.get("summary") or self._profile_summary()
             self.lbl_summary.set_text(f"{summ} · {f_name}" if f_name else summ)
         else:
-            self.lbl_status_tag.set_text("READY" if has_gsr else "MISSING")
-            self.lbl_status_tag.set_css_classes(["sr-status-tag"])
+            if not has_gsr:
+                self.lbl_status_tag.set_text("MISSING")
+                self.lbl_status_tag.set_css_classes(["sr-status-tag"])
+                self.lbl_status_tag.set_visible(True)
+            else:
+                self.lbl_status_tag.set_visible(False)
             self.btn_rec_action.set_label("Start Recording")
             self.btn_rec_action.set_css_classes(["sr-cta-primary"])
             self.lbl_summary.set_text(self._profile_summary())
@@ -1289,13 +1294,9 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
             if res_val:
                 cmd.extend(["-s", res_val])
 
-            cmd.extend(["-f", str(int(cfg.get("fps", 120)))])
-            cmd.extend(["-fm", str(cfg.get("frame_mode", "cfr"))])
-            cmd.extend(["-k", str(cfg.get("codec", "hevc"))])
-            cmd.extend(["-q", str(cfg.get("quality", "very_high"))])
-            cmd.extend(["-encoder", "gpu", "-tune", "performance", "-keyint", "2"])
-            # Enable Intel fixed-function VDENC low-power pipeline on Intel VA-API GPUs
-            # to eliminate multi-second 120 FPS encoder stalls while staying universal on AMD/NVIDIA.
+            fps_val = int(cfg.get("fps", 120))
+            codec_val = str(cfg.get("codec", "h264"))
+            fm_val = str(cfg.get("frame_mode", "cfr"))
             try:
                 has_intel = any(
                     Path(vp).read_text(encoding="utf-8", errors="ignore").strip().lower() == "0x8086"
@@ -1303,6 +1304,15 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
                 )
             except OSError:
                 has_intel = False
+            # Intel UHD VA-API HEVC LP stalls under high-FPS CFR+audio; keep VFR for HEVC >=90 FPS
+            if has_intel and codec_val == "hevc" and fps_val >= 90 and fm_val == "cfr":
+                fm_val = "vfr"
+
+            cmd.extend(["-f", str(fps_val)])
+            cmd.extend(["-fm", fm_val])
+            cmd.extend(["-k", codec_val])
+            cmd.extend(["-q", str(cfg.get("quality", "very_high"))])
+            cmd.extend(["-encoder", "gpu", "-tune", "performance", "-keyint", "2"])
             if has_intel:
                 cmd.extend(["-low-power", "yes"])
             cmd.extend(["-cursor", "yes" if cfg.get("cursor", True) else "no"])
@@ -1358,19 +1368,7 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
                 send_rec_notification("recording.error", "Recording Failed", str(exc))
                 return
 
-            # Wait briefly to verify gpu-screen-recorder didn't fail immediately
-            time.sleep(0.35)
-            rc = proc.poll()
-            if rc is not None:
-                _restore_shader()
-                err_txt = ""
-                try:
-                    err_txt = (proc.stderr.read() or "").strip().splitlines()[-1]
-                except Exception:
-                    err_txt = f"Exited with code {rc}"
-                send_rec_notification("recording.error", "Recording Failed", err_txt[:140])
-                return
-
+            # Write state file IMMEDIATELY so media-player-daemon never emits a duplicate notification
             self._gsr_proc = proc
             self._active_file = out_file
             self._active_start_ts = time.monotonic()
@@ -1380,6 +1378,25 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
                 "summary": summary,
                 "started_at": time.time(),
             })
+
+            # Wait briefly to verify gpu-screen-recorder didn't fail immediately
+            time.sleep(0.35)
+            rc = proc.poll()
+            if rc is not None:
+                if STATE_FILE.exists():
+                    try:
+                        STATE_FILE.unlink()
+                    except OSError:
+                        pass
+                _restore_shader()
+                err_txt = ""
+                try:
+                    err_txt = (proc.stderr.read() or "").strip().splitlines()[-1]
+                except Exception:
+                    err_txt = f"Exited with code {rc}"
+                send_rec_notification("recording.error", "Recording Failed", err_txt[:140])
+                return
+
             send_rec_notification("recording.started", "Recording Started", summary)
 
             # Wait for process to finish in background so manual/external stop still notifies cleanly
@@ -1391,8 +1408,24 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
                     STATE_FILE.unlink()
                 except OSError:
                     pass
-            time.sleep(0.25)
-            h, rem = divmod(elapsed, 3600)
+            time.sleep(0.15)
+            # Read exact encoded duration from saved video file so notification matches the file
+            dur_sec = elapsed
+            if os.path.isfile(out_file) and os.path.getsize(out_file) > 0 and shutil.which("ffprobe"):
+                try:
+                    pr = subprocess.run(
+                        [
+                            "ffprobe", "-v", "error",
+                            "-show_entries", "format=duration",
+                            "-of", "csv=p=0", out_file,
+                        ],
+                        capture_output=True, text=True, timeout=1.5,
+                    )
+                    if pr.returncode == 0 and pr.stdout.strip():
+                        dur_sec = max(0, int(round(float(pr.stdout.strip()))))
+                except Exception:
+                    pass
+            h, rem = divmod(dur_sec, 3600)
             m, s = divmod(rem, 60)
             dur = f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
             if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
