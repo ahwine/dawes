@@ -106,75 +106,80 @@ static void install_css_once(void) {
         "  margin: 0px;"
         "  min-height: 30px;"
         "}"
-        /* Seamless borderless full-width clickable area + far-right [✎] pencil icon */
+        /* Seamless full-width clickable area + far-right [✎] pencil icon (matches Thunar) */
         "filechooser #hypr-fc-editbtn,"
         "dialog:not(.thunar-custom-modal) #hypr-fc-editbtn,"
         "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) #hypr-fc-editbtn {"
         "  background-color: transparent;"
         "  background-image: none;"
-        "  border: none;"
+        "  border: 1px solid transparent;"
         "  border-radius: 0px;"
         "  box-shadow: none;"
         "  color: #cfcfcf;"
-        "  padding: 0px 8px 0px 4px;"
-        "  margin: 0px;"
-        "  min-height: 26px;"
+        "  padding: 2px 8px;"
+        "  margin: 0px 2px;"
+        "  min-height: 24px;"
         "}"
         "filechooser #hypr-fc-editbtn:hover,"
         "dialog:not(.thunar-custom-modal) #hypr-fc-editbtn:hover,"
         "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) #hypr-fc-editbtn:hover {"
         "  background-color: #0d0d0d;"
-        "  border: none;"
+        "  border: 1px solid #3a3a3a;"
         "  color: #ffffff;"
         "}"
-        /* Single crisp 1px white frame wrapping BOTH folder icon and text entry (identical to Thunar) */
-        "filechooser #hypr-fc-locframe,"
-        "dialog #hypr-fc-locframe,"
-        "window #hypr-fc-locframe {"
+        /* Outer wrapper for edit mode matching #hypr-fc-pbrow height & divider */
+        "filechooser #hypr-fc-locwrap,"
+        "dialog #hypr-fc-locwrap,"
+        "window #hypr-fc-locwrap {"
         "  background-color: #000000;"
+        "  border-bottom: 1px solid #1c1c1c;"
+        "  padding: 3px 6px;"
+        "  margin: 0px;"
+        "  min-height: 30px;"
+        "}"
+        /* Single crisp 1px white GtkEntry with primary folder icon INSIDE border (exact Thunar) */
+        "filechooser entry#hypr-fc-locentry,"
+        "filechooser entry#hypr-fc-locentry:focus,"
+        "dialog:not(.thunar-custom-modal) entry#hypr-fc-locentry,"
+        "dialog:not(.thunar-custom-modal) entry#hypr-fc-locentry:focus,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) entry#hypr-fc-locentry,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) entry#hypr-fc-locentry:focus {"
+        "  background-color: #000000;"
+        "  background-image: none;"
         "  border: 1px solid #f2f2f2;"
         "  border-radius: 0px;"
         "  box-shadow: none;"
-        "  padding: 0px 6px 0px 8px;"
-        "  margin: 2px 6px;"
-        "  min-height: 26px;"
-        "}"
-        "filechooser #hypr-fc-locframe.error,"
-        "dialog #hypr-fc-locframe.error,"
-        "window #hypr-fc-locframe.error {"
-        "  border-color: #ef4444;"
-        "}"
-        "filechooser #hypr-fc-locentry,"
-        "filechooser #hypr-fc-locentry:focus,"
-        "dialog:not(.thunar-custom-modal) #hypr-fc-locentry,"
-        "dialog:not(.thunar-custom-modal) #hypr-fc-locentry:focus,"
-        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) #hypr-fc-locentry,"
-        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) #hypr-fc-locentry:focus {"
-        "  background: transparent;"
-        "  background-color: transparent;"
-        "  background-image: none;"
-        "  border: none;"
-        "  border-radius: 0px;"
-        "  box-shadow: none;"
+        "  outline: none;"
         "  color: #f2f2f2;"
         "  caret-color: #f2f2f2;"
-        "  padding: 2px 4px;"
+        "  padding: 1px 8px;"
         "  margin: 0px;"
-        "  min-height: 22px;"
+        "  min-height: 26px;"
         "  font-family: \"JetBrainsMono Nerd Font\", monospace;"
         "  font-size: 8.5pt;"
         "}"
-        "filechooser #hypr-fc-locentry selection,"
-        "dialog #hypr-fc-locentry selection,"
-        "window #hypr-fc-locentry selection {"
+        "filechooser entry#hypr-fc-locentry.error,"
+        "filechooser entry#hypr-fc-locentry.error:focus,"
+        "dialog:not(.thunar-custom-modal) entry#hypr-fc-locentry.error,"
+        "dialog:not(.thunar-custom-modal) entry#hypr-fc-locentry.error:focus,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) entry#hypr-fc-locentry.error,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) entry#hypr-fc-locentry.error:focus {"
+        "  border-color: #ef4444;"
+        "}"
+        "filechooser entry#hypr-fc-locentry selection,"
+        "filechooser entry#hypr-fc-locentry:focus selection,"
+        "dialog:not(.thunar-custom-modal) entry#hypr-fc-locentry selection,"
+        "dialog:not(.thunar-custom-modal) entry#hypr-fc-locentry:focus selection,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) entry#hypr-fc-locentry selection,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) entry#hypr-fc-locentry:focus selection {"
         "  background-color: #f2f2f2;"
         "  color: #000000;"
         "}"
-        "filechooser #hypr-fc-locicon,"
-        "dialog #hypr-fc-locicon,"
-        "window #hypr-fc-locicon {"
+        "filechooser entry#hypr-fc-locentry image.left,"
+        "dialog:not(.thunar-custom-modal) entry#hypr-fc-locentry image.left,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) entry#hypr-fc-locentry image.left {"
         "  color: #8f8f8f;"
-        "  margin-right: 4px;"
+        "  margin-right: 6px;"
         "}";
     gtk_css_provider_load_from_data(prov, css, -1, NULL);
     gtk_style_context_add_provider_for_screen(
@@ -522,29 +527,26 @@ static void attach_pathbar(GtkFileChooserWidget *fc) {
     gtk_widget_show_all(edit_btn);
 
     /* 2. Add Thunar-style editable entry as a sibling page ("hypr-loc") in the EXACT same GtkStack */
-    GtkWidget *frame = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    gtk_widget_set_name(frame, "hypr-fc-locframe");
-    gtk_widget_set_hexpand(frame, TRUE);
-    gtk_widget_set_valign(frame, GTK_ALIGN_CENTER);
-
-    GtkWidget *icon = gtk_image_new_from_icon_name("folder-symbolic", GTK_ICON_SIZE_MENU);
-    gtk_widget_set_name(icon, "hypr-fc-locicon");
-    gtk_image_set_pixel_size(GTK_IMAGE(icon), 14);
-    gtk_widget_set_valign(icon, GTK_ALIGN_CENTER);
+    GtkWidget *wrap = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_name(wrap, "hypr-fc-locwrap");
+    gtk_widget_set_hexpand(wrap, TRUE);
+    gtk_widget_set_valign(wrap, GTK_ALIGN_CENTER);
 
     GtkWidget *entry = gtk_entry_new();
     gtk_widget_set_name(entry, "hypr-fc-locentry");
     gtk_widget_set_hexpand(entry, TRUE);
+    gtk_widget_set_valign(entry, GTK_ALIGN_CENTER);
+    gtk_entry_set_icon_from_icon_name(GTK_ENTRY(entry), GTK_ENTRY_ICON_PRIMARY, "folder");
+    gtk_entry_set_icon_activatable(GTK_ENTRY(entry), GTK_ENTRY_ICON_PRIMARY, FALSE);
     gtk_entry_set_activates_default(GTK_ENTRY(entry), FALSE);
     gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "/path/to/folder");
 
-    gtk_box_pack_start(GTK_BOX(frame), icon, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(frame), entry, TRUE, TRUE, 0);
-    gtk_widget_show_all(frame);
+    gtk_box_pack_start(GTK_BOX(wrap), entry, TRUE, TRUE, 0);
+    gtk_widget_show_all(wrap);
 
-    gtk_stack_add_named(stk, frame, "hypr-loc");
+    gtk_stack_add_named(stk, wrap, "hypr-loc");
 
-    st->frame = frame;
+    st->frame = entry;
     st->entry = GTK_ENTRY(entry);
 
     g_object_set_qdata_full(G_OBJECT(fc), attached_q, st, free_fc_state);
