@@ -334,40 +334,20 @@ def build_css_data() -> bytes:
 }}
 
 window, window.csd, window.background, .background {{
-    background-color: transparent;
-    background: transparent;
-    color: {c['fg']};
-    border: none;
-    outline: none;
-    box-shadow: none;
-    opacity: 1.0;
-}}
-
-.sr-panel {{
     background-color: {c['bg']};
     background: {c['bg']};
     color: {c['fg']};
     border: 1px solid {c['sel']};
     outline: none;
     box-shadow: none;
-    opacity: 1;
-    transform: translateX(0px);
-    transition:
-        transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
-        opacity 210ms ease-out;
+    opacity: 1.0;
 }}
 
-.sr-panel.entering {{
-    opacity: 0;
-    transform: translateX(48px);
-}}
-
-.sr-panel.leaving {{
-    opacity: 0;
-    transform: translateX(54px);
-    transition:
-        transform 200ms ease-in,
-        opacity 180ms ease-in;
+.sr-panel {{
+    background-color: transparent;
+    border: none;
+    outline: none;
+    box-shadow: none;
 }}
 
 scrolledwindow, viewport, box, grid {{
@@ -727,7 +707,7 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
 
     def _build_ui(self) -> None:
         self.panel_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.panel_box.set_css_classes(["sr-panel", "entering"])
+        self.panel_box.set_css_classes(["sr-panel"])
         self.panel_box.set_size_request(404, -1)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -1453,57 +1433,17 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
             except ProcessLookupError:
                 pass
 
-    def _cancel_anim_timer(self) -> None:
-        if self._anim_timer_id:
-            GLib.source_remove(self._anim_timer_id)
-            self._anim_timer_id = 0
-
     def show_panel(self) -> None:
-        self._cancel_anim_timer()
         self._is_hiding = False
         self._refresh_all()
-        self.panel_box.remove_css_class("leaving")
-        self.panel_box.add_css_class("entering")
         self.set_visible(True)
         self.present()
         close_other_modals()
-
-        def _slide_in() -> bool:
-            self._anim_timer_id = 0
-            if not self._is_hiding:
-                self.panel_box.remove_css_class("entering")
-                self.btn_rec_action.grab_focus()
-            return False
-
-        self._anim_timer_id = GLib.timeout_add(16, _slide_in)
+        GLib.idle_add(lambda: (self.btn_rec_action.grab_focus(), False)[1])
 
     def hide_panel(self, instant: bool = False) -> None:
-        if not self.get_visible():
-            self._is_hiding = False
-            return
-        self._cancel_anim_timer()
-        if instant:
-            self._is_hiding = False
-            self.panel_box.remove_css_class("leaving")
-            self.panel_box.add_css_class("entering")
-            self.set_visible(False)
-            return
-        if self._is_hiding:
-            return
-        self._is_hiding = True
-        self.panel_box.remove_css_class("entering")
-        self.panel_box.add_css_class("leaving")
-
-        def _finish_hide() -> bool:
-            self._anim_timer_id = 0
-            if self._is_hiding:
-                self._is_hiding = False
-                self.set_visible(False)
-                self.panel_box.remove_css_class("leaving")
-                self.panel_box.add_css_class("entering")
-            return False
-
-        self._anim_timer_id = GLib.timeout_add(205, _finish_hide)
+        self._is_hiding = False
+        self.set_visible(False)
 
 
 class ScreenRecorderApp(Gtk.Application):

@@ -183,4 +183,6 @@ hl.curve("smoothOut", {
 hl.animation({ leaf = "windows", enabled = true, speed = 4, bezier = "smoothOut" })
 hl.animation({ leaf = "windowsIn", enabled = true, speed = 4, bezier = "smoothOut", style = "popin 85%" })
 hl.animation({ leaf = "windowsOut", enabled = true, speed = 3, bezier = "smoothOut", style = "popin 85%" })
+hl.animation({ leaf = "layersIn", enabled = true, speed = 4, bezier = "smoothOut", style = "popin 85%" })
+hl.animation({ leaf = "layersOut", enabled = true, speed = 3, bezier = "smoothOut", style = "popin 85%" })
 hl.animation({ leaf = "workspaces", enabled = true, speed = 4, bezier = "smoothOut", style = "fade" })
