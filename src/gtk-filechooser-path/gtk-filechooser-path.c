@@ -1,0 +1,452 @@
+/*
+ * gtk-filechooser-path: Global GTK3 module adding a permanent Thunar-style
+ * editable location path bar (with ~/ expansion and Tab completion) to every
+ * GtkFileChooserWidget (xdg-desktop-portal-gtk, browsers, Electron/VSCodium,
+ * and native GTK3 Open/Save dialogs).
+ */
+
+#include <gdk/gdkkeysyms.h>
+#include <gtk/gtk.h>
+#include <string.h>
+
+typedef struct {
+    GtkFileChooserWidget *chooser;
+    GtkWidget *frame;
+    GtkEntry *entry;
+    gboolean updating_entry;
+} FcPathState;
+
+static void install_css_once(void) {
+    static gboolean installed = FALSE;
+    if (installed)
+        return;
+    GdkScreen *screen = gdk_screen_get_default();
+    if (!screen)
+        return;
+    installed = TRUE;
+
+    GtkCssProvider *prov = gtk_css_provider_new();
+    const char *css =
+        "#hypr-fc-locbar {"
+        "  margin: 6px 8px 4px 8px;"
+        "  padding: 0px;"
+        "}"
+        "#hypr-fc-locframe {"
+        "  background-color: #000000;"
+        "  border: 1px solid #2e2e2e;"
+        "  border-radius: 0px;"
+        "  padding: 0px 0px 0px 8px;"
+        "  min-height: 28px;"
+        "}"
+        "#hypr-fc-locframe.focused {"
+        "  border-color: #f2f2f2;"
+        "}"
+        "#hypr-fc-locframe.error {"
+        "  border-color: #ef4444;"
+        "}"
+        "#hypr-fc-locentry {"
+        "  background: transparent;"
+        "  background-color: transparent;"
+        "  background-image: none;"
+        "  border: none;"
+        "  border-radius: 0px;"
+        "  box-shadow: none;"
+        "  color: #f2f2f2;"
+        "  caret-color: #f2f2f2;"
+        "  padding: 3px 6px;"
+        "  min-height: 24px;"
+        "  font-family: \"JetBrainsMono Nerd Font\", monospace;"
+        "  font-size: 9pt;"
+        "}"
+        "#hypr-fc-locentry selection {"
+        "  background-color: #f2f2f2;"
+        "  color: #000000;"
+        "}"
+        "#hypr-fc-gobtn {"
+        "  background-color: #0d0d0d;"
+        "  background-image: none;"
+        "  border: none;"
+        "  border-left: 1px solid #1e1e1e;"
+        "  border-radius: 0px;"
+        "  box-shadow: none;"
+        "  color: #cfcfcf;"
+        "  padding: 2px 10px;"
+        "  min-height: 24px;"
+        "  min-width: 28px;"
+        "}"
+        "#hypr-fc-gobtn:hover {"
+        "  background-color: #1a1a1a;"
+        "  color: #ffffff;"
+        "}";
+    gtk_css_provider_load_from_data(prov, css, -1, NULL);
+    gtk_style_context_add_provider_for_screen(
+        screen,
+        GTK_STYLE_PROVIDER(prov),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 200);
+    g_object_unref(prov);
+}
+
+static char *expand_user_path(const char *raw, GtkFileChooser *fc) {
+    if (!raw)
+        return NULL;
+    char *trimmed = g_strstrip(g_strdup(raw));
+    if (trimmed[0] == '\0') {
+        g_free(trimmed);
+        return NULL;
+    }
+
+    char *expanded = NULL;
+    if (strcmp(trimmed, "~") == 0) {
+        expanded = g_strdup(g_get_home_dir());
+    } else if (g_str_has_prefix(trimmed, "~/")) {
+        expanded = g_build_filename(g_get_home_dir(), trimmed + 2, NULL);
+    } else if (g_path_is_absolute(trimmed)) {
+        expanded = g_strdup(trimmed);
+    } else {
+        char *cwd = gtk_file_chooser_get_current_folder(fc);
+        const char *base = cwd ? cwd : g_get_home_dir();
+        expanded = g_build_filename(base, trimmed, NULL);
+        g_free(cwd);
+    }
+    g_free(trimmed);
+
+    size_t len = strlen(expanded);
+    while (len > 1 && expanded[len - 1] == '/') {
+        expanded[--len] = '\0';
+    }
+    return expanded;
+}
+
+static void sync_entry_from_chooser(FcPathState *st) {
+    if (!st || !st->chooser || !st->entry)
+        return;
+    char *folder = gtk_file_chooser_get_current_folder(GTK_FILE_CHOOSER(st->chooser));
+    st->updating_entry = TRUE;
+    gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "error");
+    if (folder && folder[0] != '\0') {
+        char *disp = NULL;
+        size_t len = strlen(folder);
+        if (len > 1 && folder[len - 1] != '/')
+            disp = g_strconcat(folder, "/", NULL);
+        else
+            disp = g_strdup(folder);
+        const char *cur = gtk_entry_get_text(st->entry);
+        if (g_strcmp0(cur, disp) != 0)
+            gtk_entry_set_text(st->entry, disp);
+        g_free(disp);
+    } else {
+        if (g_strcmp0(gtk_entry_get_text(st->entry), "") != 0)
+            gtk_entry_set_text(st->entry, "");
+    }
+    st->updating_entry = FALSE;
+    g_free(folder);
+}
+
+static gboolean on_idle_sync(gpointer data) {
+    FcPathState *st = (FcPathState *)data;
+    if (GTK_IS_FILE_CHOOSER_WIDGET(st->chooser) && GTK_IS_ENTRY(st->entry))
+        sync_entry_from_chooser(st);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_current_folder_changed(GtkFileChooser *chooser, gpointer data) {
+    (void)chooser;
+    sync_entry_from_chooser((FcPathState *)data);
+}
+
+static void navigate_to_entry_path(FcPathState *st) {
+    if (!st || !st->chooser || !st->entry)
+        return;
+    const char *raw = gtk_entry_get_text(st->entry);
+    char *target = expand_user_path(raw, GTK_FILE_CHOOSER(st->chooser));
+    if (!target) {
+        gtk_style_context_add_class(gtk_widget_get_style_context(st->frame), "error");
+        return;
+    }
+
+    GtkFileChooser *fc = GTK_FILE_CHOOSER(st->chooser);
+    if (g_file_test(target, G_FILE_TEST_IS_DIR)) {
+        gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "error");
+        gtk_file_chooser_set_current_folder(fc, target);
+        sync_entry_from_chooser(st);
+    } else if (g_file_test(target, G_FILE_TEST_IS_REGULAR)) {
+        gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "error");
+        GtkFileChooserAction act = gtk_file_chooser_get_action(fc);
+        if (act == GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER ||
+            act == GTK_FILE_CHOOSER_ACTION_CREATE_FOLDER) {
+            char *parent = g_path_get_dirname(target);
+            gtk_file_chooser_set_current_folder(fc, parent);
+            g_free(parent);
+        } else {
+            gtk_file_chooser_set_filename(fc, target);
+        }
+        sync_entry_from_chooser(st);
+    } else {
+        gtk_style_context_add_class(gtk_widget_get_style_context(st->frame), "error");
+    }
+    g_free(target);
+}
+
+static void on_entry_activate(GtkEntry *entry, gpointer data) {
+    (void)entry;
+    navigate_to_entry_path((FcPathState *)data);
+}
+
+static void on_go_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    navigate_to_entry_path((FcPathState *)data);
+}
+
+static void on_entry_changed(GtkEditable *ed, gpointer data) {
+    (void)ed;
+    FcPathState *st = (FcPathState *)data;
+    if (!st->updating_entry && st->frame)
+        gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "error");
+}
+
+static gboolean on_entry_focus_in(GtkWidget *w, GdkEventFocus *ev, gpointer data) {
+    (void)w;
+    (void)ev;
+    FcPathState *st = (FcPathState *)data;
+    gtk_style_context_add_class(gtk_widget_get_style_context(st->frame), "focused");
+    return FALSE;
+}
+
+static gboolean on_entry_focus_out(GtkWidget *w, GdkEventFocus *ev, gpointer data) {
+    (void)w;
+    (void)ev;
+    FcPathState *st = (FcPathState *)data;
+    gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "focused");
+    return FALSE;
+}
+
+static gboolean try_tab_complete(FcPathState *st) {
+    const char *raw = gtk_entry_get_text(st->entry);
+    if (!raw || raw[0] == '\0')
+        return FALSE;
+
+    char *expanded = NULL;
+    gboolean used_tilde = FALSE;
+    if (strcmp(raw, "~") == 0 || g_str_has_prefix(raw, "~/")) {
+        used_tilde = TRUE;
+        if (strcmp(raw, "~") == 0) {
+            st->updating_entry = TRUE;
+            gtk_entry_set_text(st->entry, "~/");
+            gtk_editable_set_position(GTK_EDITABLE(st->entry), -1);
+            st->updating_entry = FALSE;
+            return TRUE;
+        }
+        expanded = g_strconcat(g_get_home_dir(), raw + 1, NULL);
+    } else if (g_path_is_absolute(raw)) {
+        expanded = g_strdup(raw);
+    } else {
+        return FALSE;
+    }
+
+    const char *slash = strrchr(expanded, '/');
+    if (!slash) {
+        g_free(expanded);
+        return FALSE;
+    }
+
+    char *dir = (slash == expanded) ? g_strdup("/") : g_strndup(expanded, (gsize)(slash - expanded));
+    const char *prefix = slash + 1;
+    size_t plen = strlen(prefix);
+
+    GDir *gd = g_dir_open(dir, 0, NULL);
+    if (!gd) {
+        g_free(dir);
+        g_free(expanded);
+        return FALSE;
+    }
+
+    GPtrArray *matches = g_ptr_array_new_with_free_func(g_free);
+    const char *name;
+    while ((name = g_dir_read_name(gd)) != NULL) {
+        if (plen == 0 && name[0] == '.')
+            continue;
+        if (g_str_has_prefix(name, prefix))
+            g_ptr_array_add(matches, g_strdup(name));
+    }
+    g_dir_close(gd);
+
+    if (matches->len > 0) {
+        char *lcp = g_strdup(g_ptr_array_index(matches, 0));
+        for (guint i = 1; i < matches->len; i++) {
+            const char *cand = g_ptr_array_index(matches, i);
+            size_t j = 0;
+            while (lcp[j] != '\0' && cand[j] != '\0' && lcp[j] == cand[j])
+                j++;
+            lcp[j] = '\0';
+        }
+
+        char *full = g_build_filename(dir, lcp, NULL);
+        gboolean single_dir = (matches->len == 1 && g_file_test(full, G_FILE_TEST_IS_DIR));
+        char *completed = single_dir ? g_strconcat(full, "/", NULL) : g_strdup(full);
+
+        const char *home = g_get_home_dir();
+        char *display = completed;
+        char *tilde_tmp = NULL;
+        if (used_tilde && g_str_has_prefix(completed, home)) {
+            tilde_tmp = g_strconcat("~", completed + strlen(home), NULL);
+            display = tilde_tmp;
+        }
+
+        st->updating_entry = TRUE;
+        gtk_entry_set_text(st->entry, display);
+        gtk_editable_set_position(GTK_EDITABLE(st->entry), -1);
+        st->updating_entry = FALSE;
+
+        g_free(tilde_tmp);
+        g_free(completed);
+        g_free(full);
+        g_free(lcp);
+    }
+
+    g_ptr_array_unref(matches);
+    g_free(dir);
+    g_free(expanded);
+    return TRUE;
+}
+
+static gboolean on_entry_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
+    (void)w;
+    FcPathState *st = (FcPathState *)data;
+    if (ev->keyval == GDK_KEY_Tab &&
+        (ev->state & (GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SHIFT_MASK)) == 0) {
+        if (try_tab_complete(st))
+            return TRUE;
+    } else if (ev->keyval == GDK_KEY_Escape) {
+        sync_entry_from_chooser(st);
+        return FALSE;
+    }
+    return FALSE;
+}
+
+static gboolean on_chooser_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
+    (void)w;
+    FcPathState *st = (FcPathState *)data;
+    if ((ev->state & GDK_CONTROL_MASK) &&
+        (ev->keyval == GDK_KEY_l || ev->keyval == GDK_KEY_L)) {
+        if (st->entry && gtk_widget_get_visible(GTK_WIDGET(st->entry))) {
+            gtk_widget_grab_focus(GTK_WIDGET(st->entry));
+            gtk_editable_select_region(GTK_EDITABLE(st->entry), 0, -1);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static GtkWidget *find_right_pane_box(GtkWidget *root) {
+    /* Primary GTK3 layout: FileChooserWidget -> Box -> Paned -> child2 (Box) */
+    if (!GTK_IS_CONTAINER(root))
+        return NULL;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(root));
+    for (GList *l = children; l; l = l->next) {
+        GtkWidget *ch = GTK_WIDGET(l->data);
+        if (GTK_IS_PANED(ch)) {
+            GtkWidget *c2 = gtk_paned_get_child2(GTK_PANED(ch));
+            if (GTK_IS_BOX(c2)) {
+                g_list_free(children);
+                return c2;
+            }
+        }
+        GtkWidget *nested = find_right_pane_box(ch);
+        if (nested) {
+            g_list_free(children);
+            return nested;
+        }
+    }
+    g_list_free(children);
+    return NULL;
+}
+
+static void free_fc_state(gpointer data) {
+    g_free(data);
+}
+
+static void attach_pathbar(GtkFileChooserWidget *fc) {
+    GQuark attached_q = g_quark_from_static_string("hypr_fc_path_attached");
+    if (g_object_get_qdata(G_OBJECT(fc), attached_q))
+        return;
+
+    GtkWidget *right_box = find_right_pane_box(GTK_WIDGET(fc));
+    if (!right_box || !GTK_IS_BOX(right_box))
+        return;
+
+    install_css_once();
+
+    FcPathState *st = g_new0(FcPathState, 1);
+    st->chooser = fc;
+
+    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_name(outer, "hypr-fc-locbar");
+
+    GtkWidget *frame = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_name(frame, "hypr-fc-locframe");
+    gtk_widget_set_hexpand(frame, TRUE);
+
+    GtkWidget *icon = gtk_image_new_from_icon_name("folder-symbolic", GTK_ICON_SIZE_MENU);
+    gtk_image_set_pixel_size(GTK_IMAGE(icon), 14);
+    gtk_widget_set_valign(icon, GTK_ALIGN_CENTER);
+
+    GtkWidget *entry = gtk_entry_new();
+    gtk_widget_set_name(entry, "hypr-fc-locentry");
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_entry_set_activates_default(GTK_ENTRY(entry), FALSE);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Type or paste path (e.g. ~/Projects)...");
+    gtk_widget_set_tooltip_text(entry, "Enter folder path (Tab to autocomplete, Enter to open, Ctrl+L to focus)");
+
+    GtkWidget *go_btn = gtk_button_new_from_icon_name("go-next-symbolic", GTK_ICON_SIZE_MENU);
+    gtk_widget_set_name(go_btn, "hypr-fc-gobtn");
+    gtk_button_set_relief(GTK_BUTTON(go_btn), GTK_RELIEF_NONE);
+    gtk_widget_set_can_focus(go_btn, FALSE);
+    gtk_widget_set_tooltip_text(go_btn, "Go to location (Enter)");
+
+    gtk_box_pack_start(GTK_BOX(frame), icon, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(frame), entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(frame), go_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(outer), frame, TRUE, TRUE, 0);
+
+    gtk_box_pack_start(GTK_BOX(right_box), outer, FALSE, FALSE, 0);
+    gtk_box_reorder_child(GTK_BOX(right_box), outer, 0);
+    gtk_widget_show_all(outer);
+
+    st->frame = frame;
+    st->entry = GTK_ENTRY(entry);
+
+    g_object_set_qdata_full(G_OBJECT(fc), attached_q, st, free_fc_state);
+
+    g_signal_connect(fc, "current-folder-changed", G_CALLBACK(on_current_folder_changed), st);
+    g_signal_connect(fc, "key-press-event", G_CALLBACK(on_chooser_key_press), st);
+    g_signal_connect(entry, "activate", G_CALLBACK(on_entry_activate), st);
+    g_signal_connect(entry, "changed", G_CALLBACK(on_entry_changed), st);
+    g_signal_connect(entry, "focus-in-event", G_CALLBACK(on_entry_focus_in), st);
+    g_signal_connect(entry, "focus-out-event", G_CALLBACK(on_entry_focus_out), st);
+    g_signal_connect(entry, "key-press-event", G_CALLBACK(on_entry_key_press), st);
+    g_signal_connect(go_btn, "clicked", G_CALLBACK(on_go_clicked), st);
+
+    sync_entry_from_chooser(st);
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, on_idle_sync, st, NULL);
+}
+
+static gboolean on_widget_realize(GSignalInvocationHint *ihint, guint n_param_values,
+                                  const GValue *param_values, gpointer data) {
+    (void)ihint;
+    (void)data;
+    if (n_param_values < 1)
+        return TRUE;
+    GObject *obj = g_value_get_object(&param_values[0]);
+    if (GTK_IS_FILE_CHOOSER_WIDGET(obj))
+        attach_pathbar(GTK_FILE_CHOOSER_WIDGET(obj));
+    return TRUE;
+}
+
+G_MODULE_EXPORT void gtk_module_init(gint *argc, gchar ***argv) {
+    (void)argc;
+    (void)argv;
+    g_type_class_ref(GTK_TYPE_WIDGET);
+    guint sig_id = g_signal_lookup("realize", GTK_TYPE_WIDGET);
+    if (sig_id > 0)
+        g_signal_add_emission_hook(sig_id, 0, on_widget_realize, NULL, NULL);
+}
