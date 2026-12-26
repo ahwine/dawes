@@ -1,8 +1,13 @@
 /*
- * gtk-filechooser-path: Global GTK3 module adding a permanent Thunar-style
- * editable location path bar (with ~/ expansion and Tab completion) to every
- * GtkFileChooserWidget (xdg-desktop-portal-gtk, browsers, Electron/VSCodium,
- * and native GTK3 Open/Save dialogs).
+ * gtk-filechooser-path: Global GTK3 module giving every GtkFileChooserWidget
+ * (xdg-desktop-portal-gtk, browsers, VSCodium, Electron, GTK3 apps) Thunar's
+ * exact single-bar switchable location bar:
+ * - Default: clean breadcrumb path-bar (zero double bars).
+ * - Click empty space beside breadcrumbs OR press Ctrl+L: swaps IN-PLACE to
+ *   a monochrome editable path entry [ folder | /current/path/ ] with text
+ *   pre-selected, ~/ expansion, and Tab autocomplete.
+ * - Enter navigates and returns to breadcrumbs; Esc or clicking outside
+ *   (focus-out) returns seamlessly to breadcrumbs, identical to Thunar.
  */
 
 #include <gdk/gdkkeysyms.h>
@@ -11,9 +16,12 @@
 
 typedef struct {
     GtkFileChooserWidget *chooser;
+    GtkRevealer *revealer;
+    GtkStack *stack;
     GtkWidget *frame;
     GtkEntry *entry;
     gboolean updating_entry;
+    gboolean in_edit_mode;
 } FcPathState;
 
 static void install_css_once(void) {
@@ -27,19 +35,12 @@ static void install_css_once(void) {
 
     GtkCssProvider *prov = gtk_css_provider_new();
     const char *css =
-        "#hypr-fc-locbar {"
-        "  margin: 6px 8px 4px 8px;"
-        "  padding: 0px;"
-        "}"
         "#hypr-fc-locframe {"
         "  background-color: #000000;"
-        "  border: 1px solid #2e2e2e;"
+        "  border: 1px solid #f2f2f2;"
         "  border-radius: 0px;"
-        "  padding: 0px 0px 0px 8px;"
+        "  padding: 0px 6px 0px 8px;"
         "  min-height: 28px;"
-        "}"
-        "#hypr-fc-locframe.focused {"
-        "  border-color: #f2f2f2;"
         "}"
         "#hypr-fc-locframe.error {"
         "  border-color: #ef4444;"
@@ -53,7 +54,7 @@ static void install_css_once(void) {
         "  box-shadow: none;"
         "  color: #f2f2f2;"
         "  caret-color: #f2f2f2;"
-        "  padding: 3px 6px;"
+        "  padding: 2px 6px;"
         "  min-height: 24px;"
         "  font-family: \"JetBrainsMono Nerd Font\", monospace;"
         "  font-size: 9pt;"
@@ -62,21 +63,10 @@ static void install_css_once(void) {
         "  background-color: #f2f2f2;"
         "  color: #000000;"
         "}"
-        "#hypr-fc-gobtn {"
-        "  background-color: #0d0d0d;"
-        "  background-image: none;"
+        "#hypr-fc-clickzone {"
+        "  background: transparent;"
         "  border: none;"
-        "  border-left: 1px solid #1e1e1e;"
-        "  border-radius: 0px;"
-        "  box-shadow: none;"
-        "  color: #cfcfcf;"
-        "  padding: 2px 10px;"
-        "  min-height: 24px;"
-        "  min-width: 28px;"
-        "}"
-        "#hypr-fc-gobtn:hover {"
-        "  background-color: #1a1a1a;"
-        "  color: #ffffff;"
+        "  padding: 0px;"
         "}";
     gtk_css_provider_load_from_data(prov, css, -1, NULL);
     gtk_style_context_add_provider_for_screen(
@@ -130,31 +120,66 @@ static void sync_entry_from_chooser(FcPathState *st) {
             disp = g_strconcat(folder, "/", NULL);
         else
             disp = g_strdup(folder);
-        const char *cur = gtk_entry_get_text(st->entry);
-        if (g_strcmp0(cur, disp) != 0)
-            gtk_entry_set_text(st->entry, disp);
+        gtk_entry_set_text(st->entry, disp);
         g_free(disp);
     } else {
-        if (g_strcmp0(gtk_entry_get_text(st->entry), "") != 0)
-            gtk_entry_set_text(st->entry, "");
+        char *home_slash = g_strconcat(g_get_home_dir(), "/", NULL);
+        gtk_entry_set_text(st->entry, home_slash);
+        g_free(home_slash);
     }
     st->updating_entry = FALSE;
     g_free(folder);
 }
 
-static gboolean on_idle_sync(gpointer data) {
+static void enter_edit_mode(FcPathState *st) {
+    if (!st || !st->stack || !st->entry)
+        return;
+    st->in_edit_mode = TRUE;
+    sync_entry_from_chooser(st);
+    if (st->revealer)
+        gtk_revealer_set_reveal_child(st->revealer, TRUE);
+    gtk_stack_set_visible_child_name(st->stack, "hypr-loc");
+    gtk_widget_grab_focus(GTK_WIDGET(st->entry));
+    gtk_editable_select_region(GTK_EDITABLE(st->entry), 0, -1);
+}
+
+static void exit_edit_mode(FcPathState *st) {
+    if (!st || !st->stack || !st->in_edit_mode)
+        return;
+    st->in_edit_mode = FALSE;
+    gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "error");
+    const char *cur = gtk_stack_get_visible_child_name(st->stack);
+    if (g_strcmp0(cur, "hypr-loc") == 0) {
+        gtk_stack_set_visible_child_name(st->stack, "pathbar");
+    }
+}
+
+static gboolean on_clickzone_press(GtkWidget *w, GdkEventButton *ev, gpointer data) {
+    (void)w;
+    if (ev->button == 1) {
+        enter_edit_mode((FcPathState *)data);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean on_entry_focus_out(GtkWidget *w, GdkEventFocus *ev, gpointer data) {
+    (void)w;
+    (void)ev;
+    exit_edit_mode((FcPathState *)data);
+    return FALSE;
+}
+
+static void on_entry_changed(GtkEditable *ed, gpointer data) {
+    (void)ed;
     FcPathState *st = (FcPathState *)data;
-    if (GTK_IS_FILE_CHOOSER_WIDGET(st->chooser) && GTK_IS_ENTRY(st->entry))
-        sync_entry_from_chooser(st);
-    return G_SOURCE_REMOVE;
+    if (!st->updating_entry && st->frame)
+        gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "error");
 }
 
-static void on_current_folder_changed(GtkFileChooser *chooser, gpointer data) {
-    (void)chooser;
-    sync_entry_from_chooser((FcPathState *)data);
-}
-
-static void navigate_to_entry_path(FcPathState *st) {
+static void on_entry_activate(GtkEntry *entry, gpointer data) {
+    (void)entry;
+    FcPathState *st = (FcPathState *)data;
     if (!st || !st->chooser || !st->entry)
         return;
     const char *raw = gtk_entry_get_text(st->entry);
@@ -168,7 +193,7 @@ static void navigate_to_entry_path(FcPathState *st) {
     if (g_file_test(target, G_FILE_TEST_IS_DIR)) {
         gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "error");
         gtk_file_chooser_set_current_folder(fc, target);
-        sync_entry_from_chooser(st);
+        exit_edit_mode(st);
     } else if (g_file_test(target, G_FILE_TEST_IS_REGULAR)) {
         gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "error");
         GtkFileChooserAction act = gtk_file_chooser_get_action(fc);
@@ -180,44 +205,11 @@ static void navigate_to_entry_path(FcPathState *st) {
         } else {
             gtk_file_chooser_set_filename(fc, target);
         }
-        sync_entry_from_chooser(st);
+        exit_edit_mode(st);
     } else {
         gtk_style_context_add_class(gtk_widget_get_style_context(st->frame), "error");
     }
     g_free(target);
-}
-
-static void on_entry_activate(GtkEntry *entry, gpointer data) {
-    (void)entry;
-    navigate_to_entry_path((FcPathState *)data);
-}
-
-static void on_go_clicked(GtkButton *btn, gpointer data) {
-    (void)btn;
-    navigate_to_entry_path((FcPathState *)data);
-}
-
-static void on_entry_changed(GtkEditable *ed, gpointer data) {
-    (void)ed;
-    FcPathState *st = (FcPathState *)data;
-    if (!st->updating_entry && st->frame)
-        gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "error");
-}
-
-static gboolean on_entry_focus_in(GtkWidget *w, GdkEventFocus *ev, gpointer data) {
-    (void)w;
-    (void)ev;
-    FcPathState *st = (FcPathState *)data;
-    gtk_style_context_add_class(gtk_widget_get_style_context(st->frame), "focused");
-    return FALSE;
-}
-
-static gboolean on_entry_focus_out(GtkWidget *w, GdkEventFocus *ev, gpointer data) {
-    (void)w;
-    (void)ev;
-    FcPathState *st = (FcPathState *)data;
-    gtk_style_context_remove_class(gtk_widget_get_style_context(st->frame), "focused");
-    return FALSE;
 }
 
 static gboolean try_tab_complete(FcPathState *st) {
@@ -317,8 +309,8 @@ static gboolean on_entry_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data)
         if (try_tab_complete(st))
             return TRUE;
     } else if (ev->keyval == GDK_KEY_Escape) {
-        sync_entry_from_chooser(st);
-        return FALSE;
+        exit_edit_mode(st);
+        return TRUE;
     }
     return FALSE;
 }
@@ -328,34 +320,35 @@ static gboolean on_chooser_key_press(GtkWidget *w, GdkEventKey *ev, gpointer dat
     FcPathState *st = (FcPathState *)data;
     if ((ev->state & GDK_CONTROL_MASK) &&
         (ev->keyval == GDK_KEY_l || ev->keyval == GDK_KEY_L)) {
-        if (st->entry && gtk_widget_get_visible(GTK_WIDGET(st->entry))) {
-            gtk_widget_grab_focus(GTK_WIDGET(st->entry));
-            gtk_editable_select_region(GTK_EDITABLE(st->entry), 0, -1);
-            return TRUE;
-        }
+        if (st->in_edit_mode)
+            exit_edit_mode(st);
+        else
+            enter_edit_mode(st);
+        return TRUE;
     }
     return FALSE;
 }
 
-static GtkWidget *find_right_pane_box(GtkWidget *root) {
-    /* Primary GTK3 layout: FileChooserWidget -> Box -> Paned -> child2 (Box) */
+static GtkStack *find_pathbar_stack(GtkWidget *root, GtkRevealer **out_rev) {
     if (!GTK_IS_CONTAINER(root))
         return NULL;
     GList *children = gtk_container_get_children(GTK_CONTAINER(root));
     for (GList *l = children; l; l = l->next) {
         GtkWidget *ch = GTK_WIDGET(l->data);
-        if (GTK_IS_PANED(ch)) {
-            GtkWidget *c2 = gtk_paned_get_child2(GTK_PANED(ch));
-            if (GTK_IS_BOX(c2)) {
-                g_list_free(children);
-                return c2;
-            }
+        if (GTK_IS_STACK(ch) && gtk_stack_get_child_by_name(GTK_STACK(ch), "pathbar") != NULL) {
+            g_list_free(children);
+            return GTK_STACK(ch);
         }
-        GtkWidget *nested = find_right_pane_box(ch);
+        GtkRevealer *prev_rev = out_rev ? *out_rev : NULL;
+        if (out_rev && GTK_IS_REVEALER(ch))
+            *out_rev = GTK_REVEALER(ch);
+        GtkStack *nested = find_pathbar_stack(ch, out_rev);
         if (nested) {
             g_list_free(children);
             return nested;
         }
+        if (out_rev)
+            *out_rev = prev_rev;
     }
     g_list_free(children);
     return NULL;
@@ -370,18 +363,42 @@ static void attach_pathbar(GtkFileChooserWidget *fc) {
     if (g_object_get_qdata(G_OBJECT(fc), attached_q))
         return;
 
-    GtkWidget *right_box = find_right_pane_box(GTK_WIDGET(fc));
-    if (!right_box || !GTK_IS_BOX(right_box))
+    GtkRevealer *rev = NULL;
+    GtkStack *stk = find_pathbar_stack(GTK_WIDGET(fc), &rev);
+    if (!stk)
+        return;
+
+    GtkWidget *pathbar_box = gtk_stack_get_child_by_name(stk, "pathbar");
+    if (!pathbar_box || !GTK_IS_BOX(pathbar_box))
         return;
 
     install_css_once();
 
     FcPathState *st = g_new0(FcPathState, 1);
     st->chooser = fc;
+    st->revealer = rev;
+    st->stack = stk;
 
-    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_name(outer, "hypr-fc-locbar");
+    /* 1. Add invisible clickable spacer to the right of breadcrumbs inside the existing pathbar row */
+    GtkWidget *clickzone = gtk_event_box_new();
+    gtk_widget_set_name(clickzone, "hypr-fc-clickzone");
+    gtk_widget_set_hexpand(clickzone, TRUE);
+    gtk_event_box_set_visible_window(GTK_EVENT_BOX(clickzone), FALSE);
+    gtk_widget_add_events(clickzone, GDK_BUTTON_PRESS_MASK);
+    gtk_widget_set_tooltip_text(clickzone, "Click to type or paste folder path (Ctrl+L)");
 
+    /* Insert clickzone right after GtkPathBar (before New Folder / MenuButton) so breadcrumbs stay left-aligned */
+    gtk_box_pack_start(GTK_BOX(pathbar_box), clickzone, TRUE, TRUE, 0);
+    GList *pb_kids = gtk_container_get_children(GTK_CONTAINER(pathbar_box));
+    if (pb_kids && pb_kids->data) {
+        gtk_widget_set_hexpand(GTK_WIDGET(pb_kids->data), FALSE);
+        gtk_box_set_child_packing(GTK_BOX(pathbar_box), GTK_WIDGET(pb_kids->data), FALSE, FALSE, 0, GTK_PACK_START);
+        gtk_box_reorder_child(GTK_BOX(pathbar_box), clickzone, 1);
+    }
+    g_list_free(pb_kids);
+    gtk_widget_show(clickzone);
+
+    /* 2. Add Thunar-style editable entry as a sibling page ("hypr-loc") in the EXACT same GtkStack */
     GtkWidget *frame = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     gtk_widget_set_name(frame, "hypr-fc-locframe");
     gtk_widget_set_hexpand(frame, TRUE);
@@ -394,40 +411,25 @@ static void attach_pathbar(GtkFileChooserWidget *fc) {
     gtk_widget_set_name(entry, "hypr-fc-locentry");
     gtk_widget_set_hexpand(entry, TRUE);
     gtk_entry_set_activates_default(GTK_ENTRY(entry), FALSE);
-    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Type or paste path (e.g. ~/Projects)...");
-    gtk_widget_set_tooltip_text(entry, "Enter folder path (Tab to autocomplete, Enter to open, Ctrl+L to focus)");
-
-    GtkWidget *go_btn = gtk_button_new_from_icon_name("go-next-symbolic", GTK_ICON_SIZE_MENU);
-    gtk_widget_set_name(go_btn, "hypr-fc-gobtn");
-    gtk_button_set_relief(GTK_BUTTON(go_btn), GTK_RELIEF_NONE);
-    gtk_widget_set_can_focus(go_btn, FALSE);
-    gtk_widget_set_tooltip_text(go_btn, "Go to location (Enter)");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "/path/to/folder");
 
     gtk_box_pack_start(GTK_BOX(frame), icon, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(frame), entry, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(frame), go_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(outer), frame, TRUE, TRUE, 0);
+    gtk_widget_show_all(frame);
 
-    gtk_box_pack_start(GTK_BOX(right_box), outer, FALSE, FALSE, 0);
-    gtk_box_reorder_child(GTK_BOX(right_box), outer, 0);
-    gtk_widget_show_all(outer);
+    gtk_stack_add_named(stk, frame, "hypr-loc");
 
     st->frame = frame;
     st->entry = GTK_ENTRY(entry);
 
     g_object_set_qdata_full(G_OBJECT(fc), attached_q, st, free_fc_state);
 
-    g_signal_connect(fc, "current-folder-changed", G_CALLBACK(on_current_folder_changed), st);
+    g_signal_connect(clickzone, "button-press-event", G_CALLBACK(on_clickzone_press), st);
     g_signal_connect(fc, "key-press-event", G_CALLBACK(on_chooser_key_press), st);
     g_signal_connect(entry, "activate", G_CALLBACK(on_entry_activate), st);
     g_signal_connect(entry, "changed", G_CALLBACK(on_entry_changed), st);
-    g_signal_connect(entry, "focus-in-event", G_CALLBACK(on_entry_focus_in), st);
     g_signal_connect(entry, "focus-out-event", G_CALLBACK(on_entry_focus_out), st);
     g_signal_connect(entry, "key-press-event", G_CALLBACK(on_entry_key_press), st);
-    g_signal_connect(go_btn, "clicked", G_CALLBACK(on_go_clicked), st);
-
-    sync_entry_from_chooser(st);
-    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, on_idle_sync, st, NULL);
 }
 
 static gboolean on_widget_realize(GSignalInvocationHint *ihint, guint n_param_values,
