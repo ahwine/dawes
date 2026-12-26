@@ -106,13 +106,13 @@ static void install_css_once(void) {
         "  margin: 0px;"
         "  min-height: 30px;"
         "}"
-        /* Seamless full-width clickable area + far-right [✎] pencil icon (matches Thunar) */
+        /* Always-visible full-width clickable bar + far-right [✎] pencil icon (matches Thunar) */
         "filechooser #hypr-fc-editbtn,"
         "dialog:not(.thunar-custom-modal) #hypr-fc-editbtn,"
         "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) #hypr-fc-editbtn {"
-        "  background-color: transparent;"
+        "  background-color: #050505;"
         "  background-image: none;"
-        "  border: 1px solid transparent;"
+        "  border: 1px solid #2e2e2e;"
         "  border-radius: 0px;"
         "  box-shadow: none;"
         "  color: #cfcfcf;"
@@ -124,7 +124,7 @@ static void install_css_once(void) {
         "dialog:not(.thunar-custom-modal) #hypr-fc-editbtn:hover,"
         "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) #hypr-fc-editbtn:hover {"
         "  background-color: #0d0d0d;"
-        "  border: 1px solid #3a3a3a;"
+        "  border: 1px solid #5c5c5c;"
         "  color: #ffffff;"
         "}"
         /* Align sibling action buttons (e.g. New Folder) in #hypr-fc-pbrow to exact 30px height */

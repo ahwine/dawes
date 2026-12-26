@@ -129,8 +129,19 @@ window.thunar,
 .thunar #location-toolbar {
     background-color: #000000;
     border-bottom: 1px solid #1c1c1c;
-    padding: 3px 6px;
+    padding: 3px 6px 3px 0px;
     min-height: 32px;
+}
+
+.thunar #location-toolbar toolitem,
+.thunar #location-toolbar .path-bar {
+    padding-left: 0px;
+    margin-left: 0px;
+}
+
+.thunar #location-toolbar .path-bar > button:first-child,
+.thunar #location-toolbar .path-bar > togglebutton:first-child {
+    margin-left: 0px;
 }
 
 .thunar toolbar button,
@@ -145,6 +156,21 @@ window.thunar,
     min-height: 24px;
     min-width: 30px;
     transition: background-color 90ms linear, border-color 90ms linear, color 90ms linear;
+}
+
+/* Always-visible location edit bar box on the right of Thunar path-bar */
+.thunar #location-toolbar .path-bar button:last-child,
+.thunar #location-toolbar .path-bar button.path-bar-filler {
+    background-color: #050505;
+    border: 1px solid #2e2e2e;
+    color: #cfcfcf;
+}
+
+.thunar #location-toolbar .path-bar button:last-child:hover,
+.thunar #location-toolbar .path-bar button.path-bar-filler:hover {
+    background-color: #0d0d0d;
+    border-color: #5c5c5c;
+    color: #ffffff;
 }
 
 .thunar toolbar button:hover,
@@ -170,6 +196,15 @@ window.thunar,
     color: #5c5c5c;
     border-color: transparent;
     background-color: transparent;
+}
+
+.thunar #location-toolbar .path-bar button.slider-button:disabled {
+    min-width: 0px;
+    min-height: 0px;
+    padding: 0px;
+    margin: 0px;
+    border: none;
+    opacity: 0;
 }
 
 /* Bordered search toggle button on the right of Image 1 toolbar */
