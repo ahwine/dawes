@@ -591,7 +591,7 @@ hl.layer_rule({
 hl.layer_rule({
 	name = "screen-recorder-layer",
 	match = { namespace = "^hypr-screen-recorder$" },
-	animation = "fade",
+	no_anim = true,
 	blur = false,
 })
 

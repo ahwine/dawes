@@ -334,13 +334,40 @@ def build_css_data() -> bytes:
 }}
 
 window, window.csd, window.background, .background {{
+    background-color: transparent;
+    background: transparent;
+    color: {c['fg']};
+    border: none;
+    outline: none;
+    box-shadow: none;
+    opacity: 1.0;
+}}
+
+.sr-panel {{
     background-color: {c['bg']};
     background: {c['bg']};
     color: {c['fg']};
     border: 1px solid {c['sel']};
     outline: none;
     box-shadow: none;
-    opacity: 1.0;
+    opacity: 1;
+    transform: translateX(0px);
+    transition:
+        transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
+        opacity 210ms ease-out;
+}}
+
+.sr-panel.entering {{
+    opacity: 0;
+    transform: translateX(48px);
+}}
+
+.sr-panel.leaving {{
+    opacity: 0;
+    transform: translateX(54px);
+    transition:
+        transform 200ms ease-in,
+        opacity 180ms ease-in;
 }}
 
 scrolledwindow, viewport, box, grid {{
@@ -669,6 +696,8 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
         self._gsr_proc: subprocess.Popen | None = None
         self._active_file: str = ""
         self._active_start_ts: float = 0.0
+        self._anim_timer_id: int = 0
+        self._is_hiding: bool = False
 
         self._build_ui()
 
@@ -697,11 +726,16 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
         _apply_affordance(btn, tip)
 
     def _build_ui(self) -> None:
+        self.panel_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.panel_box.set_css_classes(["sr-panel", "entering"])
+        self.panel_box.set_size_request(404, -1)
+
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         root.set_margin_top(16)
         root.set_margin_bottom(16)
         root.set_margin_start(18)
         root.set_margin_end(18)
+        self.panel_box.append(root)
 
         # 1. Header: SCREEN RECORDER  [READY/REC] [Folder]
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1003,7 +1037,7 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
         out_frame.append(btn_pick)
         root.append(out_frame)
 
-        self.set_child(root)
+        self.set_child(self.panel_box)
 
     def _active_monitor_info(self) -> dict:
         sel = self.cfg.get("monitor") or ""
@@ -1224,8 +1258,8 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
         summary = self._profile_summary()
         mon = self._active_monitor_info()["name"]
 
-        # Hide panel immediately as requested
-        self.hide_panel()
+        # Hide panel immediately without exit-slide ghosting into first recorded frame
+        self.hide_panel(instant=True)
 
         def _launch_worker():
             region_arg = None
@@ -1259,7 +1293,18 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
             cmd.extend(["-fm", str(cfg.get("frame_mode", "cfr"))])
             cmd.extend(["-k", str(cfg.get("codec", "hevc"))])
             cmd.extend(["-q", str(cfg.get("quality", "very_high"))])
-            cmd.extend(["-encoder", "gpu"])
+            cmd.extend(["-encoder", "gpu", "-tune", "performance", "-keyint", "2"])
+            # Enable Intel fixed-function VDENC low-power pipeline on Intel VA-API GPUs
+            # to eliminate multi-second 120 FPS encoder stalls while staying universal on AMD/NVIDIA.
+            try:
+                has_intel = any(
+                    Path(vp).read_text(encoding="utf-8", errors="ignore").strip().lower() == "0x8086"
+                    for vp in Path("/sys/class/drm").glob("card*/device/vendor")
+                )
+            except OSError:
+                has_intel = False
+            if has_intel:
+                cmd.extend(["-low-power", "yes"])
             cmd.extend(["-cursor", "yes" if cfg.get("cursor", True) else "no"])
 
             if cfg.get("desktop_audio", True):
@@ -1375,15 +1420,57 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
             except ProcessLookupError:
                 pass
 
+    def _cancel_anim_timer(self) -> None:
+        if self._anim_timer_id:
+            GLib.source_remove(self._anim_timer_id)
+            self._anim_timer_id = 0
+
     def show_panel(self) -> None:
+        self._cancel_anim_timer()
+        self._is_hiding = False
         self._refresh_all()
+        self.panel_box.remove_css_class("leaving")
+        self.panel_box.add_css_class("entering")
         self.set_visible(True)
         self.present()
         close_other_modals()
-        GLib.idle_add(lambda: (self.btn_rec_action.grab_focus(), False)[1])
 
-    def hide_panel(self) -> None:
-        self.set_visible(False)
+        def _slide_in() -> bool:
+            self._anim_timer_id = 0
+            if not self._is_hiding:
+                self.panel_box.remove_css_class("entering")
+                self.btn_rec_action.grab_focus()
+            return False
+
+        self._anim_timer_id = GLib.timeout_add(16, _slide_in)
+
+    def hide_panel(self, instant: bool = False) -> None:
+        if not self.get_visible():
+            self._is_hiding = False
+            return
+        self._cancel_anim_timer()
+        if instant:
+            self._is_hiding = False
+            self.panel_box.remove_css_class("leaving")
+            self.panel_box.add_css_class("entering")
+            self.set_visible(False)
+            return
+        if self._is_hiding:
+            return
+        self._is_hiding = True
+        self.panel_box.remove_css_class("entering")
+        self.panel_box.add_css_class("leaving")
+
+        def _finish_hide() -> bool:
+            self._anim_timer_id = 0
+            if self._is_hiding:
+                self._is_hiding = False
+                self.set_visible(False)
+                self.panel_box.remove_css_class("leaving")
+                self.panel_box.add_css_class("entering")
+            return False
+
+        self._anim_timer_id = GLib.timeout_add(205, _finish_hide)
 
 
 class ScreenRecorderApp(Gtk.Application):
@@ -1466,7 +1553,7 @@ class ScreenRecorderApp(Gtk.Application):
                     if (now - self._last_toggle_ts) < 0.12:
                         continue
                     self._last_toggle_ts = now
-                    if self.window.get_visible():
+                    if self.window.get_visible() and not self.window._is_hiding:
                         self.window.hide_panel()
                     else:
                         self.window.show_panel()

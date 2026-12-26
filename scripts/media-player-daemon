@@ -567,6 +567,94 @@ class BarIconBtn(Gtk.Button):
         self._sync_icon()
 
 
+class RecDotCell(Gtk.DrawingArea):
+    """Exact 34x30 top-bar recording indicator cell: flush 1px #242424 borders and blinking 8x8 #ff4d4d dot."""
+
+    def __init__(self, on_click):
+        super().__init__()
+        self._on_click = on_click
+        self._has_media = False
+        self._hovered = False
+        self._pressed = False
+        self._dot_alpha = 1.0
+
+        self.set_size_request(34, BAR_HEIGHT)
+        self.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        self.set_tooltip_text("Recording active · Click to open Screen Recorder")
+        set_accessible_label(self, "Screen recording active")
+        self.set_draw_func(self._draw)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_enter)
+        motion.connect("leave", self._on_leave)
+        self.add_controller(motion)
+
+        click = Gtk.GestureClick()
+        click.set_button(1)
+        click.connect("pressed", self._on_press)
+        click.connect("released", self._on_release)
+        click.connect("cancel", self._on_cancel)
+        self.add_controller(click)
+
+    def set_has_media(self, has_media: bool) -> None:
+        if has_media != self._has_media:
+            self._has_media = has_media
+            self.queue_draw()
+
+    def set_dot_alpha(self, alpha: float) -> None:
+        if abs(alpha - self._dot_alpha) > 1e-3:
+            self._dot_alpha = alpha
+            self.queue_draw()
+
+    def _on_enter(self, *_):
+        self._hovered = True
+        self.queue_draw()
+
+    def _on_leave(self, *_):
+        self._hovered = False
+        self._pressed = False
+        self.queue_draw()
+
+    def _on_press(self, *_):
+        self._pressed = True
+        self.queue_draw()
+
+    def _on_release(self, _gesture, _n_press, x, y):
+        was = self._pressed
+        self._pressed = False
+        self.queue_draw()
+        if was and 0 <= x <= self.get_width() and 0 <= y <= self.get_height():
+            self._on_click()
+
+    def _on_cancel(self, *_):
+        self._pressed = False
+        self.queue_draw()
+
+    def _draw(self, _area, cr, width, height):
+        # Fill exact 30px height flush with Waybar (zero CSS border overhang)
+        if self._hovered or self._pressed:
+            cr.set_source_rgb(22 / 255.0, 22 / 255.0, 22 / 255.0)
+        else:
+            cr.set_source_rgb(0.0, 0.0, 0.0)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        # Crisp 1px borders flush with top-bar bottom line at y = height - 1
+        cr.set_source_rgb(36 / 255.0, 36 / 255.0, 36 / 255.0)
+        if not self._has_media:
+            cr.rectangle(0, 0, 1, height)
+        cr.rectangle(width - 1, 0, 1, height)
+        cr.rectangle(0, height - 1, width, 1)
+        cr.fill()
+
+        # Centered 8x8 crisp square red indicator inside the 29px content area
+        dot_x = int(round((width - 8) / 2.0))
+        dot_y = int(round((height - 1 - 8) / 2.0))
+        cr.set_source_rgba(1.0, 77 / 255.0, 77 / 255.0, self._dot_alpha)
+        cr.rectangle(dot_x, dot_y, 8, 8)
+        cr.fill()
+
+
 class MediaBarWindow(Gtk.Window):
     """Layer-Shell top-bar media pill with slow slide-right/slide-left and spinning platform logo."""
 
@@ -657,20 +745,8 @@ class MediaBarWindow(Gtk.Window):
         self.drawer_clip.put(self.drawer_inner, 0, 0)
         outer.append(self.drawer_clip)
 
-        # Minimal blinking red dot recording indicator (zero timer text; aligns right of workspaces or media)
-        self.btn_rec = Gtk.Button()
-        self.btn_rec.set_css_classes(["bar-rec-dot-btn"])
-        self.btn_rec.set_size_request(34, 30)
-        self.btn_rec.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
-        self.btn_rec.set_tooltip_text("Recording active · Click to open Screen Recorder")
-        set_accessible_label(self.btn_rec, "Screen recording active")
-        self.btn_rec.connect("clicked", lambda _b: self._on_rec_clicked())
-        self.rec_dot = Gtk.Box()
-        self.rec_dot.set_css_classes(["bar-rec-dot"])
-        self.rec_dot.set_size_request(8, 8)
-        self.rec_dot.set_halign(Gtk.Align.CENTER)
-        self.rec_dot.set_valign(Gtk.Align.CENTER)
-        self.btn_rec.set_child(self.rec_dot)
+        # Minimal blinking red dot recording indicator (exact 34x30px flush with top bar)
+        self.btn_rec = RecDotCell(self._on_rec_clicked)
         self.btn_rec.set_visible(False)
         outer.append(self.btn_rec)
 
@@ -796,10 +872,7 @@ class MediaBarWindow(Gtk.Window):
             self._rec_blink_timer_id = 0
             return GLib.SOURCE_REMOVE
         self._rec_blink_on = not self._rec_blink_on
-        if self._rec_blink_on:
-            self.rec_dot.set_css_classes(["bar-rec-dot"])
-        else:
-            self.rec_dot.set_css_classes(["bar-rec-dot", "is-dim"])
+        self.btn_rec.set_dot_alpha(1.0 if self._rec_blink_on else 0.18)
         return GLib.SOURCE_CONTINUE
 
     def set_recording_state(self, active: bool, app_id: str, pid: int | None, elapsed_sec: int) -> None:
@@ -814,7 +887,7 @@ class MediaBarWindow(Gtk.Window):
             self.btn_rec.set_visible(True)
             if not self._rec_blink_timer_id:
                 self._rec_blink_on = True
-                self.rec_dot.set_css_classes(["bar-rec-dot"])
+                self.btn_rec.set_dot_alpha(1.0)
                 self._rec_blink_timer_id = GLib.timeout_add(550, self._on_rec_blink_tick)
             self.ensure_above_waybar()
             if not self.get_visible():
@@ -824,7 +897,7 @@ class MediaBarWindow(Gtk.Window):
             if self._rec_blink_timer_id:
                 GLib.source_remove(self._rec_blink_timer_id)
                 self._rec_blink_timer_id = 0
-            self.rec_dot.set_css_classes(["bar-rec-dot"])
+            self.btn_rec.set_dot_alpha(1.0)
             if self._target <= 0.0 and self._progress <= 0.001 and self.get_visible():
                 self.set_visible(False)
 
@@ -888,10 +961,7 @@ class MediaBarWindow(Gtk.Window):
 
         rec_w = 0
         if self._rec_active and self.btn_rec.get_visible():
-            if icon_w > 0 or drawer_w > 0:
-                self.btn_rec.set_css_classes(["bar-rec-dot-btn", "has-media"])
-            else:
-                self.btn_rec.set_css_classes(["bar-rec-dot-btn"])
+            self.btn_rec.set_has_media(icon_w > 0 or drawer_w > 0)
             rec_w = 34
 
         vis_w = icon_w + drawer_w + rec_w
