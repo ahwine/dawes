@@ -1,0 +1,42 @@
+diff --git a/src/utils/screengrabber.cpp b/src/utils/screengrabber.cpp
+index 2a1648e..e570486 100644
+--- a/src/utils/screengrabber.cpp
++++ b/src/utils/screengrabber.cpp
+@@ -7,6 +7,9 @@
+ #include "utils/systemnotification.h"
+ 
+ #include <QApplication>
++#include <QDateTime>
++#include <QFile>
++#include <QFileInfo>
+ #include <QEventLoop>
+ #include <QGuiApplication>
+ #include <QHBoxLayout>
+@@ -306,6 +309,27 @@ QPixmap ScreenGrabber::grabEntireDesktop(bool& ok, int preSelectedMonitor)
+     int wid = 0;
+     QPixmap screenshot;
+ 
++    // Seamless frozen-frame handoff from snipping-tool: skip slow portal re-capture
++    const QString precapPath = QStringLiteral("/tmp/flameshot-precaptured.png");
++    QFileInfo precapInfo(precapPath);
++    if (precapInfo.exists() && precapInfo.isFile()) {
++        qint64 ageMs = precapInfo.lastModified().msecsTo(QDateTime::currentDateTime());
++        if (ageMs >= -2000 && ageMs <= 10000) {
++            QPixmap pre(precapPath);
++            QFile::remove(precapPath);
++            if (!pre.isNull()) {
++                QScreen* scr = QGuiApplication::primaryScreen();
++                if (scr) {
++                    pre.setDevicePixelRatio(scr->devicePixelRatio());
++                }
++                ok = true;
++                return pre;
++            }
++        } else {
++            QFile::remove(precapPath);
++        }
++    }
++
+ #if defined(Q_OS_MACOS)
+     QScreen* currentScreen = QGuiAppCurrentScreen().currentScreen();
+     if (!currentScreen) {
