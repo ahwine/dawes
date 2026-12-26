@@ -35,47 +35,78 @@ static void install_css_once(void) {
 
     GtkCssProvider *prov = gtk_css_provider_new();
     const char *css =
-        /* Match Thunar #location-toolbar breadcrumb buttons exactly */
-        "filechooser pathbar button,"
-        "dialog pathbar button,"
-        "window pathbar button {"
+        /* Exact Thunar #location-toolbar bar styling */
+        "filechooser .path-bar,"
+        "dialog .path-bar,"
+        "window .path-bar {"
+        "  background-color: #000000;"
+        "  padding: 0px;"
+        "  margin: 0px;"
+        "  min-height: 28px;"
+        "}"
+        "filechooser .path-bar button,"
+        "filechooser .path-bar togglebutton,"
+        "dialog:not(.thunar-custom-modal) .path-bar button,"
+        "dialog:not(.thunar-custom-modal) .path-bar togglebutton,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) .path-bar button,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) .path-bar togglebutton {"
         "  background-color: transparent;"
         "  background-image: none;"
         "  color: #cfcfcf;"
         "  border: 1px solid transparent;"
         "  border-radius: 0px;"
         "  box-shadow: none;"
-        "  padding: 2px 7px;"
+        "  padding: 2px 8px;"
         "  margin: 0px 2px;"
         "  min-height: 24px;"
         "  min-width: 24px;"
+        "  font-size: 8.5pt;"
         "}"
-        "filechooser pathbar button:hover,"
-        "dialog pathbar button:hover,"
-        "window pathbar button:hover {"
+        "filechooser .path-bar button:hover,"
+        "filechooser .path-bar togglebutton:hover,"
+        "dialog:not(.thunar-custom-modal) .path-bar button:hover,"
+        "dialog:not(.thunar-custom-modal) .path-bar togglebutton:hover,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) .path-bar button:hover,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) .path-bar togglebutton:hover {"
         "  background-color: #0d0d0d;"
         "  border-color: #3a3a3a;"
         "  color: #f2f2f2;"
         "}"
-        "filechooser pathbar button:checked,"
-        "filechooser pathbar button:active,"
-        "dialog pathbar button:checked,"
-        "dialog pathbar button:active,"
-        "window pathbar button:checked,"
-        "window pathbar button:active {"
+        "filechooser .path-bar button:checked,"
+        "filechooser .path-bar button:active,"
+        "filechooser .path-bar togglebutton:checked,"
+        "filechooser .path-bar togglebutton:active,"
+        "dialog:not(.thunar-custom-modal) .path-bar button:checked,"
+        "dialog:not(.thunar-custom-modal) .path-bar togglebutton:checked,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) .path-bar button:checked,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) .path-bar togglebutton:checked {"
         "  background-color: #1c1c1c;"
         "  border-color: #f2f2f2;"
         "  color: #f2f2f2;"
         "  font-weight: 600;"
         "}"
-        "filechooser pathbar button:disabled,"
-        "dialog pathbar button:disabled,"
-        "window pathbar button:disabled {"
-        "  color: #4a4a4a;"
-        "  background-color: transparent;"
-        "  border-color: transparent;"
+        /* Hide disabled < / > pathbar scroll arrows just like Thunar */
+        "filechooser .path-bar button.slider-button:disabled,"
+        "dialog:not(.thunar-custom-modal) .path-bar button.slider-button:disabled,"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) .path-bar button.slider-button:disabled {"
+        "  min-width: 0px;"
+        "  min-height: 0px;"
+        "  padding: 0px;"
+        "  margin: 0px;"
+        "  border: none;"
+        "  opacity: 0;"
         "}"
-        /* Seamless borderless full-width clickable area + right-aligned [✎] pencil icon */
+        /* Keep compact height on the entire pathbar row (matches Thunar 32px toolbar) */
+        "filechooser #hypr-fc-pbrow,"
+        "dialog #hypr-fc-pbrow,"
+        "window #hypr-fc-pbrow {"
+        "  background-color: #000000;"
+        "  border-bottom: 1px solid #1c1c1c;"
+        "  padding: 3px 6px;"
+        "  margin: 0px;"
+        "  min-height: 30px;"
+        "}"
+        /* Seamless borderless full-width clickable area + far-right [✎] pencil icon */
         "filechooser #hypr-fc-editbtn,"
         "dialog:not(.thunar-custom-modal) #hypr-fc-editbtn,"
         "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) #hypr-fc-editbtn {"
@@ -85,14 +116,14 @@ static void install_css_once(void) {
         "  border-radius: 0px;"
         "  box-shadow: none;"
         "  color: #cfcfcf;"
-        "  padding: 0px 10px 0px 4px;"
+        "  padding: 0px 8px 0px 4px;"
         "  margin: 0px;"
-        "  min-height: 28px;"
+        "  min-height: 26px;"
         "}"
         "filechooser #hypr-fc-editbtn:hover,"
         "dialog:not(.thunar-custom-modal) #hypr-fc-editbtn:hover,"
         "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) #hypr-fc-editbtn:hover {"
-        "  background-color: #0e0e0e;"
+        "  background-color: #0d0d0d;"
         "  border: none;"
         "  color: #ffffff;"
         "}"
@@ -105,8 +136,8 @@ static void install_css_once(void) {
         "  border-radius: 0px;"
         "  box-shadow: none;"
         "  padding: 0px 6px 0px 8px;"
-        "  margin: 0px;"
-        "  min-height: 28px;"
+        "  margin: 2px 6px;"
+        "  min-height: 26px;"
         "}"
         "filechooser #hypr-fc-locframe.error,"
         "dialog #hypr-fc-locframe.error,"
@@ -129,7 +160,7 @@ static void install_css_once(void) {
         "  caret-color: #f2f2f2;"
         "  padding: 2px 4px;"
         "  margin: 0px;"
-        "  min-height: 24px;"
+        "  min-height: 22px;"
         "  font-family: \"JetBrainsMono Nerd Font\", monospace;"
         "  font-size: 8.5pt;"
         "}"
@@ -452,22 +483,28 @@ static void attach_pathbar(GtkFileChooserWidget *fc) {
     st->revealer = rev;
     st->stack = stk;
 
-    /* 1. Add full-width clickable bar + right-aligned pencil icon [ ✎ ] beside breadcrumbs (matches Thunar) */
+    gtk_widget_set_name(pathbar_box, "hypr-fc-pbrow");
+
+    /* 1. Add full-width clickable bar + far-right pencil icon [ ✎ ] beside breadcrumbs (matches Thunar) */
     GtkWidget *edit_btn = gtk_button_new();
     gtk_widget_set_name(edit_btn, "hypr-fc-editbtn");
     gtk_button_set_relief(GTK_BUTTON(edit_btn), GTK_RELIEF_NONE);
     gtk_widget_set_can_focus(edit_btn, FALSE);
     gtk_widget_set_hexpand(edit_btn, TRUE);
     gtk_widget_set_halign(edit_btn, GTK_ALIGN_FILL);
+    gtk_widget_set_valign(edit_btn, GTK_ALIGN_CENTER);
     gtk_widget_set_tooltip_text(edit_btn, "Click to type or paste folder path (Ctrl+L)");
 
     GtkWidget *btn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_hexpand(btn_box, TRUE);
+    gtk_widget_set_halign(btn_box, GTK_ALIGN_FILL);
+    GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(spacer, TRUE);
     GtkWidget *edit_icon = gtk_image_new_from_icon_name("document-edit-symbolic", GTK_ICON_SIZE_MENU);
     gtk_image_set_pixel_size(GTK_IMAGE(edit_icon), 14);
     gtk_widget_set_halign(edit_icon, GTK_ALIGN_END);
     gtk_widget_set_valign(edit_icon, GTK_ALIGN_CENTER);
-    gtk_widget_set_hexpand(edit_icon, TRUE);
+    gtk_box_pack_start(GTK_BOX(btn_box), spacer, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(btn_box), edit_icon, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(edit_btn), btn_box);
 
@@ -475,8 +512,10 @@ static void attach_pathbar(GtkFileChooserWidget *fc) {
     gtk_box_pack_start(GTK_BOX(pathbar_box), edit_btn, TRUE, TRUE, 0);
     GList *pb_kids = gtk_container_get_children(GTK_CONTAINER(pathbar_box));
     if (pb_kids && pb_kids->data) {
-        gtk_widget_set_hexpand(GTK_WIDGET(pb_kids->data), FALSE);
-        gtk_box_set_child_packing(GTK_BOX(pathbar_box), GTK_WIDGET(pb_kids->data), FALSE, FALSE, 0, GTK_PACK_START);
+        GtkWidget *pb = GTK_WIDGET(pb_kids->data);
+        gtk_widget_set_hexpand(pb, FALSE);
+        gtk_widget_set_valign(pb, GTK_ALIGN_CENTER);
+        gtk_box_set_child_packing(GTK_BOX(pathbar_box), pb, FALSE, FALSE, 0, GTK_PACK_START);
         gtk_box_reorder_child(GTK_BOX(pathbar_box), edit_btn, 1);
     }
     g_list_free(pb_kids);
