@@ -2,7 +2,7 @@
 ConditionEnvironment=XDG_CURRENT_DESKTOP=Hyprland
 Description=Hyprland Control Center Daemon
 PartOf=graphical-session.target
-After=graphical-session.target
+After=graphical-session.target hypr-gamma-daemon.service
 
 [Service]
 Type=simple
