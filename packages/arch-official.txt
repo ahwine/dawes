@@ -12,6 +12,7 @@ wl-clipboard
 cliphist
 grim
 slurp
+gpu-screen-recorder
 obs-studio
 flameshot
 brightnessctl
@@ -71,3 +72,4 @@ base-devel
 gcc
 make
 pkgconf
+wayland
