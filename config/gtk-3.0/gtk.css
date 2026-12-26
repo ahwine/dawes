@@ -159,18 +159,22 @@ window.thunar,
     transition: background-color 90ms linear, border-color 90ms linear, color 90ms linear;
 }
 
+.thunar .path-bar button.path-bar-button {
+    margin: 0px 2px 0px 0px;
+}
+
 /* Always-visible location edit bar box on the right of Thunar path-bar */
+.thunar .path-bar button:not(.toggle):not(.path-bar-button):not(:disabled),
 .thunar .path-bar > button:last-child,
-.thunar .path-bar button.path-bar-filler,
-.thunar .path-bar button.location-button:last-child {
+.thunar .path-bar button.path-bar-filler {
     background-color: #050505;
     border: 1px solid #2e2e2e;
     color: #cfcfcf;
 }
 
+.thunar .path-bar button:not(.toggle):not(.path-bar-button):not(:disabled):hover,
 .thunar .path-bar > button:last-child:hover,
-.thunar .path-bar button.path-bar-filler:hover,
-.thunar .path-bar button.location-button:last-child:hover {
+.thunar .path-bar button.path-bar-filler:hover {
     background-color: #0d0d0d;
     border-color: #5c5c5c;
     color: #ffffff;
