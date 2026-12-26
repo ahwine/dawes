@@ -1,30 +1,50 @@
 #!/usr/bin/env python3
 """
-Wayland two-mode Flameshot launcher:
-- CTRL + C: clipboard-only (saveAfterCopy=false), shows Dunst notification + preview thumbnail
-- CTRL + S: saves PNG to ~/Pictures/Screenshots, shows Dunst notification + preview thumbnail
+Wayland Multi-Mode Screenshot Tool for Hyprland (Super + Shift + S / Print).
+
+Default workflow:
+- Immediately enters Flameshot GUI (Rectangle mode active by default) with zero extra prompt.
+- Once Flameshot's overlay maps (so the mode bar is never captured in the frozen background),
+  shows a compact top-center monochrome SVG-icon-only floating mode bar (Layer.OVERLAY):
+    [Rectangle (active)] | [Window] | [Fullscreen] | [Freeform] | [Cancel]
+- Switching to Window closes Flameshot's dimmed overlay, dims only non-hovered areas while
+  keeping the hovered window clear, and captures the chosen window cleanly (no bar in shot).
+- Switching to Fullscreen closes Flameshot's dimmed overlay & bar completely, waits for unmap,
+  and captures a clean fullscreen screenshot (no dim overlay, no bar in shot).
+- Switching to Freeform closes Flameshot's dimmed overlay & bar, freezes a clean frame, and
+  opens a full-screen interactive lasso overlay that reveals the selected freeform region and
+  saves/copies the transparent-masked polygon PNG.
 """
 
+from __future__ import annotations
+
+import ctypes
+import datetime
+import json
+import math
 import os
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import time
-import ctypes
 from pathlib import Path
 
 SHOT_DIR = Path.home() / "Pictures/Screenshots"
 PREVIEW_PNG = Path("/tmp/flameshot-clipboard-preview.png")
+FREEFORM_SRC_PNG = Path("/tmp/snip-freeform-src.png")
 PID_FILE = Path("/tmp/flameshot-snip-watch.pid")
+BAR_PID_FILE = Path("/tmp/flameshot-snip-bar.pid")
+MODE_RESULT_FILE = Path("/tmp/flameshot-snip-mode.txt")
 
 IN_CLOSE_WRITE = 0x00000008
 IN_MOVED_TO = 0x00000080
 
 
-def stop_previous_watcher():
+def stop_previous_watcher() -> None:
     if PID_FILE.exists():
         try:
             old_pid = int(PID_FILE.read_text().strip())
@@ -32,9 +52,73 @@ def stop_previous_watcher():
                 os.kill(old_pid, signal.SIGTERM)
         except Exception:
             pass
+        PID_FILE.unlink(missing_ok=True)
 
 
-def ensure_flameshot_daemon():
+def stop_existing_bar() -> bool:
+    """Close any running floating mode bar. Returns True if one was active."""
+    closed = False
+    if BAR_PID_FILE.exists():
+        try:
+            old_pid = int(BAR_PID_FILE.read_text().strip())
+            if old_pid > 1 and old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGTERM)
+                closed = True
+        except ProcessLookupError:
+            pass
+        except Exception:
+            pass
+        BAR_PID_FILE.unlink(missing_ok=True)
+    return closed
+
+
+def find_flameshot_windows() -> list[tuple[str, int]]:
+    try:
+        r = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=0.5)
+        if r.returncode != 0 or not r.stdout.strip():
+            return []
+        clients = json.loads(r.stdout)
+        return [
+            (str(c.get("address")), int(c.get("pid") or 0))
+            for c in clients
+            if str(c.get("class") or "") in ("flameshot", "org.flameshot.Flameshot") and c.get("address")
+        ]
+    except Exception:
+        return []
+
+
+def close_flameshot_gui_windows(wait: bool = True) -> bool:
+    """Close only Flameshot's GUI capture overlay window without killing the background daemon."""
+    wins = find_flameshot_windows()
+    if not wins:
+        return False
+    for addr, pid in wins:
+        killed = False
+        if pid > 1:
+            try:
+                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "ignore")
+                if "gui" in cmd.split("\x00"):
+                    os.kill(pid, signal.SIGTERM)
+                    killed = True
+            except OSError:
+                pass
+        if not killed:
+            subprocess.run(
+                ["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+            )
+    if wait:
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            if not find_flameshot_windows():
+                break
+            time.sleep(0.025)
+    return True
+
+
+def ensure_flameshot_daemon() -> None:
     if subprocess.run(["pgrep", "-x", "flameshot"], stdout=subprocess.DEVNULL).returncode != 0:
         env = dict(os.environ, QT_QPA_PLATFORM="wayland")
         subprocess.Popen(
@@ -52,7 +136,7 @@ def ensure_flameshot_daemon():
             time.sleep(0.05)
 
 
-def send_preview_notification(img_path: Path, title: str, body: str, saved_path: Path | None = None):
+def send_preview_notification(img_path: Path, title: str, body: str, saved_path: Path | None = None) -> None:
     cmd = [
         "notify-send",
         "-a",
@@ -69,14 +153,35 @@ def send_preview_notification(img_path: Path, title: str, body: str, saved_path:
     else:
         cmd.extend(["-c", "screenshot.copied"])
     cmd.extend([title, body])
-    subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def watch_capture_event():
+def make_screenshot_path() -> Path:
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    cand = SHOT_DIR / f"Screenshot_{stamp}.png"
+    idx = 1
+    while cand.exists():
+        cand = SHOT_DIR / f"Screenshot_{stamp}_{idx}.png"
+        idx += 1
+    return cand
+
+
+def copy_png_to_clipboard(img_path: Path) -> None:
+    try:
+        with open(img_path, "rb") as f:
+            subprocess.Popen(
+                ["wl-copy", "--type", "image/png"],
+                stdin=f,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except OSError:
+        pass
+
+
+def watch_capture_event() -> None:
     PID_FILE.write_text(str(os.getpid()))
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     ifd = libc.inotify_init1(0o0004000)  # IN_NONBLOCK
@@ -93,7 +198,6 @@ def watch_capture_event():
     )
     os.set_blocking(wl_proc.stdout.fileno(), False)
 
-    # Drain initial startup emission if clipboard already holds an image
     time.sleep(0.12)
     try:
         while wl_proc.stdout.readline():
@@ -142,7 +246,6 @@ def watch_capture_event():
 
             if copied_event:
                 time.sleep(0.08)
-                # Confirm no file was just written into SHOT_DIR
                 if ifd >= 0:
                     try:
                         extra = os.read(ifd, 4096)
@@ -195,13 +298,12 @@ def watch_capture_event():
             pass
 
 
-def prepare_hyprland_capture():
+def prepare_hyprland_capture() -> None:
     """Save active fullscreen state and disable Hyprland cursor warp while Flameshot opens."""
     try:
         r = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=0.5)
         fs_lua = "_G._flameshot_restore_fs = nil"
         if r.returncode == 0 and r.stdout.strip():
-            import json
             win = json.loads(r.stdout)
             fs = int(win.get("fullscreen", 0) or 0)
             addr = str(win.get("address", "") or "")
@@ -222,11 +324,10 @@ def prepare_hyprland_capture():
         pass
 
 
-def restore_hyprland_nowarps():
+def restore_hyprland_nowarps() -> None:
     """Fallback cleanup if Flameshot exits without triggering window.close."""
     try:
-        import socket as _sock
-        with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(0.1)
             s.connect("/tmp/hypr-notif-popup.sock")
             s.sendall(b"resume\n")
@@ -246,18 +347,510 @@ def restore_hyprland_nowarps():
         pass
 
 
-def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "--watch-only":
-        watch_capture_event()
+def get_focused_monitor() -> dict:
+    try:
+        r = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=0.6)
+        if r.returncode == 0 and r.stdout.strip():
+            mons = json.loads(r.stdout)
+            sel = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+            if sel:
+                return sel
+    except Exception:
+        pass
+    return {"name": "eDP-1", "width": 1920, "height": 1080, "x": 0, "y": 0, "scale": 1.0}
+
+
+def capture_fullscreen_clean() -> None:
+    """Capture the focused monitor with zero dim overlay and zero mode bar."""
+    stop_previous_watcher()
+    mon = get_focused_monitor()
+    mon_name = str(mon.get("name") or "")
+    out_path = make_screenshot_path()
+    cmd = ["grim"]
+    if mon_name:
+        cmd.extend(["-o", mon_name])
+    cmd.append(str(out_path))
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+        copy_png_to_clipboard(out_path)
+        send_preview_notification(
+            out_path,
+            "Screenshot Saved",
+            f"Saved: Pictures/Screenshots/{out_path.name}",
+            saved_path=out_path,
+        )
+
+
+def capture_window_clean() -> None:
+    """Dim only non-hovered areas while keeping the hovered window clear, then capture cleanly."""
+    stop_previous_watcher()
+    try:
+        ws_r = subprocess.run(["hyprctl", "activeworkspace", "-j"], capture_output=True, text=True, timeout=0.5)
+        active_ws = json.loads(ws_r.stdout).get("id") if ws_r.returncode == 0 and ws_r.stdout.strip() else None
+        cl_r = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=0.6)
+        clients = json.loads(cl_r.stdout) if cl_r.returncode == 0 and cl_r.stdout.strip() else []
+    except Exception:
+        clients = []
+        active_ws = None
+
+    boxes = []
+    for c in clients:
+        if not c.get("mapped") or c.get("hidden"):
+            continue
+        cls = str(c.get("class") or "")
+        if cls in ("flameshot", "org.flameshot.Flameshot"):
+            continue
+        ws_id = (c.get("workspace") or {}).get("id")
+        if active_ws is not None and ws_id != active_ws and not c.get("pinned"):
+            continue
+        at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
+        if int(sz[0]) <= 10 or int(sz[1]) <= 10:
+            continue
+        title = str(c.get("title") or cls or "Window").replace("\n", " ")[:40]
+        boxes.append(f"{int(at[0])},{int(at[1])} {int(sz[0])}x{int(sz[1])} {title}")
+
+    if not boxes:
+        subprocess.Popen(
+            ["notify-send", "-a", "Flameshot", "-t", "2500", "Window Capture", "No open windows on this workspace."],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         return
 
-    if not shutil.which("flameshot"):
-        subprocess.run(
-            ["notify-send", "-a", "Flameshot", "-u", "critical", "Flameshot not installed", "Run: sudo pacman -S flameshot"]
+    # -b dims everything outside the hovered window; -s #00000000 keeps the hovered window completely bright/undimmed
+    r = subprocess.run(
+        [
+            "slurp",
+            "-r",
+            "-b", "#0000008c",
+            "-c", "#f2f2f2ff",
+            "-s", "#00000000",
+            "-w", "2",
+            "-f", "%x,%y %wx%h",
+        ],
+        input="\n".join(boxes) + "\n",
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0 or not r.stdout.strip():
+        return
+    geom = r.stdout.strip()
+    time.sleep(0.07)
+    out_path = make_screenshot_path()
+    gr = subprocess.run(["grim", "-g", geom, str(out_path)], capture_output=True, text=True)
+    if gr.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+        copy_png_to_clipboard(out_path)
+        send_preview_notification(
+            out_path,
+            "Screenshot Saved",
+            f"Saved: Pictures/Screenshots/{out_path.name}",
+            saved_path=out_path,
         )
-        sys.exit(1)
 
+
+def capture_freeform_clean() -> None:
+    """Interactive fullscreen freehand lasso capture with real-time bright cutout & transparent PNG crop."""
+    stop_previous_watcher()
+    mon = get_focused_monitor()
+    mon_name = str(mon.get("name") or "")
+    cmd = ["grim"]
+    if mon_name:
+        cmd.extend(["-o", mon_name])
+    cmd.append(str(FREEFORM_SRC_PNG))
+    gr = subprocess.run(cmd, capture_output=True, text=True)
+    if gr.returncode != 0 or not FREEFORM_SRC_PNG.is_file():
+        return
+
+    ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    import cairo
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell
+
+    src_surf = cairo.ImageSurface.create_from_png(str(FREEFORM_SRC_PNG))
+    img_w = src_surf.get_width()
+    img_h = src_surf.get_height()
+
+    points: list[tuple[float, float]] = []
+    state = {"dragging": False, "saved": None}
+
+    app = Gtk.Application(application_id=None)
+
+    def _on_sigterm():
+        app.quit()
+        return GLib.SOURCE_REMOVE
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _on_sigterm)
+
+    def on_activate(a):
+        win = Gtk.ApplicationWindow(application=a)
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_namespace(win, "hypr-snip-freeform")
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        for edge in (
+            Gtk4LayerShell.Edge.TOP,
+            Gtk4LayerShell.Edge.BOTTOM,
+            Gtk4LayerShell.Edge.LEFT,
+            Gtk4LayerShell.Edge.RIGHT,
+        ):
+            Gtk4LayerShell.set_anchor(win, edge, True)
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+
+        area = Gtk.DrawingArea()
+        area.set_hexpand(True)
+        area.set_vexpand(True)
+        area.set_cursor_from_name("crosshair")
+
+        def draw_cb(_area, cr, w, h):
+            if w <= 0 or h <= 0:
+                return
+            sx = w / max(1, img_w)
+            sy = h / max(1, img_h)
+
+            # Base dimmed desktop
+            cr.save()
+            cr.scale(sx, sy)
+            cr.set_source_surface(src_surf, 0, 0)
+            cr.paint()
+            cr.restore()
+
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.54)
+            cr.rectangle(0, 0, w, h)
+            cr.fill()
+
+            if len(points) >= 2:
+                # Reveal bright undimmed desktop inside the freeform polygon
+                cr.save()
+                cr.move_to(points[0][0], points[0][1])
+                for px, py in points[1:]:
+                    cr.line_to(px, py)
+                cr.close_path()
+                cr.clip()
+                cr.scale(sx, sy)
+                cr.set_source_surface(src_surf, 0, 0)
+                cr.paint()
+                cr.restore()
+
+                # Crisp white lasso outline
+                cr.set_source_rgba(0.95, 0.95, 0.95, 1.0)
+                cr.set_line_width(2.0)
+                cr.move_to(points[0][0], points[0][1])
+                for px, py in points[1:]:
+                    cr.line_to(px, py)
+                if len(points) >= 3:
+                    cr.close_path()
+                cr.stroke()
+
+        area.set_draw_func(draw_cb)
+
+        drag = Gtk.GestureDrag()
+        drag.set_button(1)
+        origin = [0.0, 0.0]
+
+        def on_begin(_g, x, y):
+            points.clear()
+            origin[0], origin[1] = x, y
+            points.append((x, y))
+            state["dragging"] = True
+            area.queue_draw()
+
+        def on_update(_g, ox, oy):
+            if not state["dragging"]:
+                return
+            nx, ny = origin[0] + ox, origin[1] + oy
+            if not points or math.hypot(nx - points[-1][0], ny - points[-1][1]) >= 3.0:
+                points.append((nx, ny))
+                area.queue_draw()
+
+        def on_end(_g, ox, oy):
+            if not state["dragging"]:
+                return
+            state["dragging"] = False
+            nx, ny = origin[0] + ox, origin[1] + oy
+            if not points or math.hypot(nx - points[-1][0], ny - points[-1][1]) >= 2.0:
+                points.append((nx, ny))
+
+            w = max(1, area.get_width())
+            h = max(1, area.get_height())
+            if len(points) >= 3:
+                scale_x = img_w / float(w)
+                scale_y = img_h / float(h)
+                scaled = [(px * scale_x, py * scale_y) for px, py in points]
+                min_x = max(0, int(math.floor(min(p[0] for p in scaled))))
+                min_y = max(0, int(math.floor(min(p[1] for p in scaled))))
+                max_x = min(img_w, int(math.ceil(max(p[0] for p in scaled))))
+                max_y = min(img_h, int(math.ceil(max(p[1] for p in scaled))))
+                cw = max_x - min_x
+                ch = max_y - min_y
+                if cw >= 8 and ch >= 8:
+                    out_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, cw, ch)
+                    ocr = cairo.Context(out_surf)
+                    ocr.move_to(scaled[0][0] - min_x, scaled[0][1] - min_y)
+                    for px, py in scaled[1:]:
+                        ocr.line_to(px - min_x, py - min_y)
+                    ocr.close_path()
+                    ocr.clip()
+                    ocr.set_source_surface(src_surf, -min_x, -min_y)
+                    ocr.paint()
+                    out_path = make_screenshot_path()
+                    out_surf.write_to_png(str(out_path))
+                    state["saved"] = out_path
+
+            win.set_visible(False)
+            a.quit()
+
+        drag.connect("drag-begin", on_begin)
+        drag.connect("drag-update", on_update)
+        drag.connect("drag-end", on_end)
+        area.add_controller(drag)
+
+        rclick = Gtk.GestureClick()
+        rclick.set_button(3)
+        rclick.connect("pressed", lambda *_args: (win.set_visible(False), a.quit()))
+        area.add_controller(rclick)
+
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", lambda _c, kv, _k, _s: ((win.set_visible(False), a.quit(), True)[2]) if kv == Gdk.KEY_Escape else False)
+        win.add_controller(kc)
+
+        win.set_child(area)
+        win.present()
+
+    app.connect("activate", on_activate)
+    app.run([])
+    FREEFORM_SRC_PNG.unlink(missing_ok=True)
+
+    saved_path = state.get("saved")
+    if saved_path and Path(saved_path).is_file():
+        copy_png_to_clipboard(Path(saved_path))
+        send_preview_notification(
+            Path(saved_path),
+            "Screenshot Saved",
+            f"Saved: Pictures/Screenshots/{Path(saved_path).name}",
+            saved_path=Path(saved_path),
+        )
+
+
+def run_floating_mode_bar() -> None:
+    """
+    Show a compact SVG-icon-only mode bar (Layer.OVERLAY) floating above Flameshot's
+    dimmed Rectangle UI. KeyboardMode.NONE keeps Esc / Ctrl+C / Ctrl+S routed straight
+    to Flameshot, and the bar auto-closes the instant Flameshot's overlay exits.
+    """
+    ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Gtk4LayerShell
+
+    BAR_PID_FILE.write_text(str(os.getpid()))
+    MODE_RESULT_FILE.unlink(missing_ok=True)
+
+    css = b"""
+    * { font-family: 'JetBrainsMono Nerd Font', monospace; border-radius: 0px; }
+    window, window.background { background: transparent; border: none; box-shadow: none; }
+    .snip-bar {
+        background-color: #0a0a0a;
+        border: 1px solid #3a3a3a;
+    }
+    .snip-btn {
+        background-color: transparent;
+        border: none;
+        border-right: 1px solid #242424;
+        padding: 0;
+        min-width: 38px;
+        min-height: 34px;
+        box-shadow: none;
+    }
+    .snip-btn:hover {
+        background-color: #202020;
+    }
+    .snip-btn.is-active {
+        background-color: #f2f2f2;
+    }
+    .snip-btn.is-active:hover {
+        background-color: #ffffff;
+    }
+    .snip-close {
+        background-color: transparent;
+        border: none;
+        padding: 0;
+        min-width: 36px;
+        min-height: 34px;
+        box-shadow: none;
+    }
+    .snip-close:hover {
+        background-color: #dc2626;
+    }
+    """
+
+    ICONS = {
+        "rect": (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+            'fill="none" stroke="COL" stroke-width="2" stroke-dasharray="4 3" stroke-linecap="square">'
+            '<rect x="3" y="4" width="18" height="16"/></svg>'
+        ),
+        "window": (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+            'fill="none" stroke="COL" stroke-width="2" stroke-linecap="square">'
+            '<rect x="3" y="4" width="18" height="16"/><line x1="3" y1="9" x2="21" y2="9"/>'
+            '<rect x="6" y="6" width="1.5" height="1.5" fill="COL" stroke="none"/></svg>'
+        ),
+        "full": (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+            'fill="none" stroke="COL" stroke-width="2" stroke-linecap="square">'
+            '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>'
+        ),
+        "freeform": (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+            'fill="none" stroke="COL" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter">'
+            '<path d="M6 16c-2-2-2-6 1-9s8-4 11-1 2 7-1 10-7 4-11 0z" stroke-dasharray="4 2.5"/>'
+            '<path d="M16 16l4 4"/></svg>'
+        ),
+        "close": (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" '
+            'fill="none" stroke="COL" stroke-width="2" stroke-linecap="square">'
+            '<path d="M6 6l12 12M18 6L6 18"/></svg>'
+        ),
+    }
+
+    def make_pix(kind: str, color: str) -> GdkPixbuf.Pixbuf:
+        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+        loader.write(ICONS[kind].replace("COL", color).encode("utf-8"))
+        loader.close()
+        return loader.get_pixbuf()
+
+    app = Gtk.Application(application_id=None)
+
+    def _on_sigterm():
+        app.quit()
+        return GLib.SOURCE_REMOVE
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _on_sigterm)
+
+    def on_activate(a):
+        prov = Gtk.CssProvider()
+        prov.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 100
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_namespace(win, "hypr-snip-bar")
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_margin(win, Gtk4LayerShell.Edge.TOP, 12)
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
+        # Keep keyboard events routed straight to Flameshot (Esc / Ctrl+C / Ctrl+S)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        bar.set_css_classes(["snip-bar"])
+
+        def choose_mode(mode: str):
+            if mode == "rect":
+                # Already in Flameshot Rectangle mode
+                return
+            if mode == "cancel":
+                win.set_visible(False)
+                close_flameshot_gui_windows(wait=False)
+                a.quit()
+                return
+            MODE_RESULT_FILE.write_text(mode, encoding="utf-8")
+            win.set_visible(False)
+            close_flameshot_gui_windows(wait=False)
+            a.quit()
+
+        for mode_id, tip, is_default in (
+            ("rect", "Rectangle mode (Active)", True),
+            ("window", "Window mode", False),
+            ("full", "Fullscreen mode", False),
+            ("freeform", "Freeform lasso mode", False),
+        ):
+            b = Gtk.Button()
+            b.set_css_classes(["snip-btn", "is-active"] if is_default else ["snip-btn"])
+            b.set_cursor_from_name("pointer")
+            b.set_tooltip_text(tip)
+            b.update_property([Gtk.AccessibleProperty.LABEL], [tip])
+
+            pix_idle = make_pix(mode_id, "#0a0a0a" if is_default else "#cfcfcf")
+            pix_hover = make_pix(mode_id, "#0a0a0a" if is_default else "#f2f2f2")
+            img = Gtk.Image.new_from_pixbuf(pix_idle)
+            img.set_pixel_size(16)
+            img.set_halign(Gtk.Align.CENTER)
+            img.set_valign(Gtk.Align.CENTER)
+            b.set_child(img)
+
+            mc = Gtk.EventControllerMotion()
+            mc.connect("enter", lambda _m, _x, _y, im=img, ph=pix_hover: im.set_from_pixbuf(ph))
+            mc.connect("leave", lambda _m, im=img, pi=pix_idle: im.set_from_pixbuf(pi))
+            b.add_controller(mc)
+            b.connect("clicked", lambda _b, m=mode_id: choose_mode(m))
+            bar.append(b)
+
+        btn_x = Gtk.Button()
+        btn_x.set_css_classes(["snip-close"])
+        btn_x.set_cursor_from_name("pointer")
+        btn_x.set_tooltip_text("Cancel")
+        btn_x.update_property([Gtk.AccessibleProperty.LABEL], ["Cancel screenshot"])
+        pix_x_idle = make_pix("close", "#9a9a9a")
+        pix_x_hover = make_pix("close", "#ffffff")
+        img_x = Gtk.Image.new_from_pixbuf(pix_x_idle)
+        img_x.set_pixel_size(14)
+        img_x.set_halign(Gtk.Align.CENTER)
+        img_x.set_valign(Gtk.Align.CENTER)
+        btn_x.set_child(img_x)
+        mcx = Gtk.EventControllerMotion()
+        mcx.connect("enter", lambda _m, _x, _y: img_x.set_from_pixbuf(pix_x_hover))
+        mcx.connect("leave", lambda _m: img_x.set_from_pixbuf(pix_x_idle))
+        btn_x.add_controller(mcx)
+        btn_x.connect("clicked", lambda _b: choose_mode("cancel"))
+        bar.append(btn_x)
+
+        win.set_child(bar)
+        win.present()
+
+        # Auto-exit the moment Flameshot's capture overlay closes
+        miss_count = [0]
+
+        def poll_flameshot():
+            if find_flameshot_windows():
+                miss_count[0] = 0
+                return GLib.SOURCE_CONTINUE
+            miss_count[0] += 1
+            if miss_count[0] >= 2:
+                win.set_visible(False)
+                a.quit()
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        GLib.timeout_add(140, poll_flameshot)
+
+    app.connect("activate", on_activate)
+    try:
+        app.run([])
+    finally:
+        try:
+            if BAR_PID_FILE.exists() and BAR_PID_FILE.read_text().strip() == str(os.getpid()):
+                BAR_PID_FILE.unlink()
+        except Exception:
+            pass
+
+
+def launch_default_flameshot_with_bar() -> int:
+    """
+    Launch Flameshot GUI directly in Rectangle mode, spawn the SVG mode switcher bar
+    ONLY after Flameshot has mapped (so the bar never appears inside the frozen shot),
+    and if the user switches mode (window/full/freeform), run that clean capture mode.
+    """
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    MODE_RESULT_FILE.unlink(missing_ok=True)
     prepare_hyprland_capture()
     ensure_flameshot_daemon()
     stop_previous_watcher()
@@ -271,11 +864,95 @@ def main():
     )
 
     env = dict(os.environ, QT_QPA_PLATFORM="wayland")
+    fs_proc = subprocess.Popen(["flameshot", "gui"], env=env)
+
+    # Wait until Flameshot's GUI overlay has mapped (meaning desktop frame is already frozen)
+    bar_proc = None
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline:
+        if fs_proc.poll() is not None:
+            break
+        if find_flameshot_windows():
+            bar_proc = subprocess.Popen(
+                [sys.executable, __file__, "--mode-bar"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            break
+        time.sleep(0.03)
+
     try:
-        rc = subprocess.run(["flameshot", "gui"], env=env).returncode
+        rc = fs_proc.wait()
     finally:
+        if bar_proc is not None and bar_proc.poll() is None:
+            bar_proc.terminate()
+            try:
+                bar_proc.wait(timeout=0.4)
+            except Exception:
+                bar_proc.kill()
+        stop_existing_bar()
         restore_hyprland_nowarps()
-    sys.exit(rc)
+
+    switched_mode = ""
+    if MODE_RESULT_FILE.exists():
+        try:
+            switched_mode = MODE_RESULT_FILE.read_text(encoding="utf-8").strip()
+            MODE_RESULT_FILE.unlink(missing_ok=True)
+        except Exception:
+            switched_mode = ""
+
+    if switched_mode in ("window", "full", "freeform"):
+        # Wait until BOTH Flameshot overlay and mode bar have completely unmapped
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline and find_flameshot_windows():
+            time.sleep(0.025)
+        time.sleep(0.14)
+        if switched_mode == "full":
+            capture_fullscreen_clean()
+        elif switched_mode == "window":
+            capture_window_clean()
+        elif switched_mode == "freeform":
+            capture_freeform_clean()
+        return 0
+
+    return rc
+
+
+def main() -> None:
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "--watch-only":
+        watch_capture_event()
+        return
+    if arg == "--mode-bar":
+        run_floating_mode_bar()
+        return
+
+    if not shutil.which("flameshot"):
+        subprocess.run(
+            ["notify-send", "-a", "Flameshot", "-u", "critical", "Flameshot not installed", "Run: sudo pacman -S flameshot"]
+        )
+        sys.exit(1)
+
+    if arg in ("--window", "window"):
+        capture_window_clean()
+        return
+    if arg in ("--full", "full"):
+        capture_fullscreen_clean()
+        return
+    if arg in ("--freeform", "freeform"):
+        capture_freeform_clean()
+        return
+
+    # Toggle off cleanly if user presses Super+Shift+S while screenshot UI is already open
+    had_bar = stop_existing_bar()
+    had_fs = close_flameshot_gui_windows(wait=False)
+    if had_bar or had_fs:
+        stop_previous_watcher()
+        restore_hyprland_nowarps()
+        return
+
+    sys.exit(launch_default_flameshot_with_bar())
 
 
 if __name__ == "__main__":
