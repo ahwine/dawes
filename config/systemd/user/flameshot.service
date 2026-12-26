@@ -1,0 +1,15 @@
+[Unit]
+ConditionEnvironment=XDG_CURRENT_DESKTOP=Hyprland
+Description=Flameshot Background Screenshot Daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=QT_QPA_PLATFORM=wayland
+ExecStart=/bin/sh -c 'exec flameshot'
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=graphical-session.target

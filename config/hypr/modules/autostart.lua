@@ -1,10 +1,10 @@
 hl.on("hyprland.start", function()
-	local home = os.getenv("HOME") or ""
+	local home = os.getenv("HOME") or "__HOME__"
 	hl.exec_cmd(home .. "/.local/bin/session-isolation-sync hyprland")
 	hl.exec_cmd("systemctl --user import-environment XDG_CURRENT_DESKTOP && systemctl --user start hypr-brightness-state.service")
 	hl.exec_cmd("hyprctl setcursor capitaine-cursors 24")
 	hl.exec_cmd("dbus-update-activation-environment XCURSOR_THEME XCURSOR_SIZE DCONF_PROFILE")
-	hl.exec_cmd("systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP QT_QPA_PLATFORMTHEME HYPRLAND_INSTANCE_SIGNATURE DISPLAY XAUTHORITY XCURSOR_THEME XCURSOR_SIZE DCONF_PROFILE && systemctl --user start notif-popup-daemon hyprpolkitagent hyprpaper zunder zunder-dismiss-notice.path waybar control-center-daemon notification-center-daemon power-menu-daemon emoji-picker-daemon display-osd hypr-osd bt-agent battery-monitor device-monitor udiskie loupe-warm hypr-scale-sync media-player-daemon tray-bar-daemon")
+	hl.exec_cmd("systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP QT_QPA_PLATFORMTHEME HYPRLAND_INSTANCE_SIGNATURE DISPLAY XAUTHORITY SDL_GAMECONTROLLER_IGNORE_DEVICES PROTON_DISABLE_HIDRAW XCURSOR_THEME XCURSOR_SIZE DCONF_PROFILE && systemctl --user start hypr-gamma-daemon notif-popup-daemon hyprpolkitagent hyprpaper zunder zunder-dismiss-notice.path waybar control-center-daemon notification-center-daemon screen-recorder-daemon power-menu-daemon emoji-picker-daemon display-osd hypr-osd bt-agent battery-monitor device-monitor udiskie gamepad-bridge loupe-warm hypr-scale-sync media-player-daemon tray-bar-daemon flameshot")
 	hl.exec_cmd("gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark'")
 	hl.exec_cmd("gsettings set org.gnome.desktop.interface gtk-theme 'adw-gtk3-dark'")
 	hl.exec_cmd("gsettings set org.gnome.desktop.interface icon-theme 'zunder-monochrome'")
