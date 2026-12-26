@@ -1549,12 +1549,114 @@ static gboolean on_menu_map(GSignalInvocationHint *hint, guint count,
     return TRUE;
 }
 
+/* ThunarLocationButtons always reserves a fixed slider gap on the left while the
+ * home folder acts as fake root, even when the left slider is disabled. Shift the
+ * breadcrumb buttons into that gap so the first crumb sits flush against the frame. */
+typedef struct {
+    GtkWidget *crumbs[64];
+    int n_crumbs;
+    int min_x;
+    GtkWidget *others[8];
+    int n_others;
+} PathBarScan;
+
+static void pathbar_scan_child(GtkWidget *child, gpointer data) {
+    PathBarScan *scan = data;
+    gboolean is_crumb = g_strcmp0(G_OBJECT_TYPE_NAME(child), "ThunarLocationButton") == 0;
+    /* Sliders stay child-hidden after we collapse them once, so only crumbs need child_visible */
+    if (!gtk_widget_get_visible(child) || (is_crumb && !gtk_widget_get_child_visible(child)))
+        return;
+    GtkAllocation a;
+    gtk_widget_get_allocation(child, &a);
+    if (a.width <= 1 || a.x < 0)
+        return;
+    if (is_crumb) {
+        if (scan->n_crumbs < 64)
+            scan->crumbs[scan->n_crumbs++] = child;
+        if (scan->min_x < 0 || a.x < scan->min_x)
+            scan->min_x = a.x;
+    } else if (scan->n_others < 8) {
+        scan->others[scan->n_others++] = child;
+    }
+}
+
+static void on_pathbar_size_allocate_after(GtkWidget *bar, GdkRectangle *alloc, gpointer data) {
+    (void)data;
+    PathBarScan scan = { .n_crumbs = 0, .min_x = -1, .n_others = 0 };
+    gtk_container_forall(GTK_CONTAINER(bar), pathbar_scan_child, &scan);
+    if (scan.n_crumbs == 0)
+        return;
+
+    /* Classify the internal GtkButtons: left slider, right slider, and the edit filler */
+    GtkWidget *left_slider = NULL, *right_slider = NULL, *filler = NULL;
+    int filler_w = 0, right_x = -1;
+    for (int i = 0; i < scan.n_others; i++) {
+        GtkAllocation a;
+        gtk_widget_get_allocation(scan.others[i], &a);
+        if (a.x < scan.min_x) {
+            left_slider = scan.others[i];
+        } else if (a.width > filler_w) {
+            filler = scan.others[i];
+            filler_w = a.width;
+        }
+    }
+    for (int i = 0; i < scan.n_others; i++) {
+        GtkAllocation a;
+        gtk_widget_get_allocation(scan.others[i], &a);
+        if (scan.others[i] != left_slider && scan.others[i] != filler && a.x > right_x) {
+            right_slider = scan.others[i];
+            right_x = a.x;
+        }
+    }
+    /* Only collapse the sliders when the path fits (spare filler space = no real overflow) */
+    if (!filler || filler_w <= 0)
+        return;
+
+    GtkStyleContext *sc = gtk_widget_get_style_context(bar);
+    GtkBorder border, padding;
+    gtk_style_context_get_border(sc, gtk_style_context_get_state(sc), &border);
+    gtk_style_context_get_padding(sc, gtk_style_context_get_state(sc), &padding);
+    int target_x = alloc->x + border.left + padding.left;
+    int offset = scan.min_x - target_x;
+    if (offset < 0)
+        offset = 0;
+
+    if (left_slider)
+        gtk_widget_set_child_visible(left_slider, FALSE);
+    for (int i = 0; i < scan.n_crumbs && offset > 0; i++) {
+        GtkAllocation a;
+        gtk_widget_get_allocation(scan.crumbs[i], &a);
+        a.x -= offset;
+        gtk_widget_size_allocate(scan.crumbs[i], &a);
+    }
+
+    GtkAllocation fa;
+    gtk_widget_get_allocation(filler, &fa);
+    fa.x -= offset;
+    fa.width += offset;
+    if (right_slider && !gtk_widget_get_sensitive(right_slider)) {
+        GtkAllocation ra;
+        gtk_widget_get_allocation(right_slider, &ra);
+        gtk_widget_set_child_visible(right_slider, FALSE);
+        fa.width = (ra.x + ra.width) - fa.x;
+    }
+    gtk_widget_size_allocate(filler, &fa);
+}
+
 static gboolean on_dialog_realize(GSignalInvocationHint *hint, guint count,
                                   const GValue *values, gpointer data) {
     (void)hint; (void)data;
     if (count > 0) {
         GtkWidget *widget = g_value_get_object(&values[0]);
-        if (GTK_IS_DIALOG(widget)) check_native_dialog(widget);
+        if (GTK_IS_DIALOG(widget)) {
+            check_native_dialog(widget);
+        } else if (GTK_IS_CONTAINER(widget) &&
+                   g_strcmp0(G_OBJECT_TYPE_NAME(widget), "ThunarLocationButtons") == 0 &&
+                   !g_object_get_data(G_OBJECT(widget), "hypr-flush-crumbs")) {
+            g_object_set_data(G_OBJECT(widget), "hypr-flush-crumbs", GINT_TO_POINTER(1));
+            g_signal_connect_after(widget, "size-allocate", G_CALLBACK(on_pathbar_size_allocate_after), NULL);
+            gtk_widget_queue_resize(widget);
+        }
     }
     return TRUE;
 }
