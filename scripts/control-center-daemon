@@ -121,7 +121,7 @@ def update_state(mutator):
 
 def close_other_modals():
     def _worker():
-        for sp in ("/tmp/hypr-power-menu.sock", "/tmp/hypr-notification-center.sock", "/tmp/hypr-waypaper.sock", "/tmp/hypr-emoji-picker.sock", "/tmp/hypr-display-osd.sock", "/tmp/hypr-media-player.sock", "/tmp/hypr-clock-popover.sock", "/tmp/hypr-tray-bar.sock"):
+        for sp in ("/tmp/hypr-power-menu.sock", "/tmp/hypr-notification-center.sock", "/tmp/hypr-waypaper.sock", "/tmp/hypr-emoji-picker.sock", "/tmp/hypr-display-osd.sock", "/tmp/hypr-media-player.sock", "/tmp/hypr-clock-popover.sock", "/tmp/hypr-tray-bar.sock", "/tmp/hypr-screen-recorder.sock"):
             sock = Path(sp)
             if sock.exists():
                 try:
@@ -1642,6 +1642,54 @@ def kelvin_to_rgb(k):
 _current_anim_id = 0
 _pending_kelvin = None
 _kelvin_timer_id = None
+GAMMA_SOCK = "/tmp/hypr-gamma.sock"
+_shader_cleared_for_gamma = False
+
+
+def _send_gamma_cmd(cmd: str) -> bool:
+    """Apply hardware CRTC gamma LUT via hypr-gamma-daemon so KMS recordings & screenshots stay neutral."""
+    global _shader_cleared_for_gamma
+    if not os.path.exists(GAMMA_SOCK):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            s.connect(GAMMA_SOCK)
+            s.sendall((cmd.strip() + "\n").encode("utf-8"))
+            resp = s.recv(64).decode("utf-8", errors="ignore").strip()
+        if resp.startswith("ok"):
+            if not _shader_cleared_for_gamma:
+                _shader_cleared_for_gamma = True
+                run_cmd(["hyprctl", "repl", "hl.config({ decoration = { screen_shader = '' } })"])
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _apply_nightlight_rgb(r: float, g: float, b: float, active: bool) -> None:
+    """Use hardware CRTC gamma LUT first; fall back to Hyprland screen_shader if unavailable."""
+    if active:
+        if _send_gamma_cmd(f"rgb {r:.4f} {g:.4f} {b:.4f}"):
+            return
+        shader_src = f"""#version 320 es
+precision highp float;
+in vec2 v_texcoord;
+out vec4 fragColor;
+uniform sampler2D tex;
+
+void main() {{
+    vec4 pix = texture(tex, v_texcoord);
+    fragColor = vec4(pix.r * {r:.4f}, pix.g * {g:.4f}, pix.b * {b:.4f}, pix.a);
+}}
+"""
+        SHADER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SHADER_FILE.write_text(shader_src)
+        run_cmd(["hyprctl", "repl", f"hl.config({{ decoration = {{ screen_shader = '{SHADER_FILE}' }} }})"])
+    else:
+        _send_gamma_cmd("reset")
+        run_cmd(["hyprctl", "repl", "hl.config({ decoration = { screen_shader = '' } })"])
+
 
 def schedule_realtime_kelvin(kelvin: int):
     global _pending_kelvin, _kelvin_timer_id, _current_anim_id
@@ -1654,20 +1702,7 @@ def schedule_realtime_kelvin(kelvin: int):
         k = _pending_kelvin
         if k is not None:
             r, g, b = kelvin_to_rgb(k)
-            shader_src = f"""#version 320 es
-precision highp float;
-in vec2 v_texcoord;
-out vec4 fragColor;
-uniform sampler2D tex;
-
-void main() {{
-    vec4 pix = texture(tex, v_texcoord);
-    fragColor = vec4(pix.r * {r:.4f}, pix.g * {g:.4f}, pix.b * {b:.4f}, pix.a);
-}}
-"""
-            SHADER_FILE.parent.mkdir(parents=True, exist_ok=True)
-            SHADER_FILE.write_text(shader_src)
-            run_cmd(["hyprctl", "repl", f"hl.config({{ decoration = {{ screen_shader = '{SHADER_FILE}' }} }})"])
+            _apply_nightlight_rgb(r, g, b, True)
             _current_nightlight_kelvin = k
             NIGHTLIGHT_STATE_FILE.write_text(str(k))
             s = load_state()
@@ -1701,26 +1736,12 @@ def apply_nightlight(kelvin: int, enable: bool, duration: float = 0.40, steps: i
                 pass
 
     if duration <= 0:
-        # Instant application (used on startup)
-        SHADER_FILE.parent.mkdir(parents=True, exist_ok=True)
         if enable:
             r, g, b = kelvin_to_rgb(kelvin)
-            shader_src = f"""#version 320 es
-precision highp float;
-in vec2 v_texcoord;
-out vec4 fragColor;
-uniform sampler2D tex;
-
-void main() {{
-    vec4 pix = texture(tex, v_texcoord);
-    fragColor = vec4(pix.r * {r:.4f}, pix.g * {g:.4f}, pix.b * {b:.4f}, pix.a);
-}}
-"""
-            SHADER_FILE.write_text(shader_src)
-            run_cmd(["hyprctl", "repl", f"hl.config({{ decoration = {{ screen_shader = '{SHADER_FILE}' }} }})"])
+            _apply_nightlight_rgb(r, g, b, True)
             _current_nightlight_kelvin = kelvin
         else:
-            run_cmd(["hyprctl", "repl", "hl.config({ decoration = { screen_shader = '' } })"])
+            _apply_nightlight_rgb(1.0, 1.0, 1.0, False)
             _current_nightlight_kelvin = 6500
         return
 
@@ -1737,8 +1758,6 @@ void main() {{
         rt, gt, bt = kelvin_to_rgb(k_to)
         dt = duration / steps
 
-        SHADER_FILE.parent.mkdir(parents=True, exist_ok=True)
-
         for i in range(1, steps + 1):
             if my_id != _current_anim_id:
                 return
@@ -1747,20 +1766,7 @@ void main() {{
             r = rf + ease * (rt - rf)
             g = gf + ease * (gt - gf)
             b = bf + ease * (bt - bf)
-
-            shader_src = f"""#version 320 es
-precision highp float;
-in vec2 v_texcoord;
-out vec4 fragColor;
-uniform sampler2D tex;
-
-void main() {{
-    vec4 pix = texture(tex, v_texcoord);
-    fragColor = vec4(pix.r * {r:.4f}, pix.g * {g:.4f}, pix.b * {b:.4f}, pix.a);
-}}
-"""
-            SHADER_FILE.write_text(shader_src)
-            run_cmd(["hyprctl", "repl", f"hl.config({{ decoration = {{ screen_shader = '{SHADER_FILE}' }} }})"])
+            _apply_nightlight_rgb(r, g, b, True)
             time.sleep(dt)
 
         if my_id != _current_anim_id:
@@ -1769,7 +1775,7 @@ void main() {{
         _current_nightlight_kelvin = k_to
 
         if not enable:
-            run_cmd(["hyprctl", "repl", "hl.config({ decoration = { screen_shader = '' } })"])
+            _apply_nightlight_rgb(1.0, 1.0, 1.0, False)
 
     threading.Thread(target=animate_task, daemon=True).start()
 
@@ -8454,7 +8460,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
         self.lbl_loc_status = _loc_row("REGION", "London (Fixed)")
         self.lbl_loc_coords = _loc_row("COORDINATES", "51.5074, -0.1278")
-        self.lbl_loc_tz = _loc_row("TIMEZONE", "UTC (System Timezone)", is_last=True)
+        self.lbl_loc_tz = _loc_row("TIMEZONE", "Asia/Jakarta (WIB)", is_last=True)
         st_sec.append(info_table)
 
         self.lbl_loc_desc = Gtk.Label(
@@ -8507,25 +8513,25 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         if not enabled:
             if mode == "fixed":
                 city = loc.get("city", "London")
-                lat = float(loc.get("lat", -7.2575))
-                lon = float(loc.get("lon", 112.7521))
+                lat = float(loc.get("lat", 51.5074))
+                lon = float(loc.get("lon", -0.1278))
             else:
                 city = loc.get("auto_city") or loc.get("city", "London")
-                lat = float(loc.get("auto_lat", loc.get("lat", -7.2575)))
-                lon = float(loc.get("auto_lon", loc.get("lon", 112.7521)))
+                lat = float(loc.get("auto_lat", loc.get("lat", 51.5074)))
+                lon = float(loc.get("auto_lon", loc.get("lon", -0.1278)))
             self.lbl_loc_status.set_text(f"{city} (Last Saved)")
             self.lbl_loc_coords.set_text(f"{lat:.4f}, {lon:.4f}")
             self.lbl_loc_desc.set_text("Location is off. Weather and sun times continue using the last saved location.")
         else:
             if mode == "fixed":
                 city = loc.get("city", "London")
-                lat = float(loc.get("lat", -7.2575))
-                lon = float(loc.get("lon", 112.7521))
+                lat = float(loc.get("lat", 51.5074))
+                lon = float(loc.get("lon", -0.1278))
                 self.lbl_loc_status.set_text(f"{city} (Fixed)")
             else:
                 city = loc.get("auto_city", "London")
-                lat = float(loc.get("auto_lat", -7.2575))
-                lon = float(loc.get("auto_lon", 112.7521))
+                lat = float(loc.get("auto_lat", 51.5074))
+                lon = float(loc.get("auto_lon", -0.1278))
                 self.lbl_loc_status.set_text(f"{city} (Auto IP)")
             self.lbl_loc_coords.set_text(f"{lat:.4f}, {lon:.4f}")
             self.lbl_loc_desc.set_text("Synced with Calendar Weather and Clock Sunrise/Sunset widgets.")
