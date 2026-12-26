@@ -164,6 +164,7 @@ enable_user_services() {
             display-osd.service \
             hypr-osd.service \
             flameshot.service \
+            snip-bar-daemon.service \
             hyprpolkitagent.service \
             battery-monitor.service \
             device-monitor.service \
