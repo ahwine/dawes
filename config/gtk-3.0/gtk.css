@@ -133,14 +133,15 @@ window.thunar,
     min-height: 32px;
 }
 
-.thunar #location-toolbar toolitem,
-.thunar #location-toolbar .path-bar {
+.thunar toolbar toolitem,
+.thunar toolbar .path-bar,
+.thunar .path-bar {
     padding-left: 0px;
     margin-left: 0px;
 }
 
-.thunar #location-toolbar .path-bar > button:first-child,
-.thunar #location-toolbar .path-bar > togglebutton:first-child {
+.thunar .path-bar > button:first-child,
+.thunar .path-bar > togglebutton:first-child {
     margin-left: 0px;
 }
 
@@ -159,15 +160,17 @@ window.thunar,
 }
 
 /* Always-visible location edit bar box on the right of Thunar path-bar */
-.thunar #location-toolbar .path-bar button:last-child,
-.thunar #location-toolbar .path-bar button.path-bar-filler {
+.thunar .path-bar > button:last-child,
+.thunar .path-bar button.path-bar-filler,
+.thunar .path-bar button.location-button:last-child {
     background-color: #050505;
     border: 1px solid #2e2e2e;
     color: #cfcfcf;
 }
 
-.thunar #location-toolbar .path-bar button:last-child:hover,
-.thunar #location-toolbar .path-bar button.path-bar-filler:hover {
+.thunar .path-bar > button:last-child:hover,
+.thunar .path-bar button.path-bar-filler:hover,
+.thunar .path-bar button.location-button:last-child:hover {
     background-color: #0d0d0d;
     border-color: #5c5c5c;
     color: #ffffff;
@@ -191,14 +194,14 @@ window.thunar,
     color: #f2f2f2;
 }
 
-.thunar toolbar button:disabled,
-.thunar .path-bar button:disabled {
+.thunar toolbar button:disabled {
     color: #5c5c5c;
     border-color: transparent;
     background-color: transparent;
 }
 
-.thunar #location-toolbar .path-bar button.slider-button:disabled {
+.thunar .path-bar button:disabled,
+.thunar .path-bar button.slider-button:disabled {
     min-width: 0px;
     min-height: 0px;
     padding: 0px;
