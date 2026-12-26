@@ -34,6 +34,7 @@ SLIDE_DURATION = 1.05  # Slow, deliberate slide & spin tempo (seconds)
 BAR_MAX_SURFACE_W = 720
 BAR_HEIGHT = 30
 REC_STATE_FILE = RUNTIME_DIR / "hypr-rec-state.json"
+GSR_MANAGED_STATE_FILE = RUNTIME_DIR / "hypr-gsr-active.json"
 TRAY_SOCK_PATH = "/tmp/hypr-tray-bar.sock"
 REC_VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".gif", ".flv", ".avi", ".ts", ".m4v")
 REC_CLI_PROCS = ("wf-recorder", "wl-screenrec", "gpu-screen-reco", "gpu-screen-recorder")
@@ -140,7 +141,7 @@ def _newest_saved_video(max_age_s: float = 12.0) -> str:
     now = time.time()
     best_path = ""
     best_mtime = 0.0
-    for d in (Path.home() / "Videos", Path.home() / "Pictures", Path.home() / "Desktop", Path.home()):
+    for d in (Path.home() / "Videos/Recordings", Path.home() / "Videos", Path.home() / "Pictures", Path.home() / "Desktop", Path.home()):
         if not d.is_dir():
             continue
         try:
@@ -337,6 +338,7 @@ OTHER_MODAL_SOCKS = (
     "/tmp/hypr-display-osd.sock",
     "/tmp/hypr-clock-popover.sock",
     "/tmp/hypr-tray-bar.sock",
+    "/tmp/hypr-screen-recorder.sock",
 )
 
 
@@ -655,35 +657,28 @@ class MediaBarWindow(Gtk.Window):
         self.drawer_clip.put(self.drawer_inner, 0, 0)
         outer.append(self.drawer_clip)
 
-        # Cell 3: Screen recording indicator [ ■ REC MM:SS ] (right of media, or right of workspaces when idle)
-        self.rec_btn = Gtk.Button()
-        self.rec_btn.set_css_classes(["bar-rec-btn"])
-        self.rec_btn.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
-        self.rec_btn.set_visible(False)
-        self.rec_btn.set_tooltip_text("Recording active - Click to stop or focus recorder")
-        set_accessible_label(self.rec_btn, "Screen recording active")
-        self.rec_btn.connect("clicked", lambda _b: self._on_rec_clicked())
-
-        rec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
-        rec_row.set_valign(Gtk.Align.CENTER)
-        self._rec_dot_alpha = 1.0
-        self.rec_dot = Gtk.DrawingArea()
+        # Minimal blinking red dot recording indicator (zero timer text; aligns right of workspaces or media)
+        self.btn_rec = Gtk.Button()
+        self.btn_rec.set_css_classes(["bar-rec-dot-btn"])
+        self.btn_rec.set_size_request(34, 30)
+        self.btn_rec.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+        self.btn_rec.set_tooltip_text("Recording active · Click to open Screen Recorder")
+        set_accessible_label(self.btn_rec, "Screen recording active")
+        self.btn_rec.connect("clicked", lambda _b: self._on_rec_clicked())
+        self.rec_dot = Gtk.Box()
+        self.rec_dot.set_css_classes(["bar-rec-dot"])
         self.rec_dot.set_size_request(8, 8)
+        self.rec_dot.set_halign(Gtk.Align.CENTER)
         self.rec_dot.set_valign(Gtk.Align.CENTER)
-        self.rec_dot.set_draw_func(self._draw_rec_dot)
-        self.rec_lbl = Gtk.Label(label="REC 00:00")
-        self.rec_lbl.set_css_classes(["bar-rec-lbl"])
-        self.rec_lbl.set_valign(Gtk.Align.CENTER)
-        rec_row.append(self.rec_dot)
-        rec_row.append(self.rec_lbl)
-        self.rec_btn.set_child(rec_row)
-        outer.append(self.rec_btn)
+        self.btn_rec.set_child(self.rec_dot)
+        self.btn_rec.set_visible(False)
+        outer.append(self.btn_rec)
 
         self._rec_active = False
-        self._rec_app = ""
-        self._rec_pid = None
-        self._rec_blink_id = 0
-        self._rec_dot_lit = True
+        self._rec_app_id = ""
+        self._rec_pid: int | None = None
+        self._rec_blink_on = True
+        self._rec_blink_timer_id = 0
 
         self._progress = 0.0
         self._target = 0.0
@@ -784,69 +779,57 @@ class MediaBarWindow(Gtk.Window):
         if not self._tick_cb_id:
             self._tick_cb_id = self.add_tick_callback(self._on_frame_tick)
 
-    def _draw_rec_dot(self, area, cr, width, height):
-        cr.set_source_rgba(1.0, 77 / 255.0, 77 / 255.0, self._rec_dot_alpha)
-        cr.rectangle(0, 0, width, height)
-        cr.fill()
-
-    def _on_rec_blink(self) -> bool:
-        if not self._rec_active:
-            self._rec_blink_id = 0
-            return False
-        settings = Gtk.Settings.get_default()
-        anim_ok = True if settings is None else bool(settings.get_property("gtk-enable-animations"))
-        if not anim_ok:
-            self._rec_dot_alpha = 1.0
-        else:
-            self._rec_dot_lit = not self._rec_dot_lit
-            self._rec_dot_alpha = 1.0 if self._rec_dot_lit else 0.14
-        self.rec_dot.queue_draw()
-        return True
-
     def _on_rec_clicked(self) -> None:
-        if not self._rec_active or self._rec_app == "demo":
-            return
-        threading.Thread(
-            target=stop_or_focus_recorder,
-            args=(self._rec_app, self._rec_pid),
-            daemon=True,
-        ).start()
+        if self._rec_app_id in ("gpu-screen-reco", "gpu-screen-recorder"):
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.1)
+                    s.connect("/tmp/hypr-screen-recorder.sock")
+                    s.sendall(b"toggle\n")
+                return
+            except OSError:
+                pass
+        stop_or_focus_recorder(self._rec_app_id, self._rec_pid)
+
+    def _on_rec_blink_tick(self) -> bool:
+        if not self._rec_active:
+            self._rec_blink_timer_id = 0
+            return GLib.SOURCE_REMOVE
+        self._rec_blink_on = not self._rec_blink_on
+        if self._rec_blink_on:
+            self.rec_dot.set_css_classes(["bar-rec-dot"])
+        else:
+            self.rec_dot.set_css_classes(["bar-rec-dot", "is-dim"])
+        return GLib.SOURCE_CONTINUE
 
     def set_recording_state(self, active: bool, app_id: str, pid: int | None, elapsed_sec: int) -> None:
-        was_active = self._rec_active
-        self._rec_active = active
-        self._rec_app = app_id
+        self._rec_app_id = app_id
         self._rec_pid = pid
+        changed = (active != self._rec_active)
+        self._rec_active = active
 
         if active:
-            sec = max(0, int(elapsed_sec))
-            h, rem = divmod(sec, 3600)
-            m, s = divmod(rem, 60)
-            t_str = f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
-            self.rec_lbl.set_text(f"REC {t_str}")
-            self.rec_btn.set_tooltip_text(f"Recording active ({t_str}) - Click to stop or focus recorder")
-            set_accessible_label(self.rec_btn, f"Screen recording active, {t_str}")
-            if not was_active:
-                self._rec_dot_lit = True
-                self._rec_dot_alpha = 1.0
-                self.rec_dot.queue_draw()
-                if not self._rec_blink_id:
-                    self._rec_blink_id = GLib.timeout_add(700, self._on_rec_blink)
-                self.ensure_above_waybar()
-                self.sync_anchor_x()
-                if not self.get_visible():
-                    self.set_visible(True)
-            self.rec_btn.set_visible(True)
-            self._apply_progress(self._progress, 0.0)
+            disp = REC_DISPLAY_NAMES.get(app_id, app_id.title() if app_id else "Screen Recorder")
+            self.btn_rec.set_tooltip_text(f"Recording ({disp}) · Click to manage")
+            self.btn_rec.set_visible(True)
+            if not self._rec_blink_timer_id:
+                self._rec_blink_on = True
+                self.rec_dot.set_css_classes(["bar-rec-dot"])
+                self._rec_blink_timer_id = GLib.timeout_add(550, self._on_rec_blink_tick)
+            self.ensure_above_waybar()
+            if not self.get_visible():
+                self.set_visible(True)
         else:
-            if self._rec_blink_id:
-                GLib.source_remove(self._rec_blink_id)
-                self._rec_blink_id = 0
-            if was_active:
-                self.rec_btn.set_visible(False)
-                self._apply_progress(self._progress, 0.0)
-                if self._progress <= 0.001 and self._target <= 0.0 and self._anim_dir == 0:
-                    self.set_visible(False)
+            self.btn_rec.set_visible(False)
+            if self._rec_blink_timer_id:
+                GLib.source_remove(self._rec_blink_timer_id)
+                self._rec_blink_timer_id = 0
+            self.rec_dot.set_css_classes(["bar-rec-dot"])
+            if self._target <= 0.0 and self._progress <= 0.001 and self.get_visible():
+                self.set_visible(False)
+
+        if changed or active:
+            self._apply_progress(self._progress, 0.0)
 
     def _on_frame_tick(self, widget, frame_clock) -> bool:
         now = time.monotonic()
@@ -904,11 +887,12 @@ class MediaBarWindow(Gtk.Window):
         self.logo_cell.set_angle(angle)
 
         rec_w = 0
-        if self._rec_active:
-            has_media = (icon_w + drawer_w) > 0
-            self.rec_btn.set_css_classes(["bar-rec-btn", "has-media"] if has_media else ["bar-rec-btn"])
-            min_r, nat_r, _, _ = self.rec_btn.measure(Gtk.Orientation.HORIZONTAL, -1)
-            rec_w = max(96, int(min_r), int(nat_r))
+        if self._rec_active and self.btn_rec.get_visible():
+            if icon_w > 0 or drawer_w > 0:
+                self.btn_rec.set_css_classes(["bar-rec-dot-btn", "has-media"])
+            else:
+                self.btn_rec.set_css_classes(["bar-rec-dot-btn"])
+            rec_w = 34
 
         vis_w = icon_w + drawer_w + rec_w
         if vis_w != self._last_visible_w:
@@ -1490,6 +1474,35 @@ window.media-bar-win, window.media-bar-win.background {
     border-bottom: 1px solid #242424;
 }
 
+.bar-rec-dot-btn {
+    background-color: #000000;
+    border-left: 1px solid #242424;
+    border-right: 1px solid #242424;
+    border-bottom: 1px solid #242424;
+    border-top: none;
+    padding: 0;
+    margin: 0;
+    min-width: 34px;
+    min-height: 30px;
+    box-shadow: none;
+}
+.bar-rec-dot-btn.has-media {
+    border-left: none;
+}
+.bar-rec-dot-btn:hover {
+    background-color: #161616;
+}
+.bar-rec-dot {
+    background-color: #ff4d4d;
+    min-width: 8px;
+    min-height: 8px;
+    transition: opacity 220ms linear;
+    opacity: 1.0;
+}
+.bar-rec-dot.is-dim {
+    opacity: 0.18;
+}
+
 .bar-info-btn {
     background-color: #000000;
     color: #f2f2f2;
@@ -1742,21 +1755,31 @@ box:focus, box:focus-visible, box:focus-within {
             return True
 
         active, app_id, display_name, pid, out_path = detect_active_recording()
+        managed_by_panel = False
+        if active and pid and GSR_MANAGED_STATE_FILE.exists():
+            try:
+                gst = json.loads(GSR_MANAGED_STATE_FILE.read_text(encoding="utf-8"))
+                if int(gst.get("pid", 0)) == pid:
+                    managed_by_panel = True
+            except Exception:
+                pass
         if active:
-            key = (app_id, pid)
-            if key != self._rec_seen_key:
-                self._rec_seen_key = key
-                self._rec_seen_start = time.monotonic()
-                self._rec_display_name = display_name
-                self._rec_last_file = out_path
-                _send_recording_started_notification(display_name)
-            elif out_path:
-                self._rec_last_file = out_path
-            elapsed = int(max(0.0, time.monotonic() - self._rec_seen_start))
+            if not managed_by_panel:
+                key = (app_id, pid)
+                if key != self._rec_seen_key:
+                    self._rec_seen_key = key
+                    self._rec_seen_start = time.monotonic()
+                    self._rec_display_name = display_name
+                    self._rec_last_file = out_path
+                    _send_recording_started_notification(display_name)
+                elif out_path:
+                    self._rec_last_file = out_path
             if self.bar_window:
-                self.bar_window.set_recording_state(True, app_id, pid, elapsed)
+                self.bar_window.set_recording_state(True, app_id, pid, 0)
             self._notify_tray_rec_state(True, app_id)
         else:
+            if self.bar_window:
+                self.bar_window.set_recording_state(False, "", None, 0)
             if self._rec_seen_key is not None:
                 saved_app = self._rec_display_name
                 saved_file = self._rec_last_file
@@ -1771,8 +1794,6 @@ box:focus, box:focus-visible, box:focus-within {
                         False,
                     )[1],
                 )
-            if self.bar_window:
-                self.bar_window.set_recording_state(False, "", None, 0)
             self._notify_tray_rec_state(False, "")
         return True
 
