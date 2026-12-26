@@ -1,5 +1,5 @@
 local mainMod = "SUPER"
-local localBin = (os.getenv("HOME") or "") .. "/.local/bin"
+local localBin = (os.getenv("HOME") or "__HOME__") .. "/.local/bin"
 
 -- Default Terminal (Kitty)
 hl.bind(mainMod .. " + Q", hl.dsp.exec_cmd("kitty"))
@@ -22,7 +22,8 @@ hl.bind(mainMod .. " + E", hl.dsp.exec_cmd(localBin .. "/thunar"))
 hl.bind(mainMod .. " + Z", hl.dsp.exec_cmd(localBin .. "/firefox"))
 hl.bind(mainMod .. " + SHIFT + S", hl.dsp.exec_cmd(localBin .. "/snipping-tool"))
 hl.bind("Print", hl.dsp.exec_cmd(localBin .. "/snipping-tool"))
-hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd(localBin .. "/screen-recorder"))
+hl.bind(mainMod .. " + R", hl.dsp.exec_cmd(localBin .. "/screen-recorder toggle"))
+hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd(localBin .. "/screen-recorder toggle"))
 
 -- Window Management
 local function close_active_window()
@@ -197,8 +198,8 @@ hl.bind("XF86ScreenSaver", hl.dsp.exec_cmd(localBin .. "/lock"))
 hl.bind("XF86LogOff", hl.dsp.exec_cmd(localBin .. "/lock"))
 hl.bind("CONTROL + ALT + L", hl.dsp.exec_cmd(localBin .. "/lock"))
 
--- Resize Submap
-hl.bind(mainMod .. " + R", hl.dsp.submap("resize"))
+-- Resize Submap (moved to SUPER+ALT+R so SUPER+R opens Screen Recorder)
+hl.bind(mainMod .. " + ALT + R", hl.dsp.submap("resize"))
 hl.define_submap("resize", function()
 	hl.bind("L", hl.dsp.window.resize({ x = 40, y = 0, relative = true }), { repeating = true })
 	hl.bind("H", hl.dsp.window.resize({ x = -40, y = 0, relative = true }), { repeating = true })
@@ -210,7 +211,7 @@ hl.define_submap("resize", function()
 	hl.bind("down", hl.dsp.window.resize({ x = 0, y = 40, relative = true }), { repeating = true })
 	hl.bind("escape", hl.dsp.submap("reset"))
 	hl.bind("Return", hl.dsp.submap("reset"))
-	hl.bind(mainMod .. " + R", hl.dsp.submap("reset"))
+	hl.bind(mainMod .. " + ALT + R", hl.dsp.submap("reset"))
 end)
 
 -- Logout Submap

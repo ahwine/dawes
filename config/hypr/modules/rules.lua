@@ -133,6 +133,9 @@ hl.window_rule({
 	opaque = true,
 })
 
+-- Screen Recorder Popover (Super + R) now uses GTK4 Layer-Shell (hypr-screen-recorder)
+-- anchored TOP=42 RIGHT=10 so it never drifts toward center regardless of panel height.
+
 -- Media Player Popover (aligned directly under Waybar left media module)
 hl.window_rule({
 	name = "media-player-rule",
@@ -400,7 +403,7 @@ hl.on("window.open", function(win)
 		end
 		-- Temporarily hide/suspend ALL Layer.OVERLAY surfaces AFTER Flameshot has captured the frame
 		-- so Flameshot is strictly the topmost unobstructed surface for dragging selections anywhere
-		os.execute("sh -c 'printf \"suspend\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-clock-popover.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-tray-bar.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-osd.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-display-osd.sock >/dev/null 2>&1; zunder hide >/dev/null 2>&1' &")
+		os.execute("sh -c 'printf \"suspend\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-clock-popover.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-tray-bar.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-osd.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-display-osd.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-screen-recorder.sock >/dev/null 2>&1; zunder hide >/dev/null 2>&1' &")
 		local act = hl.get_active_window()
 		if not act or tostring(act.address or "") ~= win_addr then
 			hl.dispatch(hl.dsp.focus({ window = win }))
@@ -580,8 +583,15 @@ hl.layer_rule({
 
 hl.layer_rule({
 	name = "tray-notif-instant",
-	match = { namespace = "^hypr-(tray-bar|tray-menu|notif-bar|notif-popup)$" },
+	match = { namespace = "^hypr-(tray-bar|tray-menu|notif-bar|notif-popup|snip-bar|snip-freeform)$" },
 	no_anim = true,
+	blur = false,
+})
+
+hl.layer_rule({
+	name = "screen-recorder-layer",
+	match = { namespace = "^hypr-screen-recorder$" },
+	animation = "fade",
 	blur = false,
 })
 

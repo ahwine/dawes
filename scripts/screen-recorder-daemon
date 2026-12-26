@@ -1,0 +1,1495 @@
+#!/usr/bin/env python3
+"""
+Resident GTK4 Screen Recorder Panel for Hyprland (Super + R).
+
+ShadowPlay-inspired right-side monochrome brutalist control panel powered by
+gpu-screen-recorder (zero-copy KMS / VA-API hardware encoding up to 120 FPS).
+Auto-hides on Start Recording and emits Recording Started / Recording Saved
+notifications with Show in Files support.
+"""
+
+from __future__ import annotations
+
+import ctypes
+ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+
+import datetime
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Gtk4LayerShell, Pango
+
+SOCK_PATH = "/tmp/hypr-screen-recorder.sock"
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+STATE_FILE = RUNTIME_DIR / "hypr-gsr-active.json"
+CONFIG_FILE = Path.home() / ".config/hypr/screen-recorder.json"
+COLORS_FILE = Path.home() / ".config/waybar/colors.css"
+DEFAULT_OUTPUT_DIR = Path.home() / "Videos/Recordings"
+
+DEFAULT_CONFIG = {
+    "source": "display",          # display | portal | region
+    "monitor": "",                # empty = focused / primary monitor
+    "fps": 120,                   # 30 | 60 | 90 | 120
+    "resolution": "native",       # native | 1080p | 900p | 720p
+    "codec": "hevc",              # hevc | h264 | auto
+    "container": "mp4",           # mp4 | mkv
+    "quality": "very_high",       # medium | high | very_high | ultra
+    "frame_mode": "cfr",          # cfr | vfr
+    "desktop_audio": True,
+    "desktop_device": "default_output",
+    "mic_audio": False,
+    "mic_device": "default_input",
+    "cursor": True,
+    "output_dir": str(DEFAULT_OUTPUT_DIR),
+}
+
+RES_MAP = {
+    "native": None,
+    "1080p": "1920x1080",
+    "900p": "1600x900",
+    "720p": "1280x720",
+}
+
+QUALITY_LABELS = {
+    "medium": "Medium",
+    "high": "High",
+    "very_high": "V.High",
+    "ultra": "Ultra",
+}
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_FILE.exists():
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if k in cfg:
+                        cfg[k] = v
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, CONFIG_FILE)
+    except OSError:
+        pass
+
+
+def get_theme_colors() -> dict[str, str]:
+    colors = {
+        "bg": "#000000",
+        "fg": "#f2f2f2",
+        "accent": "#ffffff",
+        "muted": "#9a9a9a",
+        "hover": "#0d0d0d",
+        "sel": "#181818",
+        "ghost": "#242424",
+    }
+    if COLORS_FILE.exists():
+        try:
+            for line in COLORS_FILE.read_text(encoding="utf-8").splitlines():
+                if "@define-color" in line:
+                    p = line.replace("@define-color", "").replace(";", "").split()
+                    if len(p) >= 2:
+                        colors[p[0].strip()] = p[1].strip()
+        except Exception:
+            pass
+    return colors
+
+
+def render_svg_pixbuf(svg_str: str) -> GdkPixbuf.Pixbuf:
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg_str.encode("utf-8"))
+    loader.close()
+    return loader.get_pixbuf()
+
+
+def build_ui_svg(kind: str, col: str) -> str:
+    if kind == "folder":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" '
+            f'fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="miter" stroke-linecap="square">'
+            f'<path d="M3 6h7l2 3h9v10H3z"/></svg>'
+        )
+    if kind == "close":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" '
+            f'fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="miter" stroke-linecap="square">'
+            f'<path d="M6 6l12 12M18 6L6 18"/></svg>'
+        )
+    if kind == "rec_dot":
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10">'
+            f'<rect x="1" y="1" width="8" height="8" fill="{col}"/></svg>'
+        )
+    return ""
+
+
+def _apply_affordance(widget: Gtk.Widget, label: str = "") -> None:
+    def _sync(*_args):
+        widget.set_cursor_from_name("pointer" if widget.get_sensitive() else "not-allowed")
+    _sync()
+    widget.connect("notify::sensitive", _sync)
+    if label:
+        try:
+            widget.update_property([Gtk.AccessibleProperty.LABEL], [label])
+        except Exception:
+            pass
+
+
+def close_other_modals() -> None:
+    def _worker() -> None:
+        sockets = (
+            "/tmp/hypr-control-center.sock",
+            "/tmp/hypr-notification-center.sock",
+            "/tmp/hypr-power-menu.sock",
+            "/tmp/hypr-waypaper.sock",
+            "/tmp/hypr-emoji-picker.sock",
+            "/tmp/hypr-display-osd.sock",
+            "/tmp/hypr-media-player.sock",
+            "/tmp/hypr-clock-popover.sock",
+            "/tmp/hypr-tray-bar.sock",
+        )
+        for sp in sockets:
+            if os.path.exists(sp):
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(0.05)
+                        s.connect(sp)
+                        s.sendall(b"hide\n")
+                except Exception:
+                    pass
+        try:
+            subprocess.Popen(
+                ["/usr/bin/zunder", "hide"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def get_monitors() -> list[dict]:
+    try:
+        r = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=0.8)
+        if r.returncode == 0 and r.stdout.strip():
+            mons = json.loads(r.stdout)
+            out = []
+            for m in mons:
+                out.append({
+                    "name": str(m.get("name", "eDP-1")),
+                    "width": int(m.get("width", 1920)),
+                    "height": int(m.get("height", 1080)),
+                    "hz": int(round(float(m.get("refreshRate", 60)))),
+                    "focused": bool(m.get("focused", False)),
+                })
+            if out:
+                return out
+    except Exception:
+        pass
+    return [{"name": "eDP-1", "width": 1920, "height": 1080, "hz": 165, "focused": True}]
+
+
+def get_audio_devices() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Return (outputs, inputs) as lists of (gsr_device_id, human_label)."""
+    outputs: list[tuple[str, str]] = [("default_output", "Default Output")]
+    inputs: list[tuple[str, str]] = [("default_input", "Default Mic")]
+    try:
+        r = subprocess.run(["pactl", "-f", "json", "list", "sources"], capture_output=True, text=True, timeout=0.8)
+        if r.returncode == 0 and r.stdout.strip():
+            sources = json.loads(r.stdout)
+            for s in sources:
+                name = str(s.get("name") or "")
+                desc = str(s.get("description") or name)
+                if not name:
+                    continue
+                short = desc.replace("Monitor of ", "").strip()
+                if len(short) > 26:
+                    short = short[:25] + "…"
+                if ".monitor" in name:
+                    outputs.append((name, short))
+                else:
+                    inputs.append((name, short))
+    except Exception:
+        pass
+    return outputs, inputs
+
+
+def _short_home_path(p: str) -> str:
+    home = str(Path.home().resolve())
+    try:
+        rp = str(Path(p).resolve())
+    except Exception:
+        rp = p
+    if rp.startswith(home + "/"):
+        return rp[len(home) + 1 :]
+    return rp
+
+
+def _is_pid_gsr(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+        return comm.startswith("gpu-screen-rec")
+    except OSError:
+        return False
+
+
+def find_running_gsr_pid() -> int | None:
+    if STATE_FILE.exists():
+        try:
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            pid = int(st.get("pid", 0))
+            if _is_pid_gsr(pid):
+                return pid
+        except Exception:
+            pass
+    try:
+        r = subprocess.run(["pgrep", "-f", "gpu-screen-recorder"], capture_output=True, text=True, timeout=0.4)
+        for tok in r.stdout.split():
+            if tok.isdigit() and _is_pid_gsr(int(tok)):
+                return int(tok)
+    except Exception:
+        pass
+    return None
+
+
+def read_active_state() -> dict | None:
+    pid = find_running_gsr_pid()
+    if pid is None:
+        if STATE_FILE.exists():
+            try:
+                STATE_FILE.unlink()
+            except OSError:
+                pass
+        return None
+    if STATE_FILE.exists():
+        try:
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if int(st.get("pid", 0)) == pid:
+                return st
+        except Exception:
+            pass
+    return {"pid": pid, "file": "", "summary": "GPU Screen Recorder"}
+
+
+def write_active_state(data: dict) -> None:
+    try:
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def send_rec_notification(kind: str, title: str, body: str, file_path: str = "") -> None:
+    cmd = [
+        "notify-send",
+        "-a",
+        "GPU Screen Recorder",
+        "-u",
+        "normal",
+        "-t",
+        "7000" if file_path else "3500",
+        "-c",
+        kind,
+    ]
+    if file_path:
+        cmd.extend(["-h", f"string:x-file-path:{file_path}"])
+    cmd.extend([title, body])
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def build_css_data() -> bytes:
+    c = get_theme_colors()
+    return f"""
+* {{
+    font-family: 'JetBrainsMono Nerd Font', monospace;
+    border-radius: 0px;
+}}
+
+window, window.csd, window.background, .background {{
+    background-color: {c['bg']};
+    background: {c['bg']};
+    color: {c['fg']};
+    border: 1px solid {c['sel']};
+    outline: none;
+    box-shadow: none;
+    opacity: 1.0;
+}}
+
+scrolledwindow, viewport, box, grid {{
+    background: transparent;
+    border: none;
+    outline: none;
+    box-shadow: none;
+}}
+
+scrollbar, scrollbar.vertical, scrollbar.horizontal,
+scrollbar trough, scrollbar range, scrollbar slider {{
+    min-width: 0px;
+    min-height: 0px;
+    padding: 0px;
+    margin: 0px;
+    border: none;
+    background: transparent;
+    opacity: 0;
+}}
+
+.sr-header-title {{
+    font-size: 11px;
+    font-weight: 700;
+    color: #f2f2f2;
+    letter-spacing: 2.2px;
+}}
+
+.sr-status-tag {{
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+    color: #9a9a9a;
+    background-color: #121212;
+    border: 1px solid #3a3a3a;
+    padding: 2px 7px;
+}}
+.sr-status-tag.is-rec {{
+    background-color: #dc2626;
+    border-color: #ef4444;
+    color: #ffffff;
+}}
+
+.sr-icon-btn {{
+    background-color: transparent;
+    border: 1px solid #3a3a3a;
+    color: #cfcfcf;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    box-shadow: none;
+}}
+.sr-icon-btn:hover {{
+    background-color: #242424;
+    border-color: #666666;
+    color: #f2f2f2;
+}}
+.sr-icon-btn:focus-visible {{
+    border-color: #f2f2f2;
+    outline: 2px solid #f2f2f2;
+    outline-offset: -1px;
+}}
+.sr-icon-btn:active {{
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+}}
+
+.sr-section-lbl {{
+    font-size: 10px;
+    letter-spacing: 1.8px;
+    color: #9a9a9a;
+}}
+
+.sr-field-lbl {{
+    font-size: 9.5px;
+    letter-spacing: 1.4px;
+    color: #9a9a9a;
+}}
+
+.sr-frame {{
+    background-color: #121212;
+    border: 1px solid #2a2a2a;
+}}
+
+.sr-row {{
+    padding: 6px 12px;
+    border-bottom: 1px solid #242424;
+}}
+.sr-row.sr-row-last {{
+    border-bottom: none;
+}}
+
+.sr-opt-lbl {{
+    font-size: 11.5px;
+    color: #f2f2f2;
+}}
+.sr-hint-lbl {{
+    font-size: 10px;
+    color: #9a9a9a;
+}}
+.sr-err-lbl {{
+    font-size: 10px;
+    color: #fca5a5;
+}}
+
+.sr-cta-primary {{
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+    border: 1px solid #f2f2f2;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    min-height: 36px;
+    padding: 6px 14px;
+    box-shadow: none;
+}}
+.sr-cta-primary:hover {{
+    background-color: #ffffff;
+    border-color: #ffffff;
+}}
+.sr-cta-primary:focus-visible {{
+    outline: 2px solid #0a0a0a;
+    outline-offset: -3px;
+}}
+.sr-cta-primary:active {{
+    background-color: #dcdcdc;
+}}
+
+.sr-cta-stop {{
+    background-color: #dc2626;
+    color: #ffffff;
+    border: 1px solid #ef4444;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    min-height: 36px;
+    padding: 6px 14px;
+    box-shadow: none;
+}}
+.sr-cta-stop:hover {{
+    background-color: #b91c1c;
+    border-color: #f87171;
+}}
+.sr-cta-stop:focus-visible {{
+    outline: 2px solid #ffffff;
+    outline-offset: -3px;
+}}
+
+.sr-summary-strip {{
+    background-color: #121212;
+    border: 1px solid #2a2a2a;
+    border-top: none;
+    padding: 7px 12px;
+}}
+.sr-summary-lbl {{
+    font-size: 10px;
+    color: #cfcfcf;
+}}
+
+.sr-seg-box {{
+    border: 1px solid #3a3a3a;
+    background-color: #141414;
+}}
+.sr-seg-btn {{
+    background-color: transparent;
+    color: #cfcfcf;
+    border: none;
+    font-size: 10.5px;
+    font-weight: 500;
+    min-height: 27px;
+    padding: 3px 6px;
+    box-shadow: none;
+}}
+.sr-seg-btn:hover {{
+    background-color: #222222;
+    color: #f2f2f2;
+}}
+.sr-seg-btn:focus-visible {{
+    outline: 2px solid #f2f2f2;
+    outline-offset: -2px;
+}}
+.sr-seg-btn.is-active {{
+    background-color: #f2f2f2;
+    color: #0a0a0a;
+    font-weight: 700;
+}}
+.sr-seg-btn.is-active:hover {{
+    background-color: #ffffff;
+}}
+.sr-seg-btn.is-active:focus-visible {{
+    outline: 2px solid #0a0a0a;
+    outline-offset: -3px;
+}}
+
+.sr-preset-btn {{
+    background-color: #121212;
+    color: #cfcfcf;
+    border: 1px solid #3a3a3a;
+    font-size: 10.5px;
+    font-weight: 500;
+    min-height: 26px;
+    padding: 2px 4px;
+    box-shadow: none;
+}}
+.sr-preset-btn:hover {{
+    background-color: #202020;
+    border-color: #777777;
+    color: #f2f2f2;
+}}
+.sr-preset-btn:focus-visible {{
+    outline: 1px solid #f2f2f2;
+    outline-offset: -1px;
+}}
+.sr-preset-btn.is-active {{
+    background-color: #1a1a1a;
+    border: 1px solid #f2f2f2;
+    color: #f2f2f2;
+    font-weight: 700;
+}}
+
+.sr-dev-btn {{
+    background-color: transparent;
+    border: none;
+    color: #9a9a9a;
+    font-size: 10px;
+    padding: 2px 0;
+    min-height: 16px;
+    box-shadow: none;
+}}
+.sr-dev-btn:hover {{
+    color: #f2f2f2;
+}}
+.sr-dev-btn:focus-visible {{
+    color: #f2f2f2;
+    outline: 1px solid #f2f2f2;
+    outline-offset: 1px;
+}}
+
+.sr-compact-btn {{
+    background-color: #141414;
+    color: #cfcfcf;
+    border: 1px solid #3a3a3a;
+    font-size: 10px;
+    font-weight: 600;
+    min-height: 24px;
+    padding: 2px 10px;
+    box-shadow: none;
+}}
+.sr-compact-btn:hover {{
+    background-color: #222222;
+    border-color: #666666;
+    color: #f2f2f2;
+}}
+.sr-compact-btn:focus-visible {{
+    border-color: #f2f2f2;
+    outline: 2px solid #f2f2f2;
+    outline-offset: -1px;
+}}
+
+switch.wifi-toggle {{
+    background-color: #0e0e0e;
+    border: 1px solid #444444;
+    border-radius: 0px;
+    min-width: 38px;
+    min-height: 20px;
+    padding: 0;
+    box-shadow: none;
+}}
+switch.wifi-toggle:hover {{
+    border-color: #888888;
+}}
+switch.wifi-toggle:focus-visible {{
+    border-color: #f2f2f2;
+    outline: 2px solid #f2f2f2;
+    outline-offset: 2px;
+}}
+switch.wifi-toggle:checked {{
+    background-color: #0e0e0e;
+    border: 1px solid #f2f2f2;
+}}
+switch.wifi-toggle slider {{
+    background-color: #5c5c5c;
+    border-radius: 0px;
+    border: none;
+    min-width: 14px;
+    min-height: 14px;
+    margin: 2px;
+    box-shadow: none;
+}}
+switch.wifi-toggle:checked slider {{
+    background-color: #f2f2f2;
+    border-radius: 0px;
+    border: none;
+    min-width: 14px;
+    min-height: 14px;
+    margin: 2px;
+    box-shadow: none;
+}}
+""".encode("utf-8")
+
+
+class ScreenRecorderWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application):
+        super().__init__(application=app)
+        self.set_decorated(False)
+        self.set_title("Screen Recorder")
+        self.set_default_size(404, -1)
+        self.set_size_request(404, -1)
+        self.set_resizable(False)
+
+        Gtk4LayerShell.init_for_window(self)
+        Gtk4LayerShell.set_namespace(self, "hypr-screen-recorder")
+        Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.OVERLAY)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.TOP, True)
+        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.RIGHT, True)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.TOP, 42)
+        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.RIGHT, 10)
+        Gtk4LayerShell.set_exclusive_zone(self, -1)
+        Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
+
+        self.cfg = load_config()
+        self.monitors: list[dict] = get_monitors()
+        self.audio_outputs: list[tuple[str, str]] = [("default_output", "Default Output")]
+        self.audio_inputs: list[tuple[str, str]] = [("default_input", "Default Mic")]
+        self._syncing = False
+        self._installing = False
+        self._gsr_proc: subprocess.Popen | None = None
+        self._active_file: str = ""
+        self._active_start_ts: float = 0.0
+
+        self._build_ui()
+
+        self.connect("close-request", self._on_close_request)
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self._refresh_all()
+
+    def _on_close_request(self, _win) -> bool:
+        self.hide_panel()
+        return True
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, _state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.hide_panel()
+            return True
+        return False
+
+    def _set_btn_svg(self, btn: Gtk.Button, kind: str, col: str, tip: str) -> None:
+        img = Gtk.Image.new_from_pixbuf(render_svg_pixbuf(build_ui_svg(kind, col)))
+        img.set_pixel_size(14)
+        btn.set_child(img)
+        btn.set_tooltip_text(tip)
+        _apply_affordance(btn, tip)
+
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(16)
+        root.set_margin_bottom(16)
+        root.set_margin_start(18)
+        root.set_margin_end(18)
+
+        # 1. Header: SCREEN RECORDER  [READY/REC] [Folder]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.set_valign(Gtk.Align.CENTER)
+
+        lbl_title = Gtk.Label(label="SCREEN RECORDER", xalign=0)
+        lbl_title.set_css_classes(["sr-header-title"])
+        lbl_title.set_hexpand(True)
+        hdr.append(lbl_title)
+
+        self.lbl_status_tag = Gtk.Label(label="READY")
+        self.lbl_status_tag.set_css_classes(["sr-status-tag"])
+        self.lbl_status_tag.set_valign(Gtk.Align.CENTER)
+        hdr.append(self.lbl_status_tag)
+
+        self.btn_open_dir = Gtk.Button()
+        self.btn_open_dir.set_css_classes(["sr-icon-btn"])
+        self._set_btn_svg(self.btn_open_dir, "folder", "#cfcfcf", "Open recordings folder")
+        self.btn_open_dir.connect("clicked", lambda _b: self._open_output_dir())
+        hdr.append(self.btn_open_dir)
+        root.append(hdr)
+
+        # 2. Missing engine notice (shown only if gpu-screen-recorder is not installed)
+        self.box_missing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.box_missing.set_css_classes(["sr-frame"])
+        miss_in = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        miss_in.set_margin_top(12)
+        miss_in.set_margin_bottom(12)
+        miss_in.set_margin_start(12)
+        miss_in.set_margin_end(12)
+        lbl_miss = Gtk.Label(
+            label="gpu-screen-recorder is not installed yet. Install it to enable zero-copy 1080p 120 FPS hardware capture.",
+            xalign=0,
+            wrap=True,
+        )
+        lbl_miss.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        lbl_miss.set_css_classes(["sr-hint-lbl"])
+        miss_in.append(lbl_miss)
+        self.btn_install_gsr = Gtk.Button(label="Install gpu-screen-recorder")
+        self.btn_install_gsr.set_css_classes(["sr-cta-primary"])
+        _apply_affordance(self.btn_install_gsr, "Install gpu-screen-recorder package")
+        self.btn_install_gsr.connect("clicked", lambda _b: self._install_gsr())
+        miss_in.append(self.btn_install_gsr)
+        self.box_missing.append(miss_in)
+        self.box_missing.set_visible(False)
+        root.append(self.box_missing)
+
+        # 3. Primary Action Banner (Start / Stop + Active Summary)
+        cta_grp = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.btn_rec_action = Gtk.Button(label="Start Recording")
+        self.btn_rec_action.set_css_classes(["sr-cta-primary"])
+        _apply_affordance(self.btn_rec_action, "Start or stop screen recording")
+        self.btn_rec_action.connect("clicked", lambda _b: self._on_toggle_recording())
+        cta_grp.append(self.btn_rec_action)
+
+        summary_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        summary_strip.set_css_classes(["sr-summary-strip"])
+        self.lbl_summary = Gtk.Label(label="eDP-1 · Native · 120 FPS · HEVC · CFR", xalign=0)
+        self.lbl_summary.set_css_classes(["sr-summary-lbl"])
+        self.lbl_summary.set_ellipsize(Pango.EllipsizeMode.END)
+        self.lbl_summary.set_hexpand(True)
+        summary_strip.append(self.lbl_summary)
+        cta_grp.append(summary_strip)
+        root.append(cta_grp)
+
+        self.lbl_error = Gtk.Label(label="", xalign=0, wrap=True)
+        self.lbl_error.set_css_classes(["sr-err-lbl"])
+        self.lbl_error.set_visible(False)
+        root.append(self.lbl_error)
+
+        # 4. CAPTURE SOURCE
+        cap_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        lbl_cap = Gtk.Label(label="CAPTURE", xalign=0)
+        lbl_cap.set_css_classes(["sr-section-lbl"])
+        cap_sec.append(lbl_cap)
+
+        src_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        src_seg.set_homogeneous(True)
+        src_seg.set_css_classes(["sr-seg-box"])
+        self.src_btns: dict[str, Gtk.Button] = {}
+        for key, label in (("display", "Display"), ("portal", "Window"), ("region", "Region")):
+            b = Gtk.Button(label=label)
+            b.set_css_classes(["sr-seg-btn"])
+            _apply_affordance(b, f"Capture source {label}")
+            b.connect("clicked", lambda _b, k=key: self._set_cfg("source", k))
+            src_seg.append(b)
+            self.src_btns[key] = b
+        cap_sec.append(src_seg)
+
+        self.mon_frame = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.mon_frame.set_css_classes(["sr-frame", "sr-row", "sr-row-last"])
+        lbl_mk = Gtk.Label(label="DISPLAY", xalign=0)
+        lbl_mk.set_css_classes(["sr-field-lbl"])
+        self.mon_frame.append(lbl_mk)
+        self.btn_mon_val = Gtk.Button(label="eDP-1 · 1920x1080")
+        self.btn_mon_val.set_css_classes(["sr-dev-btn"])
+        self.btn_mon_val.set_hexpand(True)
+        self.btn_mon_val.set_halign(Gtk.Align.END)
+        _apply_affordance(self.btn_mon_val, "Switch target monitor")
+        self.btn_mon_val.connect("clicked", lambda _b: self._cycle_monitor())
+        self.mon_frame.append(self.btn_mon_val)
+        cap_sec.append(self.mon_frame)
+        root.append(cap_sec)
+
+        # 5. VIDEO SETTINGS
+        vid_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lbl_vid = Gtk.Label(label="VIDEO", xalign=0)
+        lbl_vid.set_css_classes(["sr-section-lbl"])
+        vid_sec.append(lbl_vid)
+
+        # FPS segmented bar
+        fps_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        fps_row.append(Gtk.Label(label="FRAME RATE", xalign=0, css_classes=["sr-field-lbl"]))
+        fps_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        fps_seg.set_homogeneous(True)
+        fps_seg.set_css_classes(["sr-seg-box"])
+        self.fps_btns: dict[int, Gtk.Button] = {}
+        for fps_val in (30, 60, 90, 120):
+            b = Gtk.Button(label=f"{fps_val} FPS")
+            b.set_css_classes(["sr-seg-btn"])
+            _apply_affordance(b, f"Set frame rate to {fps_val} FPS")
+            b.connect("clicked", lambda _b, fv=fps_val: self._set_cfg("fps", fv))
+            fps_seg.append(b)
+            self.fps_btns[fps_val] = b
+        fps_row.append(fps_seg)
+        vid_sec.append(fps_row)
+
+        # Resolution presets
+        res_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        res_row.append(Gtk.Label(label="RESOLUTION", xalign=0, css_classes=["sr-field-lbl"]))
+        res_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        res_box.set_homogeneous(True)
+        self.res_btns: dict[str, Gtk.Button] = {}
+        for rk, rl in (("native", "Native"), ("1080p", "1080p"), ("900p", "900p"), ("720p", "720p")):
+            b = Gtk.Button(label=rl)
+            b.set_css_classes(["sr-preset-btn"])
+            _apply_affordance(b, f"Set resolution to {rl}")
+            b.connect("clicked", lambda _b, k=rk: self._set_cfg("resolution", k))
+            res_box.append(b)
+            self.res_btns[rk] = b
+        res_row.append(res_box)
+        vid_sec.append(res_row)
+
+        # Codec + Container side-by-side
+        cc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+        codec_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        codec_col.set_hexpand(True)
+        codec_col.append(Gtk.Label(label="CODEC (VA-API)", xalign=0, css_classes=["sr-field-lbl"]))
+        codec_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        codec_box.set_homogeneous(True)
+        self.codec_btns: dict[str, Gtk.Button] = {}
+        for ck, cl in (("hevc", "HEVC"), ("h264", "H.264"), ("auto", "Auto")):
+            b = Gtk.Button(label=cl)
+            b.set_css_classes(["sr-preset-btn"])
+            _apply_affordance(b, f"Set video codec to {cl}")
+            b.connect("clicked", lambda _b, k=ck: self._set_cfg("codec", k))
+            codec_box.append(b)
+            self.codec_btns[ck] = b
+        codec_col.append(codec_box)
+        cc_row.append(codec_col)
+
+        cont_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        cont_col.append(Gtk.Label(label="FORMAT", xalign=0, css_classes=["sr-field-lbl"]))
+        cont_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        cont_box.set_homogeneous(True)
+        self.cont_btns: dict[str, Gtk.Button] = {}
+        for fk, fl in (("mp4", "MP4"), ("mkv", "MKV")):
+            b = Gtk.Button(label=fl)
+            b.set_css_classes(["sr-preset-btn"])
+            _apply_affordance(b, f"Set output format to {fl}")
+            b.connect("clicked", lambda _b, k=fk: self._set_cfg("container", k))
+            cont_box.append(b)
+            self.cont_btns[fk] = b
+        cont_col.append(cont_box)
+        cc_row.append(cont_col)
+        vid_sec.append(cc_row)
+
+        # Quality presets
+        qual_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        qual_row.append(Gtk.Label(label="QUALITY", xalign=0, css_classes=["sr-field-lbl"]))
+        qual_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        qual_box.set_homogeneous(True)
+        self.qual_btns: dict[str, Gtk.Button] = {}
+        for qk, ql in QUALITY_LABELS.items():
+            b = Gtk.Button(label=ql)
+            b.set_css_classes(["sr-preset-btn"])
+            _apply_affordance(b, f"Set video quality to {ql}")
+            b.connect("clicked", lambda _b, k=qk: self._set_cfg("quality", k))
+            qual_box.append(b)
+            self.qual_btns[qk] = b
+        qual_row.append(qual_box)
+        vid_sec.append(qual_row)
+
+        # Frame pacing mode
+        fm_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        fm_row.append(Gtk.Label(label="FRAME PACING", xalign=0, css_classes=["sr-field-lbl"]))
+        fm_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        fm_seg.set_homogeneous(True)
+        fm_seg.set_css_classes(["sr-seg-box"])
+        self.fm_btns: dict[str, Gtk.Button] = {}
+        for fk, fl in (("cfr", "Constant (CFR)"), ("vfr", "Variable (VFR)")):
+            b = Gtk.Button(label=fl)
+            b.set_css_classes(["sr-seg-btn"])
+            _apply_affordance(b, f"Set frame pacing to {fl}")
+            b.connect("clicked", lambda _b, k=fk: self._set_cfg("frame_mode", k))
+            fm_seg.append(b)
+            self.fm_btns[fk] = b
+        fm_row.append(fm_seg)
+        vid_sec.append(fm_row)
+        root.append(vid_sec)
+
+        # 6. AUDIO & OPTIONS
+        aud_sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        aud_sec.append(Gtk.Label(label="AUDIO & OPTIONS", xalign=0, css_classes=["sr-section-lbl"]))
+
+        aud_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        aud_frame.set_css_classes(["sr-frame"])
+
+        # Desktop Audio row
+        row_desk = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_desk.set_css_classes(["sr-row"])
+        desk_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        desk_col.set_hexpand(True)
+        desk_col.append(Gtk.Label(label="Desktop Audio", xalign=0, css_classes=["sr-opt-lbl"]))
+        self.btn_desk_dev = Gtk.Button(label="Default Output")
+        self.btn_desk_dev.set_css_classes(["sr-dev-btn"])
+        self.btn_desk_dev.set_halign(Gtk.Align.START)
+        self.btn_desk_dev.set_tooltip_text("Click to cycle speaker / output monitor")
+        _apply_affordance(self.btn_desk_dev, "Cycle desktop audio device")
+        self.btn_desk_dev.connect("clicked", lambda _b: self._cycle_audio("desktop"))
+        desk_col.append(self.btn_desk_dev)
+        row_desk.append(desk_col)
+        self.sw_desk = Gtk.Switch()
+        self.sw_desk.set_css_classes(["wifi-toggle"])
+        self.sw_desk.set_valign(Gtk.Align.CENTER)
+        _apply_affordance(self.sw_desk, "Toggle desktop audio recording")
+        self.sw_desk.connect("state-set", lambda _s, st: self._on_switch("desktop_audio", st))
+        row_desk.append(self.sw_desk)
+        aud_frame.append(row_desk)
+
+        # Microphone row
+        row_mic = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_mic.set_css_classes(["sr-row"])
+        mic_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        mic_col.set_hexpand(True)
+        mic_col.append(Gtk.Label(label="Microphone", xalign=0, css_classes=["sr-opt-lbl"]))
+        self.btn_mic_dev = Gtk.Button(label="Default Mic")
+        self.btn_mic_dev.set_css_classes(["sr-dev-btn"])
+        self.btn_mic_dev.set_halign(Gtk.Align.START)
+        self.btn_mic_dev.set_tooltip_text("Click to cycle microphone input")
+        _apply_affordance(self.btn_mic_dev, "Cycle microphone input device")
+        self.btn_mic_dev.connect("clicked", lambda _b: self._cycle_audio("mic"))
+        mic_col.append(self.btn_mic_dev)
+        row_mic.append(mic_col)
+        self.sw_mic = Gtk.Switch()
+        self.sw_mic.set_css_classes(["wifi-toggle"])
+        self.sw_mic.set_valign(Gtk.Align.CENTER)
+        _apply_affordance(self.sw_mic, "Toggle microphone recording")
+        self.sw_mic.connect("state-set", lambda _s, st: self._on_switch("mic_audio", st))
+        row_mic.append(self.sw_mic)
+        aud_frame.append(row_mic)
+
+        # Cursor row
+        row_cur = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_cur.set_css_classes(["sr-row", "sr-row-last"])
+        lbl_cur = Gtk.Label(label="Show Cursor", xalign=0)
+        lbl_cur.set_css_classes(["sr-opt-lbl"])
+        lbl_cur.set_hexpand(True)
+        row_cur.append(lbl_cur)
+        self.sw_cursor = Gtk.Switch()
+        self.sw_cursor.set_css_classes(["wifi-toggle"])
+        self.sw_cursor.set_valign(Gtk.Align.CENTER)
+        _apply_affordance(self.sw_cursor, "Toggle mouse cursor capture")
+        self.sw_cursor.connect("state-set", lambda _s, st: self._on_switch("cursor", st))
+        row_cur.append(self.sw_cursor)
+        aud_frame.append(row_cur)
+
+        aud_sec.append(aud_frame)
+        root.append(aud_sec)
+
+        # 7. OUTPUT DIRECTORY
+        out_frame = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        out_frame.set_css_classes(["sr-frame", "sr-row", "sr-row-last"])
+        out_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        out_col.set_hexpand(True)
+        out_col.append(Gtk.Label(label="OUTPUT", xalign=0, css_classes=["sr-field-lbl"]))
+        self.lbl_out_dir = Gtk.Label(label="Videos/Recordings", xalign=0)
+        self.lbl_out_dir.set_css_classes(["sr-opt-lbl"])
+        self.lbl_out_dir.set_ellipsize(Pango.EllipsizeMode.START)
+        out_col.append(self.lbl_out_dir)
+        out_frame.append(out_col)
+
+        btn_pick = Gtk.Button(label="Change")
+        btn_pick.set_css_classes(["sr-compact-btn"])
+        btn_pick.set_valign(Gtk.Align.CENTER)
+        _apply_affordance(btn_pick, "Choose output directory")
+        btn_pick.connect("clicked", lambda _b: self._pick_output_dir())
+        out_frame.append(btn_pick)
+        root.append(out_frame)
+
+        self.set_child(root)
+
+    def _active_monitor_info(self) -> dict:
+        sel = self.cfg.get("monitor") or ""
+        for m in self.monitors:
+            if m["name"] == sel:
+                return m
+        for m in self.monitors:
+            if m.get("focused"):
+                return m
+        return self.monitors[0]
+
+    def _set_cfg(self, key: str, value) -> None:
+        self.cfg[key] = value
+        save_config(self.cfg)
+        self._sync_ui_from_state()
+
+    def _on_switch(self, key: str, state: bool) -> bool:
+        if self._syncing:
+            return False
+        self.cfg[key] = bool(state)
+        save_config(self.cfg)
+        self._sync_ui_from_state()
+        return False
+
+    def _cycle_monitor(self) -> None:
+        if not self.monitors:
+            return
+        cur = self._active_monitor_info()["name"]
+        names = [m["name"] for m in self.monitors]
+        nxt = names[(names.index(cur) + 1) % len(names)] if cur in names else names[0]
+        self._set_cfg("monitor", nxt)
+
+    def _cycle_audio(self, kind: str) -> None:
+        if kind == "desktop":
+            devs = self.audio_outputs
+            key = "desktop_device"
+        else:
+            devs = self.audio_inputs
+            key = "mic_device"
+        if not devs:
+            return
+        cur = self.cfg.get(key)
+        ids = [d[0] for d in devs]
+        nxt = ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else ids[0]
+        self._set_cfg(key, nxt)
+
+    def _open_output_dir(self) -> None:
+        out_dir = Path(self.cfg.get("output_dir") or DEFAULT_OUTPUT_DIR)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.hide_panel()
+        subprocess.Popen(["thunar", str(out_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _pick_output_dir(self) -> None:
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Select Recordings Folder")
+        cur_dir = Path(self.cfg.get("output_dir") or DEFAULT_OUTPUT_DIR)
+        cur_dir.mkdir(parents=True, exist_ok=True)
+        dialog.set_initial_folder(Gio.File.new_for_path(str(cur_dir)))
+
+        def _done(dlg, res):
+            try:
+                folder = dlg.select_folder_finish(res)
+                if folder and folder.get_path():
+                    self._set_cfg("output_dir", folder.get_path())
+            except Exception:
+                pass
+
+        dialog.select_folder(self, None, _done)
+
+    def _install_gsr(self) -> None:
+        if self._installing:
+            return
+        self._installing = True
+        self.btn_install_gsr.set_sensitive(False)
+        self.btn_install_gsr.set_label("Installing...")
+
+        def _worker():
+            r = subprocess.run(
+                ["pkexec", "pacman", "-S", "--needed", "--noconfirm", "gpu-screen-recorder"],
+                capture_output=True,
+                text=True,
+            )
+            def _finish():
+                self._installing = False
+                self.btn_install_gsr.set_sensitive(True)
+                self.btn_install_gsr.set_label("Install gpu-screen-recorder")
+                if r.returncode != 0 and not shutil.which("gpu-screen-recorder"):
+                    self.lbl_error.set_text("Install canceled or failed. Run: sudo pacman -S gpu-screen-recorder")
+                    self.lbl_error.set_visible(True)
+                else:
+                    self.lbl_error.set_visible(False)
+                self._sync_ui_from_state()
+                return False
+            GLib.idle_add(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _profile_summary(self) -> str:
+        src = self.cfg.get("source", "display")
+        if src == "display":
+            mon = self._active_monitor_info()["name"]
+            src_txt = mon
+        elif src == "portal":
+            src_txt = "Window"
+        else:
+            src_txt = "Region"
+        res_txt = "Native" if self.cfg.get("resolution") == "native" else str(self.cfg.get("resolution"))
+        fps_txt = f"{int(self.cfg.get('fps', 120))} FPS"
+        cod_txt = str(self.cfg.get("codec", "hevc")).upper()
+        fm_txt = str(self.cfg.get("frame_mode", "cfr")).upper()
+        return f"{src_txt} · {res_txt} · {fps_txt} · {cod_txt} · {fm_txt}"
+
+    def _refresh_all(self) -> None:
+        def _worker():
+            mons = get_monitors()
+            outs, ins = get_audio_devices()
+            def _apply():
+                self.monitors = mons
+                self.audio_outputs = outs
+                self.audio_inputs = ins
+                self._sync_ui_from_state()
+                return False
+            GLib.idle_add(_apply)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _sync_ui_from_state(self) -> None:
+        has_gsr = shutil.which("gpu-screen-recorder") is not None
+        active = read_active_state()
+        is_rec = active is not None
+
+        self.box_missing.set_visible(not has_gsr)
+        self.btn_rec_action.set_sensitive(has_gsr)
+
+        if is_rec:
+            self.lbl_status_tag.set_text("RECORDING")
+            self.lbl_status_tag.set_css_classes(["sr-status-tag", "is-rec"])
+            self.btn_rec_action.set_label("Stop Recording")
+            self.btn_rec_action.set_css_classes(["sr-cta-stop"])
+            f_name = os.path.basename(active.get("file") or "")
+            summ = active.get("summary") or self._profile_summary()
+            self.lbl_summary.set_text(f"{summ} · {f_name}" if f_name else summ)
+        else:
+            self.lbl_status_tag.set_text("READY" if has_gsr else "MISSING")
+            self.lbl_status_tag.set_css_classes(["sr-status-tag"])
+            self.btn_rec_action.set_label("Start Recording")
+            self.btn_rec_action.set_css_classes(["sr-cta-primary"])
+            self.lbl_summary.set_text(self._profile_summary())
+
+        for k, b in self.src_btns.items():
+            b.set_sensitive(not is_rec)
+            b.set_css_classes(["sr-seg-btn", "is-active"] if self.cfg.get("source") == k else ["sr-seg-btn"])
+
+        mon = self._active_monitor_info()
+        self.mon_frame.set_visible(self.cfg.get("source") == "display")
+        self.btn_mon_val.set_label(f"{mon['name']} · {mon['width']}×{mon['height']} @ {mon['hz']}Hz")
+        self.btn_mon_val.set_sensitive(not is_rec)
+
+        for fv, b in self.fps_btns.items():
+            b.set_sensitive(not is_rec)
+            b.set_css_classes(["sr-seg-btn", "is-active"] if int(self.cfg.get("fps", 120)) == fv else ["sr-seg-btn"])
+
+        for rk, b in self.res_btns.items():
+            b.set_sensitive(not is_rec)
+            b.set_css_classes(["sr-preset-btn", "is-active"] if self.cfg.get("resolution") == rk else ["sr-preset-btn"])
+
+        for ck, b in self.codec_btns.items():
+            b.set_sensitive(not is_rec)
+            b.set_css_classes(["sr-preset-btn", "is-active"] if self.cfg.get("codec") == ck else ["sr-preset-btn"])
+
+        for fk, b in self.cont_btns.items():
+            b.set_sensitive(not is_rec)
+            b.set_css_classes(["sr-preset-btn", "is-active"] if self.cfg.get("container") == fk else ["sr-preset-btn"])
+
+        for qk, b in self.qual_btns.items():
+            b.set_sensitive(not is_rec)
+            b.set_css_classes(["sr-preset-btn", "is-active"] if self.cfg.get("quality") == qk else ["sr-preset-btn"])
+
+        for fmk, b in self.fm_btns.items():
+            b.set_sensitive(not is_rec)
+            b.set_css_classes(["sr-seg-btn", "is-active"] if self.cfg.get("frame_mode") == fmk else ["sr-seg-btn"])
+
+        # Audio devices & switches
+        desk_id = self.cfg.get("desktop_device", "default_output")
+        desk_lbl = next((lbl for did, lbl in self.audio_outputs if did == desk_id), "Default Output")
+        self.btn_desk_dev.set_label(desk_lbl)
+        self.btn_desk_dev.set_sensitive((not is_rec) and bool(self.cfg.get("desktop_audio", True)))
+
+        mic_id = self.cfg.get("mic_device", "default_input")
+        mic_lbl = next((lbl for mid, lbl in self.audio_inputs if mid == mic_id), "Default Mic")
+        self.btn_mic_dev.set_label(mic_lbl)
+        self.btn_mic_dev.set_sensitive((not is_rec) and bool(self.cfg.get("mic_audio", False)))
+
+        self._syncing = True
+        self.sw_desk.set_active(bool(self.cfg.get("desktop_audio", True)))
+        self.sw_mic.set_active(bool(self.cfg.get("mic_audio", False)))
+        self.sw_cursor.set_active(bool(self.cfg.get("cursor", True)))
+        self._syncing = False
+        self.sw_desk.set_sensitive(not is_rec)
+        self.sw_mic.set_sensitive(not is_rec)
+        self.sw_cursor.set_sensitive(not is_rec)
+
+        self.lbl_out_dir.set_text(_short_home_path(str(self.cfg.get("output_dir") or DEFAULT_OUTPUT_DIR)))
+
+    def _on_toggle_recording(self) -> None:
+        if read_active_state() is not None:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    def start_recording(self) -> None:
+        if not shutil.which("gpu-screen-recorder"):
+            self.lbl_error.set_text("gpu-screen-recorder is not installed.")
+            self.lbl_error.set_visible(True)
+            return
+
+        self.lbl_error.set_visible(False)
+        cfg = dict(self.cfg)
+        summary = self._profile_summary()
+        mon = self._active_monitor_info()["name"]
+
+        # Hide panel immediately as requested
+        self.hide_panel()
+
+        def _launch_worker():
+            region_arg = None
+            src = cfg.get("source", "display")
+            if src == "region":
+                time.sleep(0.15)
+                r = subprocess.run(["slurp", "-f", "%wx%h+%x+%y"], capture_output=True, text=True)
+                if r.returncode != 0 or not r.stdout.strip():
+                    return
+                region_arg = r.stdout.strip()
+
+            out_dir = Path(cfg.get("output_dir") or DEFAULT_OUTPUT_DIR)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ext = "mkv" if cfg.get("container") == "mkv" else "mp4"
+            stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            out_file = str(out_dir / f"Recording_{stamp}.{ext}")
+
+            cmd = ["gpu-screen-recorder"]
+            if src == "display":
+                cmd.extend(["-w", mon])
+            elif src == "portal":
+                cmd.extend(["-w", "portal"])
+            else:
+                cmd.extend(["-w", "region", "-region", region_arg])
+
+            res_val = RES_MAP.get(cfg.get("resolution", "native"))
+            if res_val:
+                cmd.extend(["-s", res_val])
+
+            cmd.extend(["-f", str(int(cfg.get("fps", 120)))])
+            cmd.extend(["-fm", str(cfg.get("frame_mode", "cfr"))])
+            cmd.extend(["-k", str(cfg.get("codec", "hevc"))])
+            cmd.extend(["-q", str(cfg.get("quality", "very_high"))])
+            cmd.extend(["-encoder", "gpu"])
+            cmd.extend(["-cursor", "yes" if cfg.get("cursor", True) else "no"])
+
+            if cfg.get("desktop_audio", True):
+                cmd.extend(["-a", str(cfg.get("desktop_device") or "default_output")])
+            if cfg.get("mic_audio", False):
+                cmd.extend(["-a", str(cfg.get("mic_device") or "default_input")])
+
+            cmd.extend(["-o", out_file])
+
+            # Fallback safety for systems using Hyprland screen_shader instead of CRTC gamma LUT:
+            # temporarily suspend screen_shader during recording so captured video has neutral colors.
+            saved_shader = ""
+            try:
+                sr = subprocess.run(["hyprctl", "getoption", "decoration:screen_shader"], capture_output=True, text=True, timeout=0.5)
+                for ln in sr.stdout.splitlines():
+                    if ln.startswith("str:"):
+                        val = ln.split("str:", 1)[1].strip()
+                        if val and val != "[[EMPTY]]":
+                            saved_shader = val
+                        break
+                if saved_shader:
+                    subprocess.run(
+                        ["hyprctl", "repl", "hl.config({ decoration = { screen_shader = '' } })"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5,
+                    )
+                    time.sleep(0.08)
+            except Exception:
+                saved_shader = ""
+
+            def _restore_shader():
+                if saved_shader:
+                    try:
+                        subprocess.run(
+                            ["hyprctl", "repl", f"hl.config({{ decoration = {{ screen_shader = '{saved_shader}' }} }})"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5,
+                        )
+                    except Exception:
+                        pass
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                _restore_shader()
+                send_rec_notification("recording.error", "Recording Failed", str(exc))
+                return
+
+            # Wait briefly to verify gpu-screen-recorder didn't fail immediately
+            time.sleep(0.35)
+            rc = proc.poll()
+            if rc is not None:
+                _restore_shader()
+                err_txt = ""
+                try:
+                    err_txt = (proc.stderr.read() or "").strip().splitlines()[-1]
+                except Exception:
+                    err_txt = f"Exited with code {rc}"
+                send_rec_notification("recording.error", "Recording Failed", err_txt[:140])
+                return
+
+            self._gsr_proc = proc
+            self._active_file = out_file
+            self._active_start_ts = time.monotonic()
+            write_active_state({
+                "pid": proc.pid,
+                "file": out_file,
+                "summary": summary,
+                "started_at": time.time(),
+            })
+            send_rec_notification("recording.started", "Recording Started", summary)
+
+            # Wait for process to finish in background so manual/external stop still notifies cleanly
+            proc.wait()
+            _restore_shader()
+            elapsed = int(max(0.0, time.monotonic() - self._active_start_ts))
+            if STATE_FILE.exists():
+                try:
+                    STATE_FILE.unlink()
+                except OSError:
+                    pass
+            time.sleep(0.25)
+            h, rem = divmod(elapsed, 3600)
+            m, s = divmod(rem, 60)
+            dur = f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+            if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
+                send_rec_notification(
+                    "recording.saved",
+                    "Recording Saved",
+                    f"Saved: {_short_home_path(out_file)} ({dur})",
+                    file_path=out_file,
+                )
+            else:
+                send_rec_notification("recording.stopped", "Recording Stopped", f"Recording ended ({dur})")
+            GLib.idle_add(lambda: (self._sync_ui_from_state(), False)[1])
+
+        threading.Thread(target=_launch_worker, daemon=True).start()
+
+    def stop_recording(self) -> None:
+        st = read_active_state()
+        self.hide_panel()
+        if not st:
+            return
+        pid = int(st.get("pid", 0))
+        if pid > 1:
+            try:
+                os.kill(pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+
+    def show_panel(self) -> None:
+        self._refresh_all()
+        self.set_visible(True)
+        self.present()
+        close_other_modals()
+        GLib.idle_add(lambda: (self.btn_rec_action.grab_focus(), False)[1])
+
+    def hide_panel(self) -> None:
+        self.set_visible(False)
+
+
+class ScreenRecorderApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.cachyos.screenrecorder")
+        self.window: ScreenRecorderWindow | None = None
+        self.css_provider: Gtk.CssProvider | None = None
+        self._last_toggle_ts = 0.0
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+        settings = Gtk.Settings.get_default()
+        if settings:
+            settings.set_property("gtk-application-prefer-dark-theme", True)
+        self.css_provider = Gtk.CssProvider()
+        self.css_provider.load_from_data(build_css_data())
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            self.css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_USER + 100,
+        )
+        self.hold()
+        self.window = ScreenRecorderWindow(self)
+        self.window.set_visible(False)
+        self._setup_ipc()
+
+    def do_activate(self) -> None:
+        if not self.window:
+            self.window = ScreenRecorderWindow(self)
+            self._setup_ipc()
+        self.window.set_visible(False)
+
+    def _setup_ipc(self) -> None:
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except OSError:
+                pass
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(SOCK_PATH)
+        server.listen(16)
+        server.setblocking(False)
+
+        def on_readable(_src, _cond):
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+                msg = ""
+                try:
+                    conn.settimeout(0.1)
+                    chunks = []
+                    while True:
+                        data = conn.recv(512)
+                        if not data:
+                            break
+                        chunks.append(data)
+                        if b"\n" in data:
+                            break
+                    msg = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+                    if msg in ("is_visible", "status"):
+                        conn.sendall(b"true\n" if (self.window and self.window.get_visible()) else b"false\n")
+                except Exception:
+                    msg = ""
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+                if not msg or not self.window:
+                    continue
+
+                if msg == "toggle":
+                    now = time.monotonic()
+                    if (now - self._last_toggle_ts) < 0.12:
+                        continue
+                    self._last_toggle_ts = now
+                    if self.window.get_visible():
+                        self.window.hide_panel()
+                    else:
+                        self.window.show_panel()
+                elif msg == "show":
+                    self.window.show_panel()
+                elif msg in ("hide", "close"):
+                    self.window.hide_panel()
+                elif msg == "start":
+                    self.window.start_recording()
+                elif msg == "stop":
+                    self.window.stop_recording()
+                elif msg == "reload-theme":
+                    if self.css_provider:
+                        self.css_provider.load_from_data(build_css_data())
+            return True
+
+        GLib.io_add_watch(server.fileno(), GLib.IOCondition.IN, on_readable)
+
+
+def main() -> int:
+    app = ScreenRecorderApp()
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
