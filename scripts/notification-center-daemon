@@ -330,8 +330,10 @@ def extract_target_info(item: dict) -> dict:
             "recording failed",
             "screenshot copied",
             "window capture",
+            "deleted permanently",
+            "moved to trash",
         )
-    ) or "not saved to folder" in low_body:
+    ) or "not saved to folder" in low_body or "permanently deleted" in low_body:
         return {"type": "none", "target": "", "label": ""}
 
     # Saved screenshots & recordings -> explicit "Show in Files" button (with missing-file validation on click)
