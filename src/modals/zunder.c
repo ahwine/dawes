@@ -34,6 +34,7 @@ static void hide_all_other_modals(void) {
     send_hide("/tmp/hypr-media-player.sock");
     send_hide("/tmp/hypr-clock-popover.sock");
     send_hide("/tmp/hypr-tray-bar.sock");
+    send_hide("/tmp/hypr-screen-recorder.sock");
 }
 
 static int is_zunder_open(void) {
