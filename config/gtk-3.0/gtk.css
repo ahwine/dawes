@@ -133,11 +133,21 @@ window.thunar,
     min-height: 32px;
 }
 
-.thunar toolbar toolitem,
-.thunar toolbar .path-bar,
-.thunar .path-bar {
+.thunar toolbar toolitem {
     padding-left: 0px;
     margin-left: 0px;
+}
+
+/* Pull ThunarLocationButtons left to eliminate the 26px reserved slider space & show permanent bar frame */
+.thunar .path-bar {
+    background-color: #050505;
+    border: 1px solid #2e2e2e;
+    padding: 0px;
+    margin-left: -26px;
+}
+
+.thunar .path-bar:hover {
+    border-color: #5c5c5c;
 }
 
 .thunar .path-bar > button:first-child,
