@@ -10,9 +10,6 @@ notifications with Show in Files support.
 
 from __future__ import annotations
 
-import ctypes
-ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
-
 import datetime
 import json
 import os
@@ -28,8 +25,7 @@ from pathlib import Path
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-gi.require_version("Gtk4LayerShell", "1.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Gtk4LayerShell, Pango
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 SOCK_PATH = "/tmp/hypr-screen-recorder.sock"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -653,19 +649,9 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
         super().__init__(application=app)
         self.set_decorated(False)
         self.set_title("Screen Recorder")
-        self.set_default_size(404, -1)
-        self.set_size_request(404, -1)
+        self.set_default_size(404, 788)
+        self.set_size_request(404, 788)
         self.set_resizable(False)
-
-        Gtk4LayerShell.init_for_window(self)
-        Gtk4LayerShell.set_namespace(self, "hypr-screen-recorder")
-        Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.OVERLAY)
-        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.TOP, True)
-        Gtk4LayerShell.set_anchor(self, Gtk4LayerShell.Edge.RIGHT, True)
-        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.TOP, 42)
-        Gtk4LayerShell.set_margin(self, Gtk4LayerShell.Edge.RIGHT, 10)
-        Gtk4LayerShell.set_exclusive_zone(self, -1)
-        Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.ON_DEMAND)
 
         self.cfg = load_config()
         self.monitors: list[dict] = get_monitors()
@@ -1017,7 +1003,12 @@ class ScreenRecorderWindow(Gtk.ApplicationWindow):
         out_frame.append(btn_pick)
         root.append(out_frame)
 
-        self.set_child(self.panel_box)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.set_hexpand(True)
+        scroll.set_child(self.panel_box)
+        self.set_child(scroll)
 
     def _active_monitor_info(self) -> dict:
         sel = self.cfg.get("monitor") or ""
