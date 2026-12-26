@@ -108,7 +108,9 @@ local function get_logical_monitor_size()
 end
 
 local mon_lw, mon_lh = get_logical_monitor_size()
-local popover_x = math.max(10, mon_lw - 410)
+local panel_gap = 2
+local panel_top_y = 30 + panel_gap
+local right_panel_x = math.max(panel_gap, mon_lw - 404 - panel_gap)
 
 -- Control Center Popover
 hl.window_rule({
@@ -117,7 +119,7 @@ hl.window_rule({
 	float = true,
 	pin = true,
 	size = "404 524",
-	move = tostring(math.max(10, mon_lw - 414)) .. " 42",
+	move = tostring(right_panel_x) .. " " .. tostring(panel_top_y),
 	opaque = true,
 })
 
@@ -128,7 +130,7 @@ hl.window_rule({
 	float = true,
 	pin = true,
 	size = "404 524",
-	move = tostring(math.max(10, mon_lw - 414)) .. " 42",
+	move = tostring(right_panel_x) .. " " .. tostring(panel_top_y),
 	border_size = 0,
 	opaque = true,
 })
@@ -140,7 +142,7 @@ hl.window_rule({
 	float = true,
 	pin = true,
 	size = "404 788",
-	move = tostring(math.max(10, mon_lw - 414)) .. " 42",
+	move = tostring(right_panel_x) .. " " .. tostring(panel_top_y),
 	border_size = 0,
 	opaque = true,
 })
@@ -152,7 +154,7 @@ hl.window_rule({
 	float = true,
 	pin = true,
 	size = "300 500",
-	move = "166 42",
+	move = "166 " .. tostring(panel_top_y),
 	border_size = 0,
 	opaque = true,
 })
@@ -191,14 +193,14 @@ hl.window_rule({
 })
 
 -- Display Switcher OSD (Fn + F7 / Super + P)
-local disp_osd_x = math.max(10, mon_lw - 400)
+local disp_osd_x = math.max(panel_gap, mon_lw - 390 - panel_gap)
 hl.window_rule({
 	name = "display-switcher-rule",
 	match = { title = "^(Display Switcher)$" },
 	float = true,
 	pin = true,
 	size = "390 436",
-	move = tostring(disp_osd_x) .. " 42",
+	move = tostring(disp_osd_x) .. " " .. tostring(panel_top_y),
 	opaque = true,
 })
 
