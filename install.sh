@@ -151,16 +151,19 @@ enable_user_services() {
         info "Reloading systemd user daemon..."
         systemctl --user daemon-reload || true
         systemctl --user enable \
+            hypr-gamma-daemon.service \
             clock-popover-daemon.service \
             control-center-daemon.service \
             notification-center-daemon.service \
             notif-popup-daemon.service \
+            screen-recorder-daemon.service \
             power-menu-daemon.service \
             media-player-daemon.service \
             tray-bar-daemon.service \
             emoji-picker-daemon.service \
             display-osd.service \
             hypr-osd.service \
+            flameshot.service \
             hyprpolkitagent.service \
             battery-monitor.service \
             device-monitor.service \

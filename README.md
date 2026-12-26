@@ -60,11 +60,12 @@ Although tailored to my daily workflow on Arch/CachyOS, everything deployed by d
 ## Features
 
 - Modular HyprLua configuration split across `monitors.lua`, `env.lua`, `core.lua`, `binds.lua`, `rules.lua`, `autostart.lua`, and `theme_colors.lua`, with automatic loading of `~/.config/hypr/modules/local.lua` for machine-specific tweaks.
-- Unified GTK4 Control Center (`SUPER + A`) with hidden scrollbars, inline Wi-Fi password and hidden-network drawers, an Advanced Wi-Fi page (DHCP/manual IPv4, Cloudflare/Google/Quad9/AdGuard DNS presets, metered flag, MAC randomization), Bluetooth and live gamepad tester, Night Light Kelvin shader, Caffeine timer, Location toggle, Power Mode telemetry, Sound mixer, and Display controls.
+- Unified GTK4 Control Center (`SUPER + A`) with hidden scrollbars, inline Wi-Fi password and hidden-network drawers, an Advanced Wi-Fi page (DHCP/manual IPv4, Cloudflare/Google/Quad9/AdGuard DNS presets, metered flag, MAC randomization), Bluetooth and live gamepad tester, Hardware CRTC Gamma Night Light (warm eyes while recordings and screenshots stay neutral), Caffeine timer, Location toggle, Power Mode telemetry, Sound mixer, and Display controls.
 - Native `org.freedesktop.Notifications` DBus server (`notif-popup-daemon`) and history panel (`SUPER + N`) with `12px` card spacing, inverted mention cards, hover-pause with header close button, `Show in Files` actions for saved captures, click-to-content `ActionInvoked` dispatch, and `agent-turn-notify` support for Codex, Antigravity, and OpenCode.
+- Right-side GTK4 Layer-Shell Screen Recorder panel (`SUPER + R`) powered by `gpu-screen-recorder` (zero-copy KMS / VA-API up to 120 FPS, HEVC/H.264, CFR/VFR, Display/Window/Region capture, desktop and mic audio selection), paired with a minimal blinking red dot top-bar indicator and `Recording Saved` notifications.
+- Multi-mode Wayland screenshot workflow (`SUPER + SHIFT + S` / `Print`) entering Flameshot Rectangle immediately with a floating top-center SVG icon switcher for Rectangle, Window (dimming only unselected areas), Fullscreen (clean capture without overlay or bar), and Freeform lasso capture, with Flameshot running silently from boot and hidden from the system tray.
 - Collapsible GTK4 Layer-Shell system tray (`SUPER + B`) positioned next to the CPU meter, per-app activity dots, right-click `Open | Exit` strip, and a synchronized notification bell indicator.
-- Instant C Unix-socket triggers (`src/modals/`) keeping panel toggles responsive without Python cold-start latency, coordinated by `hypr-modal-mgr` so only one overlay stays open at a time.
-- Universal recording alerts and a blinking `REC MM:SS` top-bar indicator covering OBS Studio, Kooha, `wf-recorder`, `wl-screenrec`, `gpu-screen-recorder`, and `ffmpeg`.
+- Instant C Unix-socket triggers (`src/modals/`) and `hypr-gamma-daemon` keeping panel toggles and hardware CRTC Night Light responsive without Python cold-start latency, coordinated by `hypr-modal-mgr` so only one overlay stays open at a time.
 - Custom `LD_PRELOAD` enhancements for Thunar (`src/thunar-diskbar/`, adding a disk-usage bar and direct clipboard image paste) and Zunder (`src/zunder-block-cursor/`, rendering a thin blinking vertical caret).
 - Complete CLI and terminal suite including Kitty, modular Zsh, Neovim (`lazy.nvim`), Tmux, Yazi, Btop, Cava with custom shaders, Fastfetch, Bat, Fzf, and Zathura.
 
@@ -136,8 +137,9 @@ Log out and select Hyprland at your display manager, or run `hyprctl reload` if 
 | `SUPER + W` | Toggle Waypaper wallpaper picker |
 | `SUPER + SHIFT + M` | Toggle Media Player panel |
 | `SUPER + P` | Open Display Switcher OSD |
-| `SUPER + SHIFT + S` / `Print` | Launch Snipping Tool |
-| `SUPER + SHIFT + R` | Launch OBS Studio |
+| `SUPER + R` / `SUPER + SHIFT + R` | Toggle Screen Recorder panel (`gpu-screen-recorder`) |
+| `SUPER + ALT + R` | Enter Window Resize mode |
+| `SUPER + SHIFT + S` / `Print` | Launch Multi-Mode Screenshot (Rectangle, Window, Fullscreen, Freeform) |
 | `SUPER + L` | Lock screen with Hyprlock |
 | `SUPER + C` | Close active window |
 | `SUPER + Space` | Toggle floating mode |
