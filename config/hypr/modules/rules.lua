@@ -133,8 +133,17 @@ hl.window_rule({
 	opaque = true,
 })
 
--- Screen Recorder Popover (Super + R) now uses GTK4 Layer-Shell (hypr-screen-recorder)
--- anchored TOP=42 RIGHT=10 so it never drifts toward center regardless of panel height.
+-- Screen Recorder Popover (Super + R, exact same window_rule + popin 85% animation as Notification Center)
+hl.window_rule({
+	name = "screen-recorder-rule",
+	match = { title = "^(Screen Recorder)$" },
+	float = true,
+	pin = true,
+	size = "404 788",
+	move = tostring(math.max(10, mon_lw - 414)) .. " 42",
+	border_size = 0,
+	opaque = true,
+})
 
 -- Media Player Popover (aligned directly under Waybar left media module)
 hl.window_rule({
@@ -585,13 +594,6 @@ hl.layer_rule({
 	name = "tray-notif-instant",
 	match = { namespace = "^hypr-(tray-bar|tray-menu|notif-bar|notif-popup|snip-bar|snip-freeform)$" },
 	no_anim = true,
-	blur = false,
-})
-
-hl.layer_rule({
-	name = "screen-recorder-layer",
-	match = { namespace = "^hypr-screen-recorder$" },
-	animation = "popin 85%",
 	blur = false,
 })
 
