@@ -127,6 +127,15 @@ static void install_css_once(void) {
         "  border: 1px solid #3a3a3a;"
         "  color: #ffffff;"
         "}"
+        /* Align sibling action buttons (e.g. New Folder) in #hypr-fc-pbrow to exact 30px height */
+        "filechooser #hypr-fc-pbrow > button:not(#hypr-fc-editbtn),"
+        "dialog:not(.thunar-custom-modal) #hypr-fc-pbrow > button:not(#hypr-fc-editbtn),"
+        "window.background:not(.thunar):not(.thunar-custom-modal):not(.mozilla) #hypr-fc-pbrow > button:not(#hypr-fc-editbtn) {"
+        "  padding: 2px 8px;"
+        "  margin: 0px 0px 0px 2px;"
+        "  min-height: 24px;"
+        "  min-width: 28px;"
+        "}"
         /* Outer wrapper for edit mode matching #hypr-fc-pbrow height & divider */
         "filechooser #hypr-fc-locwrap,"
         "dialog #hypr-fc-locwrap,"
@@ -516,10 +525,13 @@ static void attach_pathbar(GtkFileChooserWidget *fc) {
     /* Place edit_btn right after GtkPathBar (before New Folder / MenuButton) so breadcrumbs stay left-aligned */
     gtk_box_pack_start(GTK_BOX(pathbar_box), edit_btn, TRUE, TRUE, 0);
     GList *pb_kids = gtk_container_get_children(GTK_CONTAINER(pathbar_box));
+    for (GList *l = pb_kids; l; l = l->next) {
+        GtkWidget *kid = GTK_WIDGET(l->data);
+        gtk_widget_set_valign(kid, GTK_ALIGN_CENTER);
+    }
     if (pb_kids && pb_kids->data) {
         GtkWidget *pb = GTK_WIDGET(pb_kids->data);
         gtk_widget_set_hexpand(pb, FALSE);
-        gtk_widget_set_valign(pb, GTK_ALIGN_CENTER);
         gtk_box_set_child_packing(GTK_BOX(pathbar_box), pb, FALSE, FALSE, 0, GTK_PACK_START);
         gtk_box_reorder_child(GTK_BOX(pathbar_box), edit_btn, 1);
     }
