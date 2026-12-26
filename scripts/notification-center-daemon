@@ -232,13 +232,116 @@ def choose_notif_icon(appname: str, summary: str, body: str, category: str) -> s
     return "󰂚"
 
 
+def _resolve_saved_media_path(item: dict) -> str:
+    """Resolve the saved file path for a screenshot or recording notification (even if later deleted)."""
+    fp = (item.get("file_path") or "").strip()
+    if fp:
+        return fp
+    icon_path = (item.get("icon_path") or "").strip()
+    home_str = str(Path.home())
+    if icon_path.startswith(home_str + "/") and icon_path != "/tmp/flameshot-clipboard-preview.png":
+        return icon_path
+    text = f"{item.get('body', '')}\n{item.get('summary', '')}"
+    m_abs = re.search(
+        r"(/[^\s\"'<>|()]+\.(?:png|jpe?g|webp|mp4|mkv|webm|mov|gif|flv|avi|ts|m4v))",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m_abs:
+        return m_abs.group(1)
+    m_rel = re.search(
+        r"((?:Pictures|Videos|Desktop|Downloads)/[^\s\"'<>|()]+\.(?:png|jpe?g|webp|mp4|mkv|webm|mov|gif|flv|avi|ts|m4v))",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m_rel:
+        return str(Path.home() / m_rel.group(1))
+    m_name = re.search(
+        r"((?:Screenshot|Recording|screenshot|recording)[^\s\"'<>|()]*\.(?:png|jpe?g|mp4|mkv|webm))",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m_name:
+        fname = m_name.group(1)
+        base = Path.home() / ("Videos/Recordings" if fname.lower().endswith((".mp4", ".mkv", ".webm")) else "Pictures/Screenshots")
+        return str(base / fname)
+    return ""
+
+
+def show_in_file_manager(file_path: str) -> bool:
+    """Highlight an existing file in Thunar via org.freedesktop.FileManager1. Returns False if deleted."""
+    if not file_path:
+        return False
+    p = Path(file_path).expanduser()
+    if not p.is_file():
+        return False
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            "org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1",
+            "ShowItems",
+            GLib.Variant("(ass)", ([resolved.as_uri()], "")),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        return True
+    except Exception:
+        pass
+    try:
+        subprocess.Popen(
+            ["thunar", str(resolved.parent)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
 def extract_target_info(item: dict) -> dict:
     appname = item.get("appname", "").strip()
     summary = item.get("summary", "").strip()
     body = item.get("body", "").strip()
     urls = item.get("urls", "").strip()
-    icon_path = item.get("icon_path", "").strip()
+    category = (item.get("category") or "").strip().lower()
+    low_app = appname.lower()
+    low_sum = summary.lower()
+    low_body = body.lower()
     blob = f"{appname} {summary} {body}".lower()
+
+    # Purely informational status alerts: no useless "Open ..." button
+    if category in ("recording.started", "recording.stopped", "recording.error", "screenshot.copied"):
+        return {"type": "none", "target": "", "label": ""}
+    if any(
+        k in low_sum
+        for k in (
+            "recording started",
+            "recording stopped",
+            "recording failed",
+            "screenshot copied",
+            "window capture",
+        )
+    ) or "not saved to folder" in low_body:
+        return {"type": "none", "target": "", "label": ""}
+
+    # Saved screenshots & recordings -> explicit "Show in Files" button (with missing-file validation on click)
+    saved_media = _resolve_saved_media_path(item)
+    if category in ("recording.saved", "screenshot.saved") or (
+        saved_media and any(k in blob for k in ("saved", "screenshot", "recording"))
+    ):
+        if saved_media:
+            return {"type": "show-in-files", "target": saved_media, "label": "Show in Files"}
+        return {"type": "none", "target": "", "label": ""}
 
     if appname in ("Codex", "Antigravity", "OpenCode"):
         return {"type": "agent", "target": appname, "label": f"Open {appname}"}
@@ -247,21 +350,9 @@ def extract_target_info(item: dict) -> dict:
     if url_match:
         return {"type": "url", "target": url_match.group(1), "label": "Open Link"}
 
-    if any(k in blob for k in ("screenshot", "saved to", "flameshot", "grim")):
-        if icon_path and os.path.exists(icon_path) and icon_path.startswith("/home/"):
-            return {"type": "file", "target": icon_path, "label": "Open Screenshot"}
-        m_file = re.search(r"(screenshot-[0-9_-]+\.png)", f"{summary} {body}")
-        if m_file:
-            candidate = Path.home() / "Pictures/Screenshots" / m_file.group(1)
-            if candidate.exists():
-                return {"type": "file", "target": str(candidate), "label": "Open Screenshot"}
-        screenshots_dir = Path.home() / "Pictures/Screenshots"
-        if screenshots_dir.exists():
-            return {"type": "file", "target": str(screenshots_dir), "label": "Open Screenshots"}
-
     m_path = re.search(r"(/home/[a-zA-Z0-9_./-]+)", body)
-    if m_path and os.path.exists(m_path.group(1)):
-        return {"type": "file", "target": m_path.group(1), "label": "Open File"}
+    if m_path:
+        return {"type": "show-in-files", "target": m_path.group(1), "label": "Show in Files"}
 
     if "cachy-update" in blob or "updates available" in blob or "arch-update" in blob:
         return {"type": "update", "target": "arch-update", "label": "Run Update"}
@@ -274,11 +365,14 @@ def extract_target_info(item: dict) -> dict:
         return {"type": "control-center", "target": "bluetooth", "label": "Bluetooth Settings"}
     if any(k in blob for k in ("wi-fi", "wifi", "networkmanager", "wlan0")):
         return {"type": "control-center", "target": "wifi", "label": "Wi-Fi Settings"}
-    if appname.lower() == "devices":
+    if low_app == "devices":
         return {"type": "control-center", "target": "", "label": "Open Control Center"}
 
-    label = appname if appname and appname.lower() != "notify-send" else (summary or "App")
-    return {"type": "app", "target": appname or summary, "label": f"Open {label[:18]}"}
+    # Only offer "Open <App>" for real openable desktop applications, not transient system notices
+    if any(k in low_app for k in APP_LAUNCH_CMDS) or any(k in low_app for k in APP_CLASS_ALIASES):
+        return {"type": "app", "target": appname, "label": f"Open {appname[:18]}"}
+
+    return {"type": "none", "target": "", "label": ""}
 
 
 def _hypr_focus_address(addr: str) -> bool:
@@ -384,6 +478,13 @@ def execute_notification_target(item: dict) -> None:
         _focus_matching_window("firefox")
         return
 
+    if ttype == "none":
+        return
+
+    if ttype == "show-in-files":
+        show_in_file_manager(target)
+        return
+
     if ttype == "file":
         subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return
@@ -473,6 +574,7 @@ def fetch_notifications() -> tuple[list[dict], str]:
         body = clean_notification_text(str(val("body", "")))
         category = str(val("category", ""))
         urls = str(val("urls", ""))
+        file_path = str(val("file_path", ""))
         ts = int(val("timestamp", 0) or 0)
         urgency = str(val("urgency", "NORMAL"))
 
@@ -501,6 +603,7 @@ def fetch_notifications() -> tuple[list[dict], str]:
             "body": body,
             "category": category,
             "urls": urls,
+            "file_path": file_path,
             "icon_path": icon_path,
             "brand_svg": brand_svg,
             "timestamp": ts,
@@ -689,18 +792,21 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
             if i == self.selected_idx:
                 card.add_css_class("selected")
                 if source == "keyboard":
-                    if self.selected_action == "delete":
+                    if self.selected_action == "delete" or btn_open is None:
                         btn_del.add_css_class("kbd-target")
-                        btn_open.remove_css_class("kbd-target")
+                        if btn_open is not None:
+                            btn_open.remove_css_class("kbd-target")
                     else:
                         btn_open.add_css_class("kbd-target")
                         btn_del.remove_css_class("kbd-target")
                 else:
-                    btn_open.remove_css_class("kbd-target")
+                    if btn_open is not None:
+                        btn_open.remove_css_class("kbd-target")
                     btn_del.remove_css_class("kbd-target")
             else:
                 card.remove_css_class("selected")
-                btn_open.remove_css_class("kbd-target")
+                if btn_open is not None:
+                    btn_open.remove_css_class("kbd-target")
                 btn_del.remove_css_class("kbd-target")
 
         if scroll:
@@ -833,7 +939,35 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
         self.refresh_ui(preserve_index=True)
         self._notify_bar_refresh()
 
-    def on_card_clicked(self, item: dict) -> None:
+    def on_card_clicked(self, item: dict, btn_open: Gtk.Button | None = None) -> None:
+        target_info = extract_target_info(item)
+        if target_info["type"] == "none":
+            return
+
+        if target_info["type"] == "show-in-files":
+            fpath = target_info["target"]
+            if not fpath or not os.path.isfile(fpath):
+                # File was removed/deleted: show clear warning directly on the button without closing panel
+                if btn_open is None:
+                    for cw in self._card_widgets:
+                        if cw.get("nid") == item.get("id"):
+                            btn_open = cw.get("btn_open")
+                            break
+                if btn_open is not None:
+                    btn_open.set_label("Cannot Open · File Removed")
+                    btn_open.add_css_class("card-btn-missing")
+                    btn_open.set_sensitive(False)
+                    btn_open.set_cursor_from_name("not-allowed")
+                    btn_open.set_tooltip_text("File was deleted or moved from its folder")
+                return
+            nid = item.get("id")
+            if nid:
+                run_cmd(["dunstctl", "history-rm", str(nid)])
+            self._notify_bar_refresh()
+            self.hide_panel()
+            threading.Thread(target=show_in_file_manager, args=(fpath,), daemon=True).start()
+            return
+
         nid = item.get("id")
         invoked_native = False
         if nid:
@@ -981,18 +1115,25 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
             )
             card.add_controller(mid_click)
 
+            has_open = target_info["type"] != "none"
+
             # Clickable content button (top metadata + title + description).
             btn_body = Gtk.Button()
             btn_body.set_css_classes(["notif-body-btn"])
             btn_body.set_hexpand(True)
             btn_body.set_focusable(False)
-            btn_body.set_cursor_from_name("pointer")
-            btn_body.set_tooltip_text(f"{target_info['label']} (Click or Enter)")
-            btn_body.update_property(
-                [Gtk.AccessibleProperty.LABEL],
-                [f"{item['appname']}: {item['summary']}. {target_info['label']}"],
-            )
-            btn_body.connect("clicked", lambda _b, it=item: self.on_card_clicked(it))
+            btn_body.set_cursor_from_name("pointer" if has_open else "default")
+            if has_open:
+                btn_body.set_tooltip_text(f"{target_info['label']} (Click or Enter)")
+                btn_body.update_property(
+                    [Gtk.AccessibleProperty.LABEL],
+                    [f"{item['appname']}: {item['summary']}. {target_info['label']}"],
+                )
+            else:
+                btn_body.update_property(
+                    [Gtk.AccessibleProperty.LABEL],
+                    [f"{item['appname']}: {item['summary']}"],
+                )
 
             inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
 
@@ -1047,21 +1188,27 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
             btn_body.set_child(inner)
             card.append(btn_body)
 
-            # Flush integrated action footer: zero nested button borders inside the card's single 1px frame.
+            # Flush integrated action footer: only show primary action when notification has a real openable target.
             actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
             actions.set_css_classes(["card-actions"])
 
-            btn_open = Gtk.Button(label=target_info["label"])
-            btn_open.set_css_classes(["card-btn-open"])
-            btn_open.set_hexpand(True)
-            btn_open.set_focusable(False)
-            btn_open.set_cursor_from_name("pointer")
-            btn_open.set_tooltip_text(f"{target_info['label']} (Enter)")
-            btn_open.update_property([Gtk.AccessibleProperty.LABEL], [target_info["label"]])
-            btn_open.connect("clicked", lambda _b, it=item: self.on_card_clicked(it))
+            btn_open: Gtk.Button | None = None
+            if has_open:
+                btn_open = Gtk.Button(label=target_info["label"])
+                btn_open.set_css_classes(["card-btn-open"])
+                btn_open.set_hexpand(True)
+                btn_open.set_focusable(False)
+                btn_open.set_cursor_from_name("pointer")
+                btn_open.set_tooltip_text(f"{target_info['label']} (Enter)")
+                btn_open.update_property([Gtk.AccessibleProperty.LABEL], [target_info["label"]])
+                btn_open.connect("clicked", lambda _b, it=item, bo=btn_open: self.on_card_clicked(it, bo))
+                btn_body.connect("clicked", lambda _b, it=item, bo=btn_open: self.on_card_clicked(it, bo))
+                actions.append(btn_open)
 
             btn_del = Gtk.Button(label="✕ Delete")
-            btn_del.set_css_classes(["card-btn-del"])
+            btn_del.set_css_classes(["card-btn-del"] if has_open else ["card-btn-del", "solo-del"])
+            if not has_open:
+                btn_del.set_hexpand(True)
             btn_del.set_focusable(False)
             btn_del.set_cursor_from_name("pointer")
             btn_del.set_tooltip_text("Dismiss notification (Del or Middle-Click)")
@@ -1071,12 +1218,12 @@ class NotificationCenterWindow(Gtk.ApplicationWindow):
             )
             btn_del.connect("clicked", lambda _b, nid=item["id"]: self.on_dismiss_one(nid))
 
-            actions.append(btn_open)
             actions.append(btn_del)
             card.append(actions)
 
             self.list_box.append(card)
             self._card_widgets.append({
+                "nid": item["id"],
                 "card": card,
                 "btn_open": btn_open,
                 "btn_del": btn_del,
@@ -1346,6 +1493,16 @@ scrolledwindow, viewport {{
 .notif-card.selected .card-btn-del:active {{
     background-color: #ef4444;
     color: #000000;
+}}
+.notif-card .card-btn-del.solo-del {{
+    border-left: none;
+}}
+.notif-card .card-btn-open.card-btn-missing,
+.notif-card.selected .card-btn-open.card-btn-missing,
+.notif-card .card-btn-open.card-btn-missing:hover {{
+    background-color: #260b0b;
+    color: #fca5a5;
+    font-weight: 700;
 }}
 
 .footer-hint {{

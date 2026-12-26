@@ -782,6 +782,7 @@ class NotifCard(Gtk.Box):
         self._closing = False
         self._forced_hover = False
         self.slot: Gtk.Revealer | None = None
+        self.action_buttons: dict[str, Gtk.Button] = {}
 
         is_mention = payload["is_mention"]
         self.set_size_request(CARD_WIDTH, -1)
@@ -934,6 +935,7 @@ class NotifCard(Gtk.Box):
                 btn.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
                 set_accessible_label(btn, act_label)
                 btn.connect("clicked", lambda _b, k=act_key: self._on_action_click(k))
+                self.action_buttons[act_key] = btn
                 act_bar.append(btn)
             self.append(act_bar)
 
@@ -1315,6 +1317,16 @@ window.notif-popup-win, window.notif-popup-win.background {{
     background-color: #ffffff;
     color: #000000;
 }}
+
+.notif-act-btn.is-missing,
+.notif-act-btn.is-missing:hover,
+.notif-act-btn.primary.is-missing,
+.notif-act-btn.primary.is-missing:hover,
+.notif-card.hovered .notif-act-btn.primary.is-missing {{
+    background-color: #260b0b;
+    color: #fca5a5;
+    font-weight: 700;
+}}
 """
 
     def do_activate(self):
@@ -1498,6 +1510,7 @@ window.notif-popup-win, window.notif-popup-win.background {{
             "urgency": GLib.Variant("s", urg_map.get(int(entry.get("urgency", 1)), "NORMAL")),
             "stack_tag": GLib.Variant("s", entry.get("stack_tag", "")),
             "urls": GLib.Variant("s", entry.get("urls", "")),
+            "file_path": GLib.Variant("s", entry.get("file_path", "")),
         }
 
     def _on_dbus_method_call(self, conn, sender, obj_path, iface_name, method_name, params, invocation):
@@ -1775,9 +1788,6 @@ window.notif-popup-win, window.notif-popup-win.background {{
         if entry is None:
             return False
 
-        if from_popup and card is not None:
-            self.dismiss_card(nid)
-
         file_path = entry.get("file_path") or ""
         app_name = entry.get("app_name") or ""
         desktop_entry = entry.get("desktop_entry") or ""
@@ -1787,11 +1797,28 @@ window.notif-popup-win, window.notif-popup-win.background {{
         default_key = entry.get("default_action_key") or ""
         urls = entry.get("urls") or ""
 
-        # Explicit "Show in Files" button
-        if action_key == "show-in-files" and file_path:
-            self._remove_from_history(nid, emit_closed=True)
-            threading.Thread(target=open_in_file_manager, args=(file_path,), daemon=True).start()
-            return True
+        # Explicit "Show in Files" button: verify file still exists before opening!
+        if action_key == "show-in-files":
+            if file_path and os.path.isfile(file_path):
+                if from_popup and card is not None:
+                    self.dismiss_card(nid)
+                self._remove_from_history(nid, emit_closed=True)
+                threading.Thread(target=open_in_file_manager, args=(file_path,), daemon=True).start()
+                return True
+            if from_popup and card is not None:
+                btn = card.action_buttons.get("show-in-files")
+                if btn is not None:
+                    btn.set_label("Cannot Open · File Removed")
+                    btn.add_css_class("is-missing")
+                    btn.set_sensitive(False)
+                    btn.set_cursor_from_name("not-allowed")
+                    btn.set_tooltip_text("File was deleted or moved from its folder")
+                card.cancel_timer()
+                card._timeout_id = GLib.timeout_add(3500, card._on_timeout)
+            return False
+
+        if from_popup and card is not None:
+            self.dismiss_card(nid)
 
         # Determine which real DBus action (if any) to invoke on the sending application
         chosen_dbus_key = ""
