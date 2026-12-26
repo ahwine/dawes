@@ -37,9 +37,30 @@ from pathlib import Path
 
 SOCK_PATH = "/tmp/hypr-snip-overlay.sock"
 SHOT_DIR = Path.home() / "Pictures/Screenshots"
+FLAMESHOT_INI = Path.home() / ".config/flameshot/flameshot.ini"
 FRAME_PNG = Path("/tmp/hypr-snip-frame.png")
 PREVIEW_PNG = Path("/tmp/flameshot-clipboard-preview.png")
 PID_FILE = Path("/tmp/flameshot-snip-watch.pid")
+
+
+def load_flameshot_style() -> tuple[tuple[float, float, float], float]:
+    """Read uiColor and contrastOpacity from ~/.config/flameshot/flameshot.ini to match Flameshot exactly."""
+    ui_rgb = (42 / 255.0, 42 / 255.0, 42 / 255.0)  # default #2a2a2a
+    dim_alpha = 188 / 255.0                         # default contrastOpacity=188
+    if FLAMESHOT_INI.is_file():
+        try:
+            for line in FLAMESHOT_INI.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if s.startswith("uiColor="):
+                    hx = s.split("=", 1)[1].strip().lstrip("#")
+                    if len(hx) == 6:
+                        ui_rgb = (int(hx[0:2], 16) / 255.0, int(hx[2:4], 16) / 255.0, int(hx[4:6], 16) / 255.0)
+                elif s.startswith("contrastOpacity="):
+                    val = int(s.split("=", 1)[1].strip())
+                    dim_alpha = max(0.0, min(1.0, val / 255.0))
+        except Exception:
+            pass
+    return ui_rgb, dim_alpha
 
 IN_CLOSE_WRITE = 0x00000008
 IN_MOVED_TO = 0x00000080
@@ -509,6 +530,7 @@ def run_overlay_daemon() -> int:
             self.rect_box: tuple[float, float, float, float] | None = None
             self.lasso_pts: list[tuple[float, float]] = []
             self._busy_opening = False
+            self.fs_ui_rgb, self.fs_dim_alpha = load_flameshot_style()
 
         def do_startup(self) -> None:
             Gtk.Application.do_startup(self)
@@ -875,8 +897,8 @@ def run_overlay_daemon() -> int:
             cr.paint()
             cr.restore()
 
-            # 2. Dim veil over unselected areas
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.52)
+            # 2. Dim veil matching Flameshot's exact contrastOpacity (188/255)
+            cr.set_source_rgba(0.0, 0.0, 0.0, self.fs_dim_alpha)
             cr.rectangle(0, 0, w, h)
             cr.fill()
 
@@ -894,29 +916,23 @@ def run_overlay_daemon() -> int:
                     cr.paint()
                     cr.restore()
 
-                    cr.set_source_rgba(0.95, 0.95, 0.95, 1.0)
-                    cr.set_line_width(2.0)
-                    cr.rectangle(x1 + 1, y1 + 1, max(1, rw - 2), max(1, rh - 2))
+                    # Exact Flameshot SelectionWidget style: 1px solid uiColor border + 8 circular handles
+                    r_col, g_col, b_col = self.fs_ui_rgb
+                    cr.set_source_rgba(r_col, g_col, b_col, 1.0)
+                    cr.set_line_width(1.0)
+                    cr.rectangle(math.floor(x1) + 0.5, math.floor(y1) + 0.5, max(1.0, round(rw) - 1.0), max(1.0, round(rh) - 1.0))
                     cr.stroke()
 
-                    # Compact pixel dimensions tag
-                    label = f"{int(round(rw))} × {int(round(rh))}"
-                    cr.select_font_face("JetBrainsMono Nerd Font", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                    cr.set_font_size(11.0)
-                    ext = cr.text_extents(label)
-                    bw, bh = ext.width + 12, 20
-                    bx = x1
-                    by = y1 - bh - 4 if y1 >= bh + 6 else y2 + 4
-                    cr.set_source_rgba(10 / 255.0, 10 / 255.0, 10 / 255.0, 0.94)
-                    cr.rectangle(bx, by, bw, bh)
-                    cr.fill()
-                    cr.set_source_rgba(58 / 255.0, 58 / 255.0, 58 / 255.0, 1.0)
-                    cr.set_line_width(1.0)
-                    cr.rectangle(bx + 0.5, by + 0.5, bw - 1, bh - 1)
-                    cr.stroke()
-                    cr.set_source_rgba(242 / 255.0, 242 / 255.0, 242 / 255.0, 1.0)
-                    cr.move_to(bx + 6, by + 14)
-                    cr.show_text(label)
+                    mx = (x1 + x2) / 2.0
+                    my = (y1 + y2) / 2.0
+                    handle_r = 5.0
+                    for hx, hy in (
+                        (x1, y1), (mx, y1), (x2, y1),
+                        (x1, my),           (x2, my),
+                        (x1, y2), (mx, y2), (x2, y2),
+                    ):
+                        cr.arc(hx, hy, handle_r, 0.0, 2.0 * math.pi)
+                        cr.fill()
 
             elif self.mode == "window" and self.hovered_win is not None:
                 hw = self.hovered_win
@@ -991,6 +1007,7 @@ def run_overlay_daemon() -> int:
                     self.lasso_pts.clear()
                     self.hovered_win = None
                     self.bar_hovered = False
+                    self.fs_ui_rgb, self.fs_dim_alpha = load_flameshot_style()
                     self._sync_mode_buttons()
                     if initial_mode == "full":
                         self._commit_fullscreen()

@@ -1,0 +1,22 @@
+diff --git a/src/widgets/capture/selectionwidget.cpp b/src/widgets/capture/selectionwidget.cpp
+index 8458415..83987bf 100644
+--- a/src/widgets/capture/selectionwidget.cpp
++++ b/src/widgets/capture/selectionwidget.cpp
+@@ -133,6 +133,7 @@ void SelectionWidget::setGeometryAnimated(const QRect& r)
+ void SelectionWidget::setGeometry(const QRect& r)
+ {
+     QWidget::setGeometry(r + QMargins(MARGIN, MARGIN, MARGIN, MARGIN));
++    updateAreas();
+     updateCursor();
+     if (isVisible()) {
+         emit geometryChanged();
+@@ -184,8 +185,8 @@ void SelectionWidget::parentMousePressEvent(QMouseEvent* e)
+ 
+ void SelectionWidget::parentMouseReleaseEvent(QMouseEvent* e)
+ {
+-    // released outside of the selection area
+-    if (!getMouseSide(e->pos())) {
++    // released outside of the selection area (never hide when finishing an active resize/move drag)
++    if (!m_activeSide && !getMouseSide(e->pos())) {
+         hide();
+     }
