@@ -141,35 +141,8 @@ def copy_png_to_clipboard(img_path: Path) -> None:
 
 
 def suspend_or_resume_overlays(suspend: bool) -> None:
-    def _send(sp: str, cmd: str) -> None:
-        if not os.path.exists(sp):
-            return
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(0.05)
-                s.connect(sp)
-                s.sendall((cmd + "\n").encode("utf-8"))
-        except OSError:
-            pass
-
-    if suspend:
-        _send("/tmp/hypr-notif-popup.sock", "suspend")
-        for sp in (
-            "/tmp/hypr-clock-popover.sock",
-            "/tmp/hypr-tray-bar.sock",
-            "/tmp/hypr-osd.sock",
-            "/tmp/hypr-display-osd.sock",
-            "/tmp/hypr-screen-recorder.sock",
-            "/tmp/hypr-control-center.sock",
-            "/tmp/hypr-notification-center.sock",
-        ):
-            _send(sp, "hide")
-        try:
-            subprocess.Popen(["/usr/bin/zunder", "hide"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
-    else:
-        _send("/tmp/hypr-notif-popup.sock", "resume")
+    """Keep all open panels (Control Center, Notification Center, Screen Recorder, Zunder, etc.) open."""
+    return
 
 
 def get_focused_monitor() -> dict:

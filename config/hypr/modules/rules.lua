@@ -410,9 +410,8 @@ hl.on("window.open", function(win)
 		if #hidden > 0 then
 			_G._flameshot_hidden = hidden
 		end
-		-- Temporarily hide/suspend ALL Layer.OVERLAY surfaces AFTER Flameshot has captured the frame
-		-- so Flameshot is strictly the topmost unobstructed surface for dragging selections anywhere
-		os.execute("sh -c 'printf \"suspend\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-clock-popover.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-tray-bar.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-osd.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-display-osd.sock >/dev/null 2>&1; printf \"hide\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-screen-recorder.sock >/dev/null 2>&1; zunder hide >/dev/null 2>&1' &")
+		-- Suspend only transient notification popups while Flameshot is open; keep all user panels open!
+		os.execute("sh -c 'printf \"suspend\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1' &")
 		local act = hl.get_active_window()
 		if not act or tostring(act.address or "") ~= win_addr then
 			hl.dispatch(hl.dsp.focus({ window = win }))
