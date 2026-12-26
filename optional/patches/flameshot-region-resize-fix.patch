@@ -20,3 +20,4 @@ index 8458415..83987bf 100644
 +    if (!m_activeSide && !getMouseSide(e->pos())) {
          hide();
      }
+ 

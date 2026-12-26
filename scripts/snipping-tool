@@ -39,6 +39,7 @@ SOCK_PATH = "/tmp/hypr-snip-overlay.sock"
 SHOT_DIR = Path.home() / "Pictures/Screenshots"
 FLAMESHOT_INI = Path.home() / ".config/flameshot/flameshot.ini"
 FRAME_PNG = Path("/tmp/hypr-snip-frame.png")
+FLAMESHOT_PRECAP_PNG = Path("/tmp/flameshot-precaptured.png")
 PREVIEW_PNG = Path("/tmp/flameshot-clipboard-preview.png")
 PID_FILE = Path("/tmp/flameshot-snip-watch.pid")
 
@@ -763,24 +764,47 @@ def run_overlay_daemon() -> int:
                     rx = int(round(x1)) + self.mon["x"]
                     ry = int(round(y1)) + self.mon["y"]
                     region = f"{rw}x{rh}+{rx}+{ry}"
-                    # Run Hyprland prep + daemon check BEFORE unmapping our dimmed overlay so
-                    # the desktop never flashes bright between our overlay and Flameshot!
-                    def _prep_and_handoff():
+                    # Seamless zero-blip frozen handoff:
+                    # 1. Keep our dimmed frozen overlay ON SCREEN so the desktop never flashes or moves.
+                    # 2. Pass the exact frozen PNG atomically to Flameshot (/tmp/flameshot-precaptured.png).
+                    # 3. Hide our overlay ONLY AFTER Flameshot's window has mapped on top of the exact same frame!
+                    if self.mode_bar:
+                        self.mode_bar.set_visible(False)
+
+                    def _seamless_handoff():
                         prepare_hyprland_capture()
                         ensure_flameshot_daemon()
                         stop_previous_watcher()
+                        # Write precaptured PNG atomically for Flameshot to consume in ~8ms (no 2nd portal capture!)
+                        if FRAME_PNG.is_file():
+                            try:
+                                tmp_p = FLAMESHOT_PRECAP_PNG.with_suffix(".tmp")
+                                shutil.copy2(FRAME_PNG, tmp_p)
+                                os.replace(tmp_p, FLAMESHOT_PRECAP_PNG)
+                            except OSError:
+                                pass
+                        launch_flameshot_region(region, prepped=True)
+                        # Wait until Flameshot's overlay window maps (via hyprctl clients polling every 15ms)
+                        deadline = time.monotonic() + 1.5
+                        while time.monotonic() < deadline:
+                            try:
+                                r = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=0.3)
+                                if r.returncode == 0 and '"flameshot"' in r.stdout.lower():
+                                    time.sleep(0.03)
+                                    break
+                            except Exception:
+                                pass
+                            time.sleep(0.015)
 
-                        def _swap():
+                        def _finish_hide():
                             self.hide_overlay(resume_notif=False)
-                            GLib.timeout_add(
-                                12,
-                                lambda reg=region: (launch_flameshot_region(reg, prepped=True), False)[1],
-                            )
+                            if self.mode_bar:
+                                self.mode_bar.set_visible(True)
                             return False
 
-                        GLib.idle_add(_swap)
+                        GLib.idle_add(_finish_hide)
 
-                    threading.Thread(target=_prep_and_handoff, daemon=True).start()
+                    threading.Thread(target=_seamless_handoff, daemon=True).start()
                 else:
                     self.rect_box = None
                     if self.canvas:
