@@ -116,7 +116,7 @@ EXEC_DESCRIPTIONS = {
     "thunar": "Open file manager (Thunar)",
     "firefox": "Open Firefox browser",
     "snipping-tool": "Take screenshot (Snipping Tool)",
-    "screen-recorder": "Open OBS Studio",
+    "screen-recorder": "Toggle GPU Screen Recorder panel",
     "hypr-window-fullscreen": "Toggle in-window fullscreen",
     "dunstvol.sh down": "Decrease volume",
     "dunstvol.sh up": "Increase volume",
