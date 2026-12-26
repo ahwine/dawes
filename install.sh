@@ -93,8 +93,10 @@ build_native_components() {
     if pkg-config --exists gtk+-3.0 2>/dev/null; then
         make -C "$REPO_DIR/src/thunar-diskbar" clean all install
         make -C "$REPO_DIR/src/thunar-diskbar" clean
+        make -C "$REPO_DIR/src/gtk-filechooser-path" clean all install
+        make -C "$REPO_DIR/src/gtk-filechooser-path" clean
     else
-        warn "gtk+-3.0 dev headers missing; skipping thunar-diskbar hook."
+        warn "gtk+-3.0 dev headers missing; skipping thunar-diskbar & gtk-filechooser-path hooks."
     fi
 
     if pkg-config --exists gtk4 pango 2>/dev/null; then
