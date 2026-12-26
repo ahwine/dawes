@@ -370,13 +370,14 @@ def watch_capture_event() -> None:
             pass
 
 
-def launch_flameshot_region(region: str | None) -> None:
+def launch_flameshot_region(region: str | None, prepped: bool = False) -> None:
     """Open Flameshot GUI pre-selected to region (for annotation + Ctrl+C/Ctrl+S)."""
     def _worker():
         SHOT_DIR.mkdir(parents=True, exist_ok=True)
-        prepare_hyprland_capture()
-        ensure_flameshot_daemon()
-        stop_previous_watcher()
+        if not prepped:
+            prepare_hyprland_capture()
+            ensure_flameshot_daemon()
+            stop_previous_watcher()
         subprocess.Popen(
             [sys.executable, __file__, "--watch-only"],
             stdin=subprocess.DEVNULL,
@@ -762,9 +763,24 @@ def run_overlay_daemon() -> int:
                     rx = int(round(x1)) + self.mon["x"]
                     ry = int(round(y1)) + self.mon["y"]
                     region = f"{rw}x{rh}+{rx}+{ry}"
-                    self.hide_overlay(resume_notif=False)
-                    # Brief delay so our overlay is fully unmapped before Flameshot captures region
-                    GLib.timeout_add(70, lambda reg=region: (launch_flameshot_region(reg), False)[1])
+                    # Run Hyprland prep + daemon check BEFORE unmapping our dimmed overlay so
+                    # the desktop never flashes bright between our overlay and Flameshot!
+                    def _prep_and_handoff():
+                        prepare_hyprland_capture()
+                        ensure_flameshot_daemon()
+                        stop_previous_watcher()
+
+                        def _swap():
+                            self.hide_overlay(resume_notif=False)
+                            GLib.timeout_add(
+                                12,
+                                lambda reg=region: (launch_flameshot_region(reg, prepped=True), False)[1],
+                            )
+                            return False
+
+                        GLib.idle_add(_swap)
+
+                    threading.Thread(target=_prep_and_handoff, daemon=True).start()
                 else:
                     self.rect_box = None
                     if self.canvas:

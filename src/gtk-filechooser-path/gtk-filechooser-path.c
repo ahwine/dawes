@@ -63,10 +63,19 @@ static void install_css_once(void) {
         "  background-color: #f2f2f2;"
         "  color: #000000;"
         "}"
-        "#hypr-fc-clickzone {"
-        "  background: transparent;"
+        "#hypr-fc-editbtn {"
+        "  background-color: transparent;"
+        "  background-image: none;"
         "  border: none;"
-        "  padding: 0px;"
+        "  border-radius: 0px;"
+        "  box-shadow: none;"
+        "  color: #cfcfcf;"
+        "  padding: 0px 10px 0px 6px;"
+        "  min-height: 28px;"
+        "}"
+        "#hypr-fc-editbtn:hover {"
+        "  background-color: #121212;"
+        "  color: #ffffff;"
         "}";
     gtk_css_provider_load_from_data(prov, css, -1, NULL);
     gtk_style_context_add_provider_for_screen(
@@ -154,13 +163,9 @@ static void exit_edit_mode(FcPathState *st) {
     }
 }
 
-static gboolean on_clickzone_press(GtkWidget *w, GdkEventButton *ev, gpointer data) {
-    (void)w;
-    if (ev->button == 1) {
-        enter_edit_mode((FcPathState *)data);
-        return TRUE;
-    }
-    return FALSE;
+static void on_editbtn_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    enter_edit_mode((FcPathState *)data);
 }
 
 static gboolean on_entry_focus_out(GtkWidget *w, GdkEventFocus *ev, gpointer data) {
@@ -379,24 +384,35 @@ static void attach_pathbar(GtkFileChooserWidget *fc) {
     st->revealer = rev;
     st->stack = stk;
 
-    /* 1. Add invisible clickable spacer to the right of breadcrumbs inside the existing pathbar row */
-    GtkWidget *clickzone = gtk_event_box_new();
-    gtk_widget_set_name(clickzone, "hypr-fc-clickzone");
-    gtk_widget_set_hexpand(clickzone, TRUE);
-    gtk_event_box_set_visible_window(GTK_EVENT_BOX(clickzone), FALSE);
-    gtk_widget_add_events(clickzone, GDK_BUTTON_PRESS_MASK);
-    gtk_widget_set_tooltip_text(clickzone, "Click to type or paste folder path (Ctrl+L)");
+    /* 1. Add full-width clickable bar + right-aligned pencil icon [ ✎ ] beside breadcrumbs (matches Thunar) */
+    GtkWidget *edit_btn = gtk_button_new();
+    gtk_widget_set_name(edit_btn, "hypr-fc-editbtn");
+    gtk_button_set_relief(GTK_BUTTON(edit_btn), GTK_RELIEF_NONE);
+    gtk_widget_set_can_focus(edit_btn, FALSE);
+    gtk_widget_set_hexpand(edit_btn, TRUE);
+    gtk_widget_set_halign(edit_btn, GTK_ALIGN_FILL);
+    gtk_widget_set_tooltip_text(edit_btn, "Click to type or paste folder path (Ctrl+L)");
 
-    /* Insert clickzone right after GtkPathBar (before New Folder / MenuButton) so breadcrumbs stay left-aligned */
-    gtk_box_pack_start(GTK_BOX(pathbar_box), clickzone, TRUE, TRUE, 0);
+    GtkWidget *btn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(btn_box, TRUE);
+    GtkWidget *edit_icon = gtk_image_new_from_icon_name("document-edit-symbolic", GTK_ICON_SIZE_MENU);
+    gtk_image_set_pixel_size(GTK_IMAGE(edit_icon), 14);
+    gtk_widget_set_halign(edit_icon, GTK_ALIGN_END);
+    gtk_widget_set_valign(edit_icon, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(edit_icon, TRUE);
+    gtk_box_pack_end(GTK_BOX(btn_box), edit_icon, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(edit_btn), btn_box);
+
+    /* Place edit_btn right after GtkPathBar (before New Folder / MenuButton) so breadcrumbs stay left-aligned */
+    gtk_box_pack_start(GTK_BOX(pathbar_box), edit_btn, TRUE, TRUE, 0);
     GList *pb_kids = gtk_container_get_children(GTK_CONTAINER(pathbar_box));
     if (pb_kids && pb_kids->data) {
         gtk_widget_set_hexpand(GTK_WIDGET(pb_kids->data), FALSE);
         gtk_box_set_child_packing(GTK_BOX(pathbar_box), GTK_WIDGET(pb_kids->data), FALSE, FALSE, 0, GTK_PACK_START);
-        gtk_box_reorder_child(GTK_BOX(pathbar_box), clickzone, 1);
+        gtk_box_reorder_child(GTK_BOX(pathbar_box), edit_btn, 1);
     }
     g_list_free(pb_kids);
-    gtk_widget_show(clickzone);
+    gtk_widget_show_all(edit_btn);
 
     /* 2. Add Thunar-style editable entry as a sibling page ("hypr-loc") in the EXACT same GtkStack */
     GtkWidget *frame = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -424,7 +440,7 @@ static void attach_pathbar(GtkFileChooserWidget *fc) {
 
     g_object_set_qdata_full(G_OBJECT(fc), attached_q, st, free_fc_state);
 
-    g_signal_connect(clickzone, "button-press-event", G_CALLBACK(on_clickzone_press), st);
+    g_signal_connect(edit_btn, "clicked", G_CALLBACK(on_editbtn_clicked), st);
     g_signal_connect(fc, "key-press-event", G_CALLBACK(on_chooser_key_press), st);
     g_signal_connect(entry, "activate", G_CALLBACK(on_entry_activate), st);
     g_signal_connect(entry, "changed", G_CALLBACK(on_entry_changed), st);
