@@ -108,7 +108,7 @@ local function get_logical_monitor_size()
 end
 
 local mon_lw, mon_lh = get_logical_monitor_size()
-local panel_gap = 2
+local panel_gap = 1
 local panel_top_y = 30 + panel_gap
 local right_panel_x = math.max(panel_gap, mon_lw - 404 - panel_gap)
 
