@@ -99,13 +99,6 @@ KNOWN_APPS = {
         "launch": ["telegram-desktop"],
         "order": 40,
     },
-    "flameshot": {
-        "label": "Flameshot",
-        "comms": ("flameshot",),
-        "classes": ("flameshot",),
-        "launch": ["flameshot", "gui"],
-        "order": 50,
-    },
     "steam": {
         "label": "Steam",
         "comms": ("steam",),
@@ -143,6 +136,8 @@ KNOWN_APPS = {
     },
 }
 
+HIDDEN_TRAY_KEYWORDS = ("flameshot",)
+
 OTHER_MODAL_SOCKS = (
     "/tmp/hypr-control-center.sock",
     "/tmp/hypr-notification-center.sock",
@@ -151,6 +146,7 @@ OTHER_MODAL_SOCKS = (
     "/tmp/hypr-emoji-picker.sock",
     "/tmp/hypr-display-osd.sock",
     "/tmp/hypr-media-player.sock",
+    "/tmp/hypr-screen-recorder.sock",
 )
 
 
@@ -1901,6 +1897,9 @@ tooltip label {
             raw_id = meta.get("id") or ""
             title = meta.get("title") or raw_id or "App"
             icon_name = meta.get("icon") or ""
+            hay_hide = f"{sni_key} {raw_id} {title} {icon_name}".lower()
+            if any(k in hay_hide for k in HIDDEN_TRAY_KEYWORDS):
+                continue
             slug = canonical_slug(raw_id, title, icon_name)
             status = meta.get("status") or "Active"
             pid = meta.get("pid")
