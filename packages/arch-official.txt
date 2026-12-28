@@ -13,7 +13,6 @@ cliphist
 grim
 slurp
 gpu-screen-recorder
-obs-studio
 flameshot
 brightnessctl
 playerctl
