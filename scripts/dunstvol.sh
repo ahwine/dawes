@@ -1,15 +1,18 @@
 #!/bin/bash
 ACTION=$1
+
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/hypr-osd-speaker.lock"
+flock -w 0.5 9 || exit 0
+
 case $ACTION in
 up)
+    wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
     wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+
     ;;
 down)
-    wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%-
+    wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-
     ;;
 mute)
-    exec 9>"${XDG_RUNTIME_DIR}/hypr-osd-speaker.lock"
-    flock -x 9 || exit 1
     wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle || exit 1
     ;;
 esac
