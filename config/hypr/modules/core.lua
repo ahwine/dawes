@@ -111,6 +111,7 @@ hl.config({
 	},
 
 	debug = {
+		disable_logs = true,
 		vfr = true,
 		damage_tracking = 2,
 	},

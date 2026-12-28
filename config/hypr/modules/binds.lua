@@ -25,13 +25,22 @@ hl.bind("Print", hl.dsp.exec_cmd(localBin .. "/snipping-tool"))
 hl.bind(mainMod .. " + R", hl.dsp.exec_cmd(localBin .. "/screen-recorder toggle"))
 hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd(localBin .. "/screen-recorder toggle"))
 
--- Window Management
+-- Window Management (only spawn hypr-close-window for games/Wine/Lutris, keeping normal SUPER+C instant)
+local function is_game_window_class(cls)
+	local low = cls:lower()
+	return low:sub(-4) == ".exe"
+		or low:sub(1, 10) == "steam_app_"
+		or low == "gamescope"
+		or low:sub(1, 4) == "wine"
+		or low:find("lutris", 1, true) ~= nil
+end
+
 local function close_active_window()
 	local win = hl.get_active_window()
 	local pid = (win and win.pid) and tostring(win.pid) or "-1"
 	local cls = (win and win.class) and tostring(win.class):gsub("[^%w%._%-]", "_") or ""
 	hl.dispatch(hl.dsp.window.close())
-	if pid ~= "-1" or cls ~= "" then
+	if (pid ~= "-1" or cls ~= "") and is_game_window_class(cls) then
 		hl.dispatch(hl.dsp.exec_cmd(localBin .. "/hypr-close-window " .. pid .. " " .. cls))
 	end
 end

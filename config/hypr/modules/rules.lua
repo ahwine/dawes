@@ -263,7 +263,7 @@ local function write_max_ws_state(max_ws)
 		f:write(tostring(max_ws) .. "\n")
 		f:close()
 	end
-	os.execute("pkill -RTMIN+13 waybar >/dev/null 2>&1 &")
+	hl.dispatch(hl.dsp.exec_cmd("pkill -RTMIN+13 waybar"))
 end
 
 local function apply_persistent_rules(max_ws)
@@ -414,7 +414,7 @@ hl.on("window.open", function(win)
 			_G._flameshot_hidden = hidden
 		end
 		-- Suspend only transient notification popups while Flameshot is open; keep all user panels open!
-		os.execute("sh -c 'printf \"suspend\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1' &")
+		hl.dispatch(hl.dsp.exec_cmd("sh -c 'printf \"suspend\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1'"))
 		local act = hl.get_active_window()
 		if not act or tostring(act.address or "") ~= win_addr then
 			hl.dispatch(hl.dsp.focus({ window = win }))
@@ -428,7 +428,7 @@ hl.on("window.open", function(win)
 	if win and win.class == "DivAcerManagerMax" and win.pid then
 		for _, w in ipairs(hl.get_windows() or {}) do
 			if w.class == "DivAcerManagerMax" and w.address ~= win.address and w.pid and w.pid ~= win.pid then
-				os.execute("kill -TERM " .. tostring(win.pid) .. " >/dev/null 2>&1 &")
+				hl.dispatch(hl.dsp.exec_cmd("kill -TERM " .. tostring(win.pid)))
 				hl.dispatch(hl.dsp.exec_raw("focuswindow address:" .. tostring(w.address)))
 				return
 			end
@@ -450,7 +450,7 @@ end)
 hl.on("window.close", function(win)
 	local cls = (win and win.class) and tostring(win.class) or ""
 	if cls == "flameshot" or cls == "org.flameshot.Flameshot" then
-		os.execute("sh -c 'printf \"resume\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1' &")
+		hl.dispatch(hl.dsp.exec_cmd("sh -c 'printf \"resume\\n\" | socat -T0.05 - UNIX-CONNECT:/tmp/hypr-notif-popup.sock >/dev/null 2>&1'"))
 		if _G._flameshot_hidden then
 			local to_restore = _G._flameshot_hidden
 			_G._flameshot_hidden = nil
