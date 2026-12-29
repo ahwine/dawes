@@ -33,8 +33,7 @@ hl.env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
 hl.env("QT_QPA_PLATFORM", "wayland;xcb")
 hl.env("QT_QPA_PLATFORMTHEME", "gtk3")
 hl.env("GDK_BACKEND", "wayland,x11,*")
-hl.env("GTK_PATH", home .. "/.local/lib/gtk-3.0")
-hl.env("GTK_MODULES", "gtk-filechooser-path")
+-- Note: gtk-filechooser-path is scoped to xdg-desktop-portal-gtk.service drop-in so CEF/Electron apps (e.g. Spotify) never load/unload it.
 
 -- Gamepad bridge: hide raw Twin USB (0810:*) from games so only virtual Xbox 360 pads appear
 hl.env("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x0810/0x0001,0x0810/0x0002,0x0810/0x0003,0x0810/0xe301")
