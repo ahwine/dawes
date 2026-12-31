@@ -35,12 +35,6 @@ hl.env("QT_QPA_PLATFORMTHEME", "gtk3")
 hl.env("GDK_BACKEND", "wayland,x11,*")
 -- Note: gtk-filechooser-path is scoped to xdg-desktop-portal-gtk.service drop-in so CEF/Electron apps (e.g. Spotify) never load/unload it.
 
--- Gamepad bridge: hide raw Twin USB (0810:*) from games so only virtual Xbox 360 pads appear
-hl.env("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x0810/0x0001,0x0810/0x0002,0x0810/0x0003,0x0810/0xe301")
-hl.env("PROTON_DISABLE_HIDRAW", "0x0810/0x0001,0x0810/0x0002,0x0810/0x0003,0x0810/0xe301")
--- Disable Proton Xalia so gamepads do not control Win32/WinForms UI (e.g. game settings/launchers)
-hl.env("PROTON_USE_XALIA", "0")
-
 hl.config({
     cursor = {
         enable_hyprcursor = false,
