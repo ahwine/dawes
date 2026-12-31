@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ahwine/dotfiles/commits/main"><img src="https://img.shields.io/github/last-commit/ahwine/dotfiles/main?style=flat-square" alt="Last commit"></a>
-  <a href="https://github.com/ahwine/dotfiles/stargazers"><img src="https://img.shields.io/github/stars/ahwine/dotfiles?style=flat-square" alt="GitHub stars"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/github/license/ahwine/dotfiles?style=flat-square" alt="License"></a>
+  <a href="https://github.com/ahwine/dawes/commits/main"><img src="https://img.shields.io/github/last-commit/ahwine/dawes/main?style=flat-square" alt="Last commit"></a>
+  <a href="https://github.com/ahwine/dawes/stargazers"><img src="https://img.shields.io/github/stars/ahwine/dawes?style=flat-square" alt="GitHub stars"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/ahwine/dawes?style=flat-square" alt="License"></a>
   <img src="https://img.shields.io/badge/Hyprland-HyprLua-00a8e8?style=flat-square" alt="Hyprland HyprLua">
   <img src="https://img.shields.io/badge/Shell-GTK4%20Layer--Shell-4a86cf?style=flat-square" alt="GTK4 Layer-Shell">
 </p>
@@ -39,29 +39,34 @@ Although tailored to my daily workflow on Arch/CachyOS, everything deployed by d
 ## Preview
 
 <p align="center">
-  <img src="assets/screenshots/desktop.png" width="100%" alt="HyprLua desktop with Waybar, collapsible system tray, and recording indicator">
+  <img src="assets/screenshots/desktop.png" width="100%" alt="Dawes HyprLua desktop with Waybar, live media controls, and collapsible system tray">
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/control-center-subpages.png" width="100%" alt="Unified Control Center subpages: Night Light, Caffeine, Power Mode, and Display">
+  <img src="assets/screenshots/control-center-subpages.png" width="100%" alt="Unified Control Center subpages: Wi-Fi, Bluetooth, Night Light, and Power Mode">
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/control-center.png" width="32%" alt="Control Center main view">
+  <img src="assets/screenshots/control-center.png" width="49%" alt="Control Center main view">
+  <img src="assets/screenshots/screen-recorder.png" width="49%" alt="Right-side GTK4 Screen Recorder panel powered by gpu-screen-recorder">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/notification-popups.png" width="49%" alt="Brutalist monochrome notification popups with Show in Files actions">
+  <img src="assets/screenshots/screenshot-overlay.png" width="49%" alt="Multi-mode Wayland screenshot overlay with floating SVG mode switcher">
+</p>
+
+<p align="center">
   <img src="assets/screenshots/zunder-launcher.png" width="32%" alt="Zunder application launcher">
-  <img src="assets/screenshots/media-player.png" width="32%" alt="MPRIS media player panel">
-</p>
-
-<p align="center">
-  <img src="assets/screenshots/notification-popups.png" width="49%" alt="Brutalist notification popups with hover close and Show in Files">
-  <img src="assets/screenshots/power-menu.png" width="49%" alt="Brutalist GTK4 power menu">
+  <img src="assets/screenshots/media-player.png" width="32%" alt="MPRIS media player panel with album art">
+  <img src="assets/screenshots/power-menu.png" width="32%" alt="Brutalist GTK4 power menu">
 </p>
 
 ## Features
 
 - Modular HyprLua configuration split across `monitors.lua`, `env.lua`, `core.lua`, `binds.lua`, `rules.lua`, `autostart.lua`, and `theme_colors.lua`, with automatic loading of `~/.config/hypr/modules/local.lua` for machine-specific tweaks.
 - Unified GTK4 Control Center (`SUPER + A`) with hidden scrollbars, inline Wi-Fi password and hidden-network drawers, an Advanced Wi-Fi page (DHCP/manual IPv4, Cloudflare/Google/Quad9/AdGuard DNS presets, metered flag, MAC randomization), Bluetooth and live gamepad tester, Hardware CRTC Gamma Night Light (warm eyes while recordings and screenshots stay neutral), Caffeine timer, Location toggle, Power Mode telemetry, Sound mixer, and Display controls.
-- Native `org.freedesktop.Notifications` DBus server (`notif-popup-daemon`) and history panel (`SUPER + N`) with `12px` card spacing, inverted mention cards, hover-pause with header close button, `Show in Files` actions for saved captures, click-to-content `ActionInvoked` dispatch, and `agent-turn-notify` support for Codex, Antigravity, and OpenCode.
+- Native `org.freedesktop.Notifications` DBus server (`notif-popup-daemon`) and history panel (`SUPER + N`) with `12px` card spacing, consistent dark monochrome cards, hover-pause with header close button, `Show in Files` actions with missing-file feedback for saved captures, click-to-content `ActionInvoked` dispatch, and `agent-turn-notify` support for Codex, Antigravity, and OpenCode.
 - Right-side GTK4 Layer-Shell Screen Recorder panel (`SUPER + R`) powered by `gpu-screen-recorder` (zero-copy KMS / VA-API up to 120 FPS, HEVC/H.264, CFR/VFR, Display/Window/Region capture, desktop and mic audio selection), paired with a minimal blinking red dot top-bar indicator and `Recording Saved` notifications.
 - Multi-mode Wayland screenshot workflow (`SUPER + SHIFT + S` / `Print`) entering Flameshot Rectangle immediately with a floating top-center SVG icon switcher for Rectangle, Window (dimming only unselected areas), Fullscreen (clean capture without overlay or bar), and Freeform lasso capture, with Flameshot running silently from boot and hidden from the system tray.
 - Collapsible GTK4 Layer-Shell system tray (`SUPER + B`) positioned next to the CPU meter, per-app activity dots, right-click `Open | Exit` strip, and a synchronized notification bell indicator.
@@ -99,8 +104,8 @@ paru -S --needed $(grep -vE '^\s*(#|$)' packages/arch-aur.txt)
 ### 2. Clone and run the installer
 
 ```bash
-git clone https://github.com/ahwine/dotfiles.git ~/dotfiles
-cd ~/dotfiles
+git clone https://github.com/ahwine/dawes.git ~/dawes
+cd ~/dawes
 chmod +x install.sh
 ./install.sh
 ```
@@ -145,7 +150,6 @@ Log out and select Hyprland at your display manager, or run `hyprctl reload` if 
 | `SUPER + Space` | Toggle floating mode |
 | `SUPER + F` | Toggle fullscreen |
 | `SUPER + ALT + P` | Toggle pseudo-tiling |
-| `SUPER + R` | Enter window resize mode (`H/J/K/L` or arrows) |
 | `SUPER + 1..5` | Switch workspace |
 | `SUPER + SHIFT + 1..5` | Move active window to workspace |
 
