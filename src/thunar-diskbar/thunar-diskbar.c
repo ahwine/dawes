@@ -43,6 +43,12 @@
 
 #define DISK_GROUP_MASK (128u | 256u | 512u)
 #define GIB_DIV         (1024.0 * 1024.0 * 1024.0)
+#define DISK_LABEL_X 36
+#define DISK_RIGHT_PAD 12
+#define DISK_MIN_BAR_WIDTH 36
+#define DISK_EJECT_TARGET_WIDTH 20
+#define DISK_EJECT_TARGET_HEIGHT 24
+#define DISK_TITLE_FONT "JetBrainsMono Nerd Font 9"
 
 typedef struct {
     char     path[512];
@@ -402,6 +408,107 @@ static void draw_pango_text(cairo_t    *cr,
     g_object_unref(lo);
 }
 
+static gboolean disk_inline_eject(GtkTreeViewColumn *col) {
+    return gtk_get_locale_direction() == GTK_TEXT_DIR_LTR &&
+           gtk_tree_view_column_get_width(col) >= DISK_LABEL_X + DISK_RIGHT_PAD + DISK_MIN_BAR_WIDTH;
+}
+
+static void disk_eject_data_func(GtkCellLayout *layout, GtkCellRenderer *cell,
+                                 GtkTreeModel *model, GtkTreeIter *iter, gpointer data) {
+    (void)layout;
+    gboolean can_eject = FALSE;
+    gtk_tree_model_get(model, iter, COL_CAN_EJECT, &can_eject, -1);
+    gtk_cell_renderer_set_visible(cell, can_eject &&
+        !(is_disk_iter(model, iter) && disk_inline_eject(GTK_TREE_VIEW_COLUMN(data))));
+}
+
+static int disk_title_width(int bar_width, gboolean show_percentage) {
+    return bar_width - (show_percentage ? 38 : 0);
+}
+
+static GdkRectangle disk_eject_area(GtkWidget *widget, const char *name,
+                                    int x, int row_y, int name_width) {
+    PangoLayout *layout = gtk_widget_create_pango_layout(widget, name ? name : "");
+    PangoFontDescription *font = pango_font_description_from_string(DISK_TITLE_FONT);
+    pango_layout_set_font_description(layout, font);
+    int width;
+    pango_layout_get_pixel_size(layout, &width, NULL);
+    pango_font_description_free(font);
+    g_object_unref(layout);
+    return (GdkRectangle) { x + MIN(width, name_width), row_y + 3,
+                            DISK_EJECT_TARGET_WIDTH, DISK_EJECT_TARGET_HEIGHT };
+}
+
+static int disk_spinner_width(void) {
+    int width = 16;
+    gtk_icon_size_lookup(GTK_ICON_SIZE_MENU, &width, NULL);
+    return width + 6;
+}
+
+static void draw_disk_eject(cairo_t *cr, const GdkRectangle *area, double color) {
+    int x = area->x + 5;
+    int y = area->y + 6;
+    cairo_save(cr);
+    cairo_set_source_rgb(cr, color, color, color);
+    cairo_move_to(cr, x, y + 6);
+    cairo_line_to(cr, x + 5.5, y);
+    cairo_line_to(cr, x + 11, y + 6);
+    cairo_close_path(cr);
+    cairo_rectangle(cr, x, y + 8, 11, 2);
+    cairo_fill(cr);
+    cairo_restore(cr);
+}
+
+static gboolean on_disk_eject_press(GtkWidget *widget, GdkEventButton *event, gpointer data) {
+    GtkTreeView *view = GTK_TREE_VIEW(widget);
+    GtkTreeViewColumn *column = data;
+    GtkTreePath *path = NULL;
+    if (event->button != GDK_BUTTON_PRIMARY || event->type != GDK_BUTTON_PRESS ||
+        event->window != gtk_tree_view_get_bin_window(view) || !disk_inline_eject(column) ||
+        !gtk_tree_view_get_path_at_pos(view, event->x, event->y, &path, NULL, NULL, NULL))
+        return FALSE;
+
+    GtkTreeModel *model = gtk_tree_view_get_model(view);
+    GtkTreeIter iter;
+    GdkRectangle row;
+    gtk_tree_view_get_background_area(view, path, column, &row);
+    gboolean is_disk = gtk_tree_model_get_iter(model, &iter, path) && is_disk_iter(model, &iter);
+    gtk_tree_path_free(path);
+    if (!is_disk || row.height < 50) return FALSE;
+
+    gboolean can_eject = FALSE, busy = FALSE;
+    g_autofree char *name = NULL;
+    gtk_tree_model_get(model, &iter, COL_CAN_EJECT, &can_eject,
+                       COL_BUSY, &busy, COL_NAME, &name, -1);
+    if (!can_eject) return FALSE;
+
+    int bar_x = row.x + DISK_LABEL_X;
+    int bar_width = row.width - DISK_RIGHT_PAD - DISK_LABEL_X;
+    gboolean mounted = FALSE;
+    double ratio, used, total, free_gb;
+    get_iter_disk_stats(model, &iter, &ratio, &used, &total, &free_gb, &mounted);
+    int name_width = disk_title_width(bar_width, mounted && bar_width >= 76) - DISK_EJECT_TARGET_WIDTH;
+    GdkRectangle area = disk_eject_area(widget, name, bar_x, row.y, name_width);
+
+    /* Thunar starts its normal eject action on release after a press in the
+       trailing hit zone. Send it the corresponding press from the inline icon. */
+    int native_zone_start = gtk_tree_view_column_get_width(column) - disk_spinner_width() - 10;
+    double translated_x;
+    if (!busy && event->x >= area.x && event->x < area.x + area.width &&
+        event->y >= area.y && event->y < area.y + area.height)
+        translated_x = row.x + row.width - 4;
+    else if (event->x >= native_zone_start)
+        translated_x = bar_x;
+    else
+        return FALSE;
+
+    GdkEvent *translated = gdk_event_copy((GdkEvent *)event);
+    translated->button.x = translated_x;
+    GTK_WIDGET_GET_CLASS(widget)->button_press_event(widget, &translated->button);
+    gdk_event_free(translated);
+    return TRUE;
+}
+
 static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpointer user_data) {
     GtkTreeView *tv = GTK_TREE_VIEW(widget);
     GtkTreeModel *model = gtk_tree_view_get_model(tv);
@@ -412,9 +519,6 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
     if (!col || !dctx || !dctx->label_cell) return FALSE;
 
     GtkTreeSelection *sel = gtk_tree_view_get_selection(tv);
-
-    int eject_icon_width = 16;
-    gtk_icon_size_lookup(GTK_ICON_SIZE_MENU, &eject_icon_width, NULL);
 
     GtkTreeIter iter;
     if (gtk_tree_model_get_iter_first(model, &iter)) {
@@ -443,14 +547,14 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
                                    COL_CAN_EJECT, &can_eject, COL_BUSY, &busy, -1);
 
                 gboolean row_sel = sel ? gtk_tree_selection_iter_is_selected(sel, &iter) : FALSE;
-                /* Leave clearance for the native eject target, scrollbar spacer, and busy spinner. */
-                int action_width = can_eject ? eject_icon_width + 10 : 0;
-                if (busy) action_width += eject_icon_width + 6;
-                int right_edge = wx + bg_area.width - 12 - action_width;
-                int bar_x = wx + 36;
+                gboolean inline_eject = can_eject && disk_inline_eject(col);
+                int action_width = can_eject && !inline_eject ? disk_spinner_width() + 4 : 0;
+                if (busy) action_width += disk_spinner_width();
+                int right_edge = wx + bg_area.width - DISK_RIGHT_PAD - action_width;
+                int bar_x = wx + DISK_LABEL_X;
                 int bar_w = right_edge - bar_x;
 
-                if (bar_w >= 36 && bg_area.height >= 50) {
+                if (bar_w >= DISK_MIN_BAR_WIDTH && bg_area.height >= 50) {
                     /* 1. Crisp 14x10 horizontal [ ▬ ▪ ] drive enclosure icon (Gambar 2 exact silhouette) */
                     int ix = wx + 11;
                     int iy = wy + 10;
@@ -473,8 +577,8 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
 
                     /* 2. Line 1: left disk title ("File System" / "Data Disk") + right percentage ("34%") */
                     double nr = row_sel ? 0.067 : 0.902; /* #111111 selected / #e6e6e6 normal */
-                    int name_width = bar_w;
                     gboolean show_percentage = mounted && bar_w >= 76;
+                    int name_width = disk_title_width(bar_w, show_percentage);
                     if (show_percentage) {
                         char pct_str[16];
                         int pct = (int)llround(ratio * 100.0);
@@ -482,9 +586,13 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
                         double pr = row_sel ? 0.067 : 0.545;
                         draw_pango_text(cr, widget, pct_str, "JetBrainsMono Nerd Font 8.5",
                                         pr, pr, pr, 0, wy + 9, TRUE, right_edge, 0);
-                        name_width -= 38;
                     }
-                    draw_pango_text(cr, widget, raw_name ? raw_name : "", "JetBrainsMono Nerd Font 9",
+                    if (inline_eject && !busy) {
+                        name_width -= DISK_EJECT_TARGET_WIDTH;
+                        GdkRectangle area = disk_eject_area(widget, raw_name, bar_x, wy, name_width);
+                        draw_disk_eject(cr, &area, nr);
+                    }
+                    draw_pango_text(cr, widget, raw_name ? raw_name : "", DISK_TITLE_FONT,
                                     nr, nr, nr, bar_x, wy + 8, FALSE, 0, name_width);
 
                     /* Shorter rows use fewer blocks to keep the gaps legible. */
@@ -492,9 +600,9 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
                     int seg_w = (bar_w - (n_segs - 1) * 2) / n_segs;
                     int seg_h = 6;
                     int bar_y = wy + 29;
-                    int filled = mounted ? (int)llround(ratio * (double)n_segs) : 0;
-                    if (mounted && ratio > 0.0 && filled < 1) filled = 1;
-                    if (filled > n_segs) filled = n_segs;
+                    /* Match the first nonzero value in the one-decimal usage label. */
+                    int filled = mounted && used_gb >= 0.05
+                        ? CLAMP((int)llround(ratio * n_segs), 1, n_segs) : 0;
 
                     cairo_save(cr);
                     cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
@@ -600,8 +708,8 @@ static void attach_to_shortcuts_view(GtkWidget *w) {
     GtkCellRenderer *header_cell = g_list_nth_data(cells, 0);
     GtkCellRenderer *icon_cell   = g_list_nth_data(cells, 2);
     GtkCellRenderer *label_cell  = g_list_nth_data(cells, 3);
-    /* Keep the native eject target in its reserved column. Align its glyph
-       and the operation spinner with the device title. */
+    /* The custom disk row owns its eject glyph. Keep the native renderer for
+       layouts where the inline label has no room. */
     for (GList *it = cells; it; it = it->next) {
         GtkCellRenderer *renderer = it->data;
         g_autofree char *icon = NULL;
@@ -611,6 +719,9 @@ static void attach_to_shortcuts_view(GtkWidget *w) {
             gtk_cell_renderer_set_alignment(renderer, 0.5f, 0.0f);
             gtk_cell_renderer_set_padding(renderer, 0, 7);
         }
+        if (g_strcmp0(icon, "media-eject-symbolic") == 0)
+            gtk_cell_layout_set_cell_data_func(GTK_CELL_LAYOUT(col), renderer,
+                                               disk_eject_data_func, col, NULL);
     }
     g_list_free(cells);
     if (!label_cell || !GTK_IS_CELL_RENDERER_TEXT(label_cell)) return;
@@ -636,6 +747,7 @@ static void attach_to_shortcuts_view(GtkWidget *w) {
     }
     gtk_cell_layout_set_cell_data_func(GTK_CELL_LAYOUT(col), label_cell, disk_label_data_func, dctx, NULL);
 
+    g_signal_connect(w, "button-press-event", G_CALLBACK(on_disk_eject_press), col);
     g_signal_connect_after(w, "draw", G_CALLBACK(on_shortcuts_view_draw_after), dctx);
     notify_all_rows(model);
     gtk_tree_view_column_queue_resize(col);
