@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+version=4.20.11
+archive="thunar-$version.tar.bz2"
+checksum=fcd1f843f2d7eb3b0cd78dbf08fde6ce7f3b637472ed48a091a865e44b799c89
+component_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+destination="${1:-$HOME/.local/lib/thunar-diskbar/patched/$version/thunar}"
+
+installed_version=$(env -u GTK_MODULES LC_ALL=C /usr/bin/thunar --version)
+if [[ $installed_version != "thunar $version ("* ]]; then
+    printf 'Patch requires Thunar %s.\n' "$version" >&2
+    exit 1
+fi
+
+build_dir=$(mktemp -d)
+trap 'rm -rf -- "$build_dir"' EXIT
+if [[ -n ${2:-} ]]; then
+    cp -- "$2" "$build_dir/$archive"
+else
+    curl -fLSs --retry 2 "https://archive.xfce.org/src/xfce/thunar/4.20/$archive" -o "$build_dir/$archive"
+fi
+
+cd "$build_dir"
+printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status
+tar -xf "$archive"
+cd "thunar-$version"
+patch -p1 < "$component_dir/operation-parent.patch"
+./configure --prefix=/usr --sysconfdir=/etc --disable-introspection --disable-gtk-doc --disable-debug
+make -j "${THUNAR_BUILD_JOBS:-4}"
+install -d -- "$(dirname -- "$destination")"
+install -m 755 thunar/.libs/thunar "$destination.new"
+mv -f -- "$destination.new" "$destination"

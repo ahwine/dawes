@@ -927,3 +927,158 @@ tooltip.background {
     color: #f2f2f2;
     border: 1px solid #3a3a3a;
 }
+
+/* USB format panel follows the Control Center's square cards and controls. */
+.file-operation-card.usb-format-panel {
+    background: #000;
+    border: 1px solid #3a3a3a;
+    padding: 15px;
+}
+
+.usb-format-panel .file-operation-header {
+    min-height: 23px;
+    border-bottom: 1px solid #262626;
+    padding-bottom: 6px;
+}
+
+.file-operation-card.usb-format-panel .file-operation-title {
+    color: #f2f2f2;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 2px;
+}
+
+.usb-format-panel .usb-format-device,
+.usb-format-panel .usb-format-fields {
+    background: #121212;
+    border: 1px solid #2a2a2a;
+}
+
+.usb-format-panel .usb-format-device {
+    padding: 8px 12px;
+}
+
+.file-operation-card.usb-format-panel .usb-format-device-name {
+    color: #f2f2f2;
+    font-weight: 700;
+}
+
+.file-operation-card.usb-format-panel .usb-format-meta,
+.file-operation-card.usb-format-panel .usb-format-key {
+    color: #adadad;
+    font-size: 11px;
+}
+
+.usb-format-panel .usb-format-capacity {
+    background: #181818;
+    border: 1px solid #3a3a3a;
+    padding: 3px 6px;
+    font-size: 10px;
+}
+
+.usb-format-panel .usb-format-field {
+    padding: 6px 10px;
+    border-bottom: 1px solid #242424;
+}
+
+.usb-format-panel .usb-format-field:last-child {
+    border-bottom: 0;
+}
+
+.file-operation-card.usb-format-panel button,
+.file-operation-card.usb-format-panel entry {
+    background: #141414;
+    border: 1px solid #3a3a3a;
+    border-radius: 0;
+    color: #f2f2f2;
+    font-size: 11px;
+    min-height: 18px;
+    padding: 5px 9px;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+.file-operation-card.usb-format-panel entry {
+    background: #080808;
+    caret-color: #f2f2f2;
+}
+
+.file-operation-card.usb-format-panel button:hover {
+    background: #222;
+    border-color: #606060;
+}
+
+.file-operation-card.usb-format-panel button:focus,
+.file-operation-card.usb-format-panel entry:focus,
+.file-operation-card.usb-format-panel switch:focus {
+    border-color: #f2f2f2;
+    outline: 1px solid #f2f2f2;
+    outline-offset: -1px;
+}
+
+.file-operation-card.usb-format-panel button.usb-format-primary {
+    background: #f2f2f2;
+    border-color: #f2f2f2;
+    color: #0a0a0a;
+    font-weight: 700;
+}
+
+.file-operation-card.usb-format-panel button.usb-format-primary label {
+    color: #0a0a0a;
+    font-weight: 700;
+    text-shadow: none;
+}
+
+.file-operation-card.usb-format-panel button.usb-format-primary:hover {
+    background: #fff;
+}
+
+.file-operation-card.usb-format-panel button.usb-format-primary:active {
+    background: #dcdcdc;
+}
+
+.file-operation-card.usb-format-panel button.usb-format-primary:focus {
+    outline: 1px solid #0a0a0a;
+    outline-offset: -3px;
+}
+
+.file-operation-card.usb-format-panel button:disabled,
+.file-operation-card.usb-format-panel button.usb-format-primary:disabled {
+    background: #171717;
+    border-color: #303030;
+    color: #878787;
+}
+
+.file-operation-card.usb-format-panel button:disabled label,
+.file-operation-card.usb-format-panel button.usb-format-primary:disabled label {
+    color: #878787;
+}
+
+.file-operation-card.usb-format-panel switch {
+    background: #0d0d0d;
+    border: 1px solid #545454;
+    border-radius: 0;
+    min-width: 36px;
+    min-height: 18px;
+    padding: 1px;
+    box-shadow: none;
+}
+
+.file-operation-card.usb-format-panel switch slider {
+    background: #777;
+    border: 0;
+    border-radius: 0;
+    min-width: 14px;
+    min-height: 14px;
+    margin: 1px;
+    box-shadow: none;
+}
+
+.file-operation-card.usb-format-panel switch:checked {
+    background: #f2f2f2;
+    border-color: #f2f2f2;
+}
+
+.file-operation-card.usb-format-panel switch:checked slider {
+    background: #0a0a0a;
+}

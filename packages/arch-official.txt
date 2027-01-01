@@ -24,6 +24,10 @@ pipewire-pulse
 wireplumber
 rtkit
 udiskie
+gnome-disk-utility
+ntfsprogs
+exfatprogs
+dosfstools
 polkit
 
 # GTK / Qt / Desktop Shell dependencies

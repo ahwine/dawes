@@ -1,0 +1,178 @@
+--- a/thunar/thunar-application.c
++++ b/thunar/thunar-application.c
+@@ -238,7 +238,6 @@
+   guint        accel_map_save_id;
+   GtkAccelMap *accel_map;
+ 
+-  guint show_progress_dialog_n_jobs_before;
+   guint show_progress_dialog_timer_id;
+ 
+ #ifdef HAVE_GUDEV
+@@ -986,6 +985,7 @@
+                            GClosure              *new_files_closure)
+ {
+   GtkWidget *dialog;
++  GtkWindow *origin = NULL;
+   GdkScreen *screen;
+   ThunarJob *job;
+   GList     *parent_folder_list = NULL;
+@@ -994,6 +994,14 @@
+ 
+   /* parse the parent pointer */
+   screen = thunar_util_parse_parent (parent, NULL);
++  if (GTK_IS_WIDGET (parent))
++    {
++      GtkWidget *toplevel = gtk_widget_get_toplevel (GTK_WIDGET (parent));
++      if (GTK_IS_WINDOW (toplevel))
++        origin = GTK_WINDOW (toplevel);
++      while (origin != NULL && !THUNAR_IS_WINDOW (origin))
++        origin = gtk_window_get_transient_for (origin);
++    }
+ 
+   /* try to allocate a new job for the operation */
+   job = (*launcher) (source_file_list, target_file_list);
+@@ -1021,16 +1029,15 @@
+   if (screen != NULL)
+     gtk_window_set_screen (GTK_WINDOW (dialog), screen);
+ 
+-  application->show_progress_dialog_n_jobs_before = thunar_progress_dialog_n_jobs (THUNAR_PROGRESS_DIALOG (dialog));
+-
+   /* add the job to the dialog */
+   thunar_progress_dialog_add_job (THUNAR_PROGRESS_DIALOG (dialog),
+-                                  job, icon_name, title);
++                                  job, icon_name, title, origin);
+ 
+   /* Set up a timer to show the dialog, to make sure we don't
+    * just popup and destroy a dialog for a very short job.
+    */
+-  if (G_LIKELY (application->show_progress_dialog_timer_id == 0))
++  if (application->show_progress_dialog_timer_id == 0
++      && thunar_progress_dialog_n_jobs (THUNAR_PROGRESS_DIALOG (dialog)) > 0)
+     {
+       application->show_progress_dialog_timer_id =
+       gdk_threads_add_timeout_full (G_PRIORITY_DEFAULT, 500, thunar_application_show_progress_dialog_timeout,
+@@ -1230,7 +1237,8 @@
+   show_progress_dialog_n_jobs_now = thunar_progress_dialog_n_jobs (THUNAR_PROGRESS_DIALOG (application->progress_dialog));
+ 
+   /* Only raise the dialog if the new job is still present after the timeout */
+-  if (show_progress_dialog_n_jobs_now != application->show_progress_dialog_n_jobs_before)
++  if (show_progress_dialog_n_jobs_now > 0
++      && !gtk_widget_get_visible (application->progress_dialog))
+     gtk_window_present (GTK_WINDOW (application->progress_dialog));
+ 
+   return FALSE;
+--- a/thunar/thunar-progress-dialog.c
++++ b/thunar/thunar-progress-dialog.c
+@@ -179,8 +179,9 @@
+ 
+   /* TODO scroll to the view */
+ 
+-  /* raise the dialog */
+-  gtk_window_present (GTK_WINDOW (dialog));
++  /* Embedded views already have the originating window as their toplevel. */
++  if (gtk_widget_get_toplevel (GTK_WIDGET (view)) == GTK_WIDGET (dialog))
++    gtk_window_present (GTK_WINDOW (dialog));
+ }
+ 
+ 
+@@ -294,10 +295,9 @@
+   launch_waiting_jobs (dialog);
+ 
+   if (!thunar_progress_dialog_has_jobs (dialog))
+-    {
+-      /* destroy the dialog as there are no views left */
+-      gtk_widget_destroy (GTK_WIDGET (dialog));
+-    }
++    gtk_widget_destroy (GTK_WIDGET (dialog));
++  else if (thunar_progress_dialog_n_jobs (dialog) == 0)
++    gtk_widget_hide (GTK_WIDGET (dialog));
+ }
+ 
+ 
+@@ -350,8 +350,11 @@
+ thunar_progress_dialog_add_job (ThunarProgressDialog *dialog,
+                                 ThunarJob            *job,
+                                 const gchar          *icon_name,
+-                                const gchar          *title)
+-{
++                                const gchar          *title,
++                                GtkWindow            *origin)
++{
++  typedef gboolean (*EmbedProgressView) (GtkWindow *, GtkWidget *, GtkWidget *);
++  EmbedProgressView embed_view;
+   GtkWidget *viewport;
+   GtkWidget *view;
+   GList     *job_list;
+@@ -363,7 +366,10 @@
+   view = thunar_progress_view_new_with_job (job);
+   thunar_progress_view_set_icon_name (THUNAR_PROGRESS_VIEW (view), icon_name);
+   thunar_progress_view_set_title (THUNAR_PROGRESS_VIEW (view), title);
+-  gtk_box_pack_start (GTK_BOX (dialog->content_box), view, FALSE, TRUE, 0);
++  embed_view = g_type_get_qdata (GTK_TYPE_WINDOW,
++                                g_quark_from_static_string ("thunar-diskbar-embed-progress"));
++  if (origin == NULL || embed_view == NULL || !embed_view (origin, view, dialog->content_box))
++    gtk_box_pack_start (GTK_BOX (dialog->content_box), view, FALSE, TRUE, 0);
+   gtk_widget_show (view);
+ 
+   /* use the first job's icon-name for the dialog */
+@@ -438,5 +444,8 @@
+ {
+   _thunar_return_val_if_fail (THUNAR_IS_PROGRESS_DIALOG (dialog), FALSE);
+ 
+-  return g_list_length (dialog->views) + g_list_length (dialog->views_waiting);
+-}
++  GList *children = gtk_container_get_children (GTK_CONTAINER (dialog->content_box));
++  guint count = g_list_length (children);
++  g_list_free (children);
++  return count;
++}
+--- a/thunar/thunar-progress-dialog.h
++++ b/thunar/thunar-progress-dialog.h
+@@ -48,7 +48,8 @@
+ thunar_progress_dialog_add_job (ThunarProgressDialog *dialog,
+                                 ThunarJob            *job,
+                                 const gchar          *icon_name,
+-                                const gchar          *title);
++                                const gchar          *title,
++                                 GtkWindow            *origin);
+ gboolean
+ thunar_progress_dialog_has_jobs (ThunarProgressDialog *dialog);
+ guint
+--- a/thunar/thunar-window.c
++++ b/thunar/thunar-window.c
+@@ -1019,7 +1019,15 @@
+   gtk_style_context_add_class (context, "thunar");
+ 
+   window->grid = gtk_grid_new ();
+-  gtk_container_add (GTK_CONTAINER (window), window->grid);
++  if (g_type_get_qdata (GTK_TYPE_WINDOW, g_quark_from_static_string ("thunar-diskbar-embed-progress")) != NULL)
++    {
++      GtkWidget *overlay = gtk_overlay_new ();
++      gtk_container_add (GTK_CONTAINER (overlay), window->grid);
++      gtk_container_add (GTK_CONTAINER (window), overlay);
++      gtk_widget_show (overlay);
++    }
++  else
++    gtk_container_add (GTK_CONTAINER (window), window->grid);
+   gtk_widget_show (window->grid);
+ 
+   /* build the menubar */
+--- a/thunar/thunar-shortcuts-view.c
++++ b/thunar/thunar-shortcuts-view.c
+@@ -1361,6 +1361,16 @@
+                               (GDestroyNotify) gtk_tree_row_reference_free);
+     }
+ 
++  if (device != NULL && (group & THUNAR_SHORTCUT_GROUP_DEVICES_VOLUMES) != 0)
++    {
++      typedef void (*DeviceMenuHook) (GtkWindow *, GtkMenuShell *, GObject *);
++      DeviceMenuHook add_device_actions =
++        g_type_get_qdata (GTK_TYPE_WINDOW, g_quark_from_static_string ("thunar-diskbar-usb-format-menu"));
++      if (add_device_actions != NULL)
++        add_device_actions (GTK_WINDOW (gtk_widget_get_toplevel (GTK_WIDGET (view))),
++                            GTK_MENU_SHELL (context_menu), G_OBJECT (device));
++    }
++
+   thunar_gtk_menu_hide_accel_labels (GTK_MENU (context_menu));
+   gtk_widget_show_all (GTK_WIDGET (context_menu));
+   window = gtk_widget_get_toplevel (GTK_WIDGET (view));

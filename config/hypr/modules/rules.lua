@@ -22,13 +22,15 @@ hl.window_rule({
 	border_size = 1,
 })
 
--- Thunar sub-dialogs & command popups (Rename, Bulk Rename, Create Folder/File, Delete confirm, Progress, Extract/Compress, Properties, Preferences, Configure)
+-- Thunar sub-dialogs & command popups (Rename, Bulk Rename, Create Folder/File, Delete confirm, Properties, Preferences, Configure)
 -- Force centered modal overlay instead of opening a separate tiled window
 hl.window_rule({
 	name = "thunar-command-modals",
 	match = {
 		class = "^([Tt]hunar)$",
-		title = "^(Rename.*|Bulk Rename.*|Create .*|New .*|Attention.*|Warning.*|Error.*|Question.*|Confirm.*|Replace .*|Delete .*|Empty Trash.*|File Operation Progress.*|Extract.*|Compress.*|Archive.*|Password.*|Enter Password.*|.*Properties|.*Preferences|Configure .*|Custom Actions.*|Select .*|Choose .*|Set Default.*|Open With.*|Edit .*|Folder Permissions.*|Permissions.*|About Thunar.*)$",
+		-- Thunar changes its main title while navigating directories.
+		title = "negative:.* - [Tt]hunar$",
+		initial_title = "^(Rename.*|Bulk Rename.*|Create .*|New .*|Attention.*|Warning.*|Error.*|Question.*|Confirm.*|Replace .*|Delete .*|Empty Trash.*|Extract.*|Compress.*|Archive.*|Password.*|Enter Password.*|.*Properties|.*Preferences|Configure .*|Custom Actions.*|Select .*|Choose .*|Set Default.*|Open With.*|Edit .*|Folder Permissions.*|Permissions.*|About Thunar.*)$",
 	},
 	float = true,
 	center = true,
@@ -37,17 +39,29 @@ hl.window_rule({
 	border_size = 1,
 })
 
+-- Fallback dialog for Thunar operations started outside a file manager window.
+hl.window_rule({
+	name = "thunar-progress-window",
+	match = {
+		class = "^([Tt]hunar)$",
+		title = "^File Operation Progress$",
+	},
+	float = true,
+	stay_focused = false,
+	dim_around = false,
+	border_size = 1,
+})
+
 -- Thunar archive extraction / compression / progress dialogs (file-roller, xarchiver, engrampa, ark)
--- Keep archive extraction & creation as a centered floating modal instead of a separate tiled window
+-- Keep archive windows floating and non-blocking so parent Thunar windows remain usable
 hl.window_rule({
 	name = "thunar-archive-modals",
 	match = {
 		class = "^(org\\.gnome\\.FileRoller|file-roller|xarchiver|engrampa|org\\.kde\\.ark)$",
 	},
 	float = true,
-	center = true,
-	stay_focused = true,
-	dim_around = true,
+	stay_focused = false,
+	dim_around = false,
 	border_size = 1,
 })
 

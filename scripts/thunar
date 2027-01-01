@@ -1,4 +1,14 @@
 #!/usr/bin/env bash
+thunar=/usr/bin/thunar
+diskbar_dir="$HOME/.local/lib/thunar-diskbar"
+if [[ -r "$diskbar_dir/libthunar-diskbar.so" && -d "$diskbar_dir/patched" ]]; then
+    version=$(env -u GTK_MODULES LC_ALL=C "$thunar" --version)
+    if [[ $version =~ ^thunar\ ([0-9]+\.[0-9]+\.[0-9]+)\  ]]; then
+        candidate="$diskbar_dir/patched/${BASH_REMATCH[1]}/thunar"
+        [[ ! -x $candidate ]] || thunar=$candidate
+    fi
+fi
+
 for MOD_SO in \
     "$HOME/.local/lib/thunar-diskbar/libthunar-diskbar.so" \
     "$HOME/.local/lib/thunar-no-typeahead/libthunar-no-typeahead.so"
@@ -10,4 +20,4 @@ do
         esac
     fi
 done
-exec /usr/bin/thunar "$@"
+exec "$thunar" "$@"

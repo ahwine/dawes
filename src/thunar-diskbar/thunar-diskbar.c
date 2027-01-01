@@ -23,6 +23,9 @@
 #include <exo/exo.h>
 #include <pango/pangocairo.h>
 #include <thunarx/thunarx.h>
+#include <libudev.h>
+#include <udisks/udisks.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <math.h>
 #include <stdio.h>
@@ -34,6 +37,7 @@
 #define COL_TOOLTIP    4
 #define COL_FILE       5
 #define COL_DEVICE     8
+#define COL_CAN_EJECT  10
 #define COL_GROUP      11
 #define COL_BUSY       12
 
@@ -72,23 +76,11 @@ static StatCacheEntry g_cache[STAT_CACHE_SLOTS];
 
 typedef void (*CellRenderFn)(GtkCellRenderer*, cairo_t*, GtkWidget*, const GdkRectangle*, const GdkRectangle*, GtkCellRendererState);
 typedef void (*MenuItemActivateFn)(GtkMenuItem*);
-typedef void (*WidgetMapFn)(GtkWidget*);
 static CellRenderFn       g_orig_icon_render       = NULL;
 static CellRenderFn       g_orig_text_render       = NULL;
 static CellRenderFn       g_orig_sc_icon_render    = NULL;
 static MenuItemActivateFn g_orig_menu_item_activate = NULL;
 static MenuItemActivateFn g_orig_img_item_activate  = NULL;
-static WidgetMapFn        g_orig_window_map        = NULL;
-static WidgetMapFn        g_orig_dialog_map        = NULL;
-static WidgetMapFn        g_orig_msg_dialog_map    = NULL;
-static gboolean           g_modal_open             = FALSE;
-static GtkWidget         *g_progress_dialog        = NULL;
-static gboolean           g_progress_suppressed    = FALSE;
-static gboolean           g_allow_progress_map     = FALSE;
-static gboolean           g_hiding_progress        = FALSE;
-static guint              g_progress_timer_id      = 0;
-static gint               g_active_job_alerts      = 0;
-
 static void open_rename_modal(WinCtx *wctx, ThunarxFileInfo *finfo);
 static void open_perm_delete_modal(WinCtx *wctx, GList *files);
 static void trash_files_async(WinCtx *wctx, GList *files);
@@ -389,10 +381,15 @@ static void draw_pango_text(cairo_t    *cr,
                             int         x,
                             int         y,
                             gboolean    right_align,
-                            int         right_x) {
+                            int         right_x,
+                            int         max_width) {
     PangoLayout *lo = gtk_widget_create_pango_layout(w, text);
     PangoFontDescription *fd = pango_font_description_from_string(font_str);
     pango_layout_set_font_description(lo, fd);
+    if (max_width > 0) {
+        pango_layout_set_width(lo, max_width * PANGO_SCALE);
+        pango_layout_set_ellipsize(lo, PANGO_ELLIPSIZE_END);
+    }
     int tw = 0, th = 0;
     pango_layout_get_pixel_size(lo, &tw, &th);
     int draw_x = right_align ? (right_x - tw) : x;
@@ -416,9 +413,8 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
 
     GtkTreeSelection *sel = gtk_tree_view_get_selection(tv);
 
-    int label_xo = 40, label_cw = 0;
-    gtk_tree_view_column_cell_get_position(col, dctx->label_cell, &label_xo, &label_cw);
-    if (label_xo <= 0) label_xo = 40;
+    int eject_icon_width = 16;
+    gtk_icon_size_lookup(GTK_ICON_SIZE_MENU, &eject_icon_width, NULL);
 
     GtkTreeIter iter;
     if (gtk_tree_model_get_iter_first(model, &iter)) {
@@ -442,14 +438,19 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
                 get_iter_disk_stats(model, &iter, &ratio, &used_gb, &total_gb, &free_gb, &mounted);
 
                 char *raw_name = NULL;
-                gtk_tree_model_get(model, &iter, COL_NAME, &raw_name, -1);
+                gboolean can_eject = FALSE, busy = FALSE;
+                gtk_tree_model_get(model, &iter, COL_NAME, &raw_name,
+                                   COL_CAN_EJECT, &can_eject, COL_BUSY, &busy, -1);
 
                 gboolean row_sel = sel ? gtk_tree_selection_iter_is_selected(sel, &iter) : FALSE;
-                int right_edge = wx + bg_area.width - 12;
+                /* Leave clearance for the native eject target, scrollbar spacer, and busy spinner. */
+                int action_width = can_eject ? eject_icon_width + 10 : 0;
+                if (busy) action_width += eject_icon_width + 6;
+                int right_edge = wx + bg_area.width - 12 - action_width;
                 int bar_x = wx + 36;
                 int bar_w = right_edge - bar_x;
 
-                if (bar_w >= 60 && bg_area.height >= 50) {
+                if (bar_w >= 36 && bg_area.height >= 50) {
                     /* 1. Crisp 14x10 horizontal [ ▬ ▪ ] drive enclosure icon (Gambar 2 exact silhouette) */
                     int ix = wx + 11;
                     int iy = wy + 10;
@@ -472,21 +473,23 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
 
                     /* 2. Line 1: left disk title ("File System" / "Data Disk") + right percentage ("34%") */
                     double nr = row_sel ? 0.067 : 0.902; /* #111111 selected / #e6e6e6 normal */
-                    draw_pango_text(cr, widget, raw_name ? raw_name : "", "JetBrainsMono Nerd Font 9",
-                                    nr, nr, nr, bar_x, wy + 8, FALSE, 0);
-
-                    if (mounted) {
+                    int name_width = bar_w;
+                    gboolean show_percentage = mounted && bar_w >= 76;
+                    if (show_percentage) {
                         char pct_str[16];
                         int pct = (int)llround(ratio * 100.0);
                         g_snprintf(pct_str, sizeof(pct_str), "%d%%", pct);
                         double pr = row_sel ? 0.067 : 0.545;
                         draw_pango_text(cr, widget, pct_str, "JetBrainsMono Nerd Font 8.5",
-                                        pr, pr, pr, 0, wy + 9, TRUE, right_edge);
+                                        pr, pr, pr, 0, wy + 9, TRUE, right_edge, 0);
+                        name_width -= 38;
                     }
+                    draw_pango_text(cr, widget, raw_name ? raw_name : "", "JetBrainsMono Nerd Font 9",
+                                    nr, nr, nr, bar_x, wy + 8, FALSE, 0, name_width);
 
-                    /* 3. Line 2: 20 discrete sharp 0px blocks spanning exact bar_x .. right_edge (0px shortfall!) */
-                    const int n_segs = 20;
-                    int seg_w = MAX(3, (bar_w - (n_segs - 1) * 2) / n_segs);
+                    /* Shorter rows use fewer blocks to keep the gaps legible. */
+                    const int n_segs = CLAMP((bar_w + 2) / 5, 2, 20);
+                    int seg_w = (bar_w - (n_segs - 1) * 2) / n_segs;
                     int seg_h = 6;
                     int bar_y = wy + 29;
                     int filled = mounted ? (int)llround(ratio * (double)n_segs) : 0;
@@ -539,8 +542,12 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
                             int right_col_w = bar_w - 8 - left_col_w;
                             pango_layout_set_width(lo_u, left_col_w * PANGO_SCALE);
                             pango_layout_set_wrap(lo_u, PANGO_WRAP_WORD_CHAR);
+                            pango_layout_set_ellipsize(lo_u, PANGO_ELLIPSIZE_END);
+                            pango_layout_set_height(lo_u, -2);
                             pango_layout_set_width(lo_f, right_col_w * PANGO_SCALE);
                             pango_layout_set_wrap(lo_f, PANGO_WRAP_WORD_CHAR);
+                            pango_layout_set_ellipsize(lo_f, PANGO_ELLIPSIZE_END);
+                            pango_layout_set_height(lo_f, -2);
 
                             cairo_move_to(cr, bar_x, stats_y);
                             pango_cairo_show_layout(cr, lo_u);
@@ -554,7 +561,7 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
                         g_object_unref(lo_f);
                     } else {
                         draw_pango_text(cr, widget, "Unmounted", "JetBrainsMono Nerd Font 7.8",
-                                        tr, tr, tr, bar_x, stats_y, FALSE, 0);
+                                        tr, tr, tr, bar_x, stats_y, FALSE, 0, bar_w);
                     }
 
                     if (dumpf) {
@@ -593,6 +600,18 @@ static void attach_to_shortcuts_view(GtkWidget *w) {
     GtkCellRenderer *header_cell = g_list_nth_data(cells, 0);
     GtkCellRenderer *icon_cell   = g_list_nth_data(cells, 2);
     GtkCellRenderer *label_cell  = g_list_nth_data(cells, 3);
+    /* Keep the native eject target in its reserved column. Align its glyph
+       and the operation spinner with the device title. */
+    for (GList *it = cells; it; it = it->next) {
+        GtkCellRenderer *renderer = it->data;
+        g_autofree char *icon = NULL;
+        if (GTK_IS_CELL_RENDERER_PIXBUF(renderer))
+            g_object_get(renderer, "icon-name", &icon, NULL);
+        if (GTK_IS_CELL_RENDERER_SPINNER(renderer) || g_strcmp0(icon, "media-eject-symbolic") == 0) {
+            gtk_cell_renderer_set_alignment(renderer, 0.5f, 0.0f);
+            gtk_cell_renderer_set_padding(renderer, 0, 7);
+        }
+    }
     g_list_free(cells);
     if (!label_cell || !GTK_IS_CELL_RENDERER_TEXT(label_cell)) return;
 
@@ -829,6 +848,8 @@ static GList *get_selected_files_copy(WinCtx *wctx) {
 }
 
 #include "clipboard-image.h"
+#include "file-progress.h"
+#include "usb-format.h"
 
 /* =========================================================================
  * Trash (No Modal -> Dunst Notice) & Permanent Delete Worker Threads
@@ -840,23 +861,25 @@ typedef struct {
     gboolean  permanent;
     gboolean  all_dirs;
     gboolean  all_files;
+    GtkWidget *progress;
+    GCancellable *cancellable;
 } FileOpJob;
 
-static gboolean delete_recursive_sync(GFile *file, GError **error) {
+static gboolean delete_recursive_sync(GFile *file, GCancellable *cancellable, GError **error) {
     GFileInfo *info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_TYPE,
-                                        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, error);
+                                        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancellable, error);
     if (!info) return FALSE;
     GFileType ft = g_file_info_get_file_type(info);
     g_object_unref(info);
 
     if (ft == G_FILE_TYPE_DIRECTORY) {
         GFileEnumerator *en = g_file_enumerate_children(file, G_FILE_ATTRIBUTE_STANDARD_NAME,
-                                                        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, error);
+                                                        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancellable, error);
         if (!en) return FALSE;
         GFileInfo *ci = NULL;
-        while ((ci = g_file_enumerator_next_file(en, NULL, error)) != NULL) {
+        while ((ci = g_file_enumerator_next_file(en, cancellable, error)) != NULL) {
             GFile *child = g_file_get_child(file, g_file_info_get_name(ci));
-            gboolean ok = delete_recursive_sync(child, error);
+            gboolean ok = delete_recursive_sync(child, cancellable, error);
             g_object_unref(child);
             g_object_unref(ci);
             if (!ok) {
@@ -867,7 +890,7 @@ static gboolean delete_recursive_sync(GFile *file, GError **error) {
         g_object_unref(en);
         if (error && *error) return FALSE;
     }
-    return g_file_delete(file, NULL, error);
+    return g_file_delete(file, cancellable, error);
 }
 
 typedef struct {
@@ -877,10 +900,15 @@ typedef struct {
     char     *first_name;
     char     *err_msg;
     gboolean  all_dirs;
+    GtkWidget *progress;
 } FileOpResult;
 
 static gboolean on_file_op_finished_idle(gpointer data) {
     FileOpResult *res = (FileOpResult *)data;
+    if (res->progress) {
+        gtk_widget_destroy(res->progress);
+        g_object_unref(res->progress);
+    }
     if (res->fail_cnt > 0) {
         char body[256];
         g_snprintf(body, sizeof(body), "%d item failed: %s", res->fail_cnt,
@@ -916,13 +944,18 @@ static gpointer file_op_worker(gpointer data) {
     res->permanent  = job->permanent;
     res->all_dirs   = job->all_dirs;
     res->first_name = g_strdup(job->first_name);
+    res->progress = job->progress;
 
     for (GList *l = job->gfiles; l; l = l->next) {
         GFile *gf = G_FILE(l->data);
         GError *err = NULL;
         gboolean ok = job->permanent
-            ? delete_recursive_sync(gf, &err)
-            : g_file_trash(gf, NULL, &err);
+            ? delete_recursive_sync(gf, job->cancellable, &err)
+            : g_file_trash(gf, job->cancellable, &err);
+        if (g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_clear_error(&err);
+            break;
+        }
         if (ok) {
             res->done_cnt++;
         } else {
@@ -934,6 +967,7 @@ static gpointer file_op_worker(gpointer data) {
 
     g_list_free_full(job->gfiles, g_object_unref);
     g_free(job->first_name);
+    g_object_unref(job->cancellable);
     g_free(job);
     g_idle_add(on_file_op_finished_idle, res);
     return NULL;
@@ -948,7 +982,18 @@ static gboolean is_inside_trash(GList *files) {
     return in_trash;
 }
 
-static void start_file_op(GList *files, gboolean permanent) {
+static void cancel_file_op(GtkButton *button, gpointer data) {
+    (void)data;
+    g_cancellable_cancel(g_object_get_data(G_OBJECT(button), "thunar-delete-cancellable"));
+    gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
+}
+
+static gboolean pulse_file_op(gpointer data) {
+    gtk_progress_bar_pulse(GTK_PROGRESS_BAR(data));
+    return G_SOURCE_CONTINUE;
+}
+
+static void start_file_op(GtkWindow *owner, GList *files, gboolean permanent) {
     if (!files) return;
     FileOpJob *job = g_new0(FileOpJob, 1);
     job->permanent = permanent;
@@ -970,6 +1015,36 @@ static void start_file_op(GList *files, gboolean permanent) {
         g_free(job);
         return;
     }
+    job->cancellable = g_cancellable_new();
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *summary = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    const char *title = permanent ? "Deleting permanently" : "Moving to Trash";
+    char *message = job->count == 1 ? g_strdup_printf("%s · %s", title, job->first_name)
+                                    : g_strdup_printf("%s · %d items", title, job->count);
+    GtkWidget *label = gtk_label_new(message);
+    gtk_label_set_xalign(GTK_LABEL(label), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_box_pack_start(GTK_BOX(summary), label, TRUE, TRUE, 0);
+    GtkWidget *cancel = gtk_button_new_from_icon_name("media-playback-stop-symbolic", GTK_ICON_SIZE_BUTTON);
+    gtk_widget_set_tooltip_text(cancel, "Cancel operation");
+    g_object_set_data_full(G_OBJECT(cancel), "thunar-delete-cancellable",
+                           g_object_ref(job->cancellable), g_object_unref);
+    g_signal_connect(cancel, "clicked", G_CALLBACK(cancel_file_op), NULL);
+    gtk_box_pack_end(GTK_BOX(summary), cancel, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), summary, FALSE, FALSE, 0);
+    GtkWidget *bar = gtk_progress_bar_new();
+    gtk_box_pack_start(GTK_BOX(row), bar, FALSE, FALSE, 0);
+    g_object_ref_sink(row);
+    FileProgressRow *progress = file_progress_add(owner, row, NULL, message, bar);
+    if (progress) {
+        job->progress = row;
+        progress->pulse_timer = g_timeout_add(100, pulse_file_op, bar);
+        gtk_widget_show_all(row);
+    } else {
+        gtk_widget_destroy(row);
+        g_object_unref(row);
+    }
+    g_free(message);
     GThread *th = g_thread_new("thunar-fileop", file_op_worker, job);
     g_thread_unref(th);
 }
@@ -980,7 +1055,7 @@ static void trash_files_async(WinCtx *wctx, GList *files) {
         open_perm_delete_modal(wctx, files);
         return;
     }
-    start_file_op(files, FALSE);
+    start_file_op(wctx->win, files, FALSE);
 }
 
 /* =========================================================================
@@ -991,10 +1066,27 @@ typedef struct {
     GList     *files;
 } PermDelCtx;
 
+static void on_command_modal_destroy(GtkWidget *modal, GtkWindow *owner) {
+    if (g_object_get_data(G_OBJECT(owner), "thunar-command-modal") == modal)
+        g_object_set_data(G_OBJECT(owner), "thunar-command-modal", NULL);
+}
+
+static gboolean command_modal_is_open(GtkWindow *owner) {
+    return g_object_get_data(G_OBJECT(owner), "thunar-command-modal") != NULL;
+}
+
+static void configure_command_modal(GtkWindow *modal, GtkWindow *owner) {
+    gtk_window_set_transient_for(modal, owner);
+    gtk_window_set_destroy_with_parent(modal, TRUE);
+    gtk_window_group_add_window(gtk_window_get_group(owner), modal);
+    gtk_window_set_modal(modal, TRUE);
+    g_object_set_data(G_OBJECT(owner), "thunar-command-modal", modal);
+    g_signal_connect_object(modal, "destroy", G_CALLBACK(on_command_modal_destroy), owner, 0);
+}
+
 static void on_perm_del_destroy(GtkWidget *w, gpointer data) {
     (void)w;
     PermDelCtx *ctx = (PermDelCtx *)data;
-    g_modal_open = FALSE;
     if (ctx->files) thunarx_file_info_list_free(ctx->files);
     g_free(ctx);
 }
@@ -1010,8 +1102,9 @@ static void on_perm_del_confirm(GtkWidget *w, gpointer data) {
     PermDelCtx *ctx = (PermDelCtx *)data;
     GList *files = ctx->files;
     ctx->files = NULL;
+    GtkWindow *owner = gtk_window_get_transient_for(GTK_WINDOW(ctx->modal));
+    start_file_op(owner, files, TRUE);
     gtk_widget_destroy(ctx->modal);
-    start_file_op(files, TRUE);
     thunarx_file_info_list_free(files);
 }
 
@@ -1030,8 +1123,7 @@ static gboolean on_perm_del_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
 }
 
 static void open_perm_delete_modal(WinCtx *wctx, GList *files) {
-    if (!wctx || !files || g_modal_open) return;
-    g_modal_open = TRUE;
+    if (!wctx || !files || command_modal_is_open(wctx->win) || file_progress_is_blocking(wctx->win)) return;
 
     PermDelCtx *ctx = g_new0(PermDelCtx, 1);
     ctx->files = thunarx_file_info_list_copy(files);
@@ -1047,8 +1139,7 @@ static void open_perm_delete_modal(WinCtx *wctx, GList *files) {
     GtkWidget *modal = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     ctx->modal = modal;
     gtk_window_set_title(GTK_WINDOW(modal), "Delete Permanently");
-    gtk_window_set_transient_for(GTK_WINDOW(modal), wctx->win);
-    gtk_window_set_modal(GTK_WINDOW(modal), TRUE);
+    configure_command_modal(GTK_WINDOW(modal), wctx->win);
     gtk_window_set_resizable(GTK_WINDOW(modal), FALSE);
     gtk_window_set_decorated(GTK_WINDOW(modal), FALSE);
     gtk_window_set_position(GTK_WINDOW(modal), GTK_WIN_POS_CENTER_ON_PARENT);
@@ -1179,7 +1270,6 @@ static void format_human_size(goffset bytes, gboolean is_dir, char *buf, size_t 
 static void on_rename_destroy(GtkWidget *w, gpointer data) {
     (void)w;
     RenameCtx *ctx = (RenameCtx *)data;
-    g_modal_open = FALSE;
     if (ctx->finfo) g_object_unref(ctx->finfo);
     if (ctx->gfile) g_object_unref(ctx->gfile);
     if (ctx->parent) g_object_unref(ctx->parent);
@@ -1266,10 +1356,9 @@ static gboolean on_rename_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
 }
 
 static void open_rename_modal(WinCtx *wctx, ThunarxFileInfo *finfo) {
-    if (!wctx || !finfo || g_modal_open) return;
+    if (!wctx || !finfo || command_modal_is_open(wctx->win) || file_progress_is_blocking(wctx->win)) return;
     GFile *gf = thunarx_file_info_get_location(finfo);
     if (!gf) return;
-    g_modal_open = TRUE;
 
     RenameCtx *ctx = g_new0(RenameCtx, 1);
     ctx->finfo     = g_object_ref(finfo);
@@ -1309,8 +1398,7 @@ static void open_rename_modal(WinCtx *wctx, ThunarxFileInfo *finfo) {
     GtkWidget *modal = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     ctx->modal = modal;
     gtk_window_set_title(GTK_WINDOW(modal), "Rename");
-    gtk_window_set_transient_for(GTK_WINDOW(modal), wctx->win);
-    gtk_window_set_modal(GTK_WINDOW(modal), TRUE);
+    configure_command_modal(GTK_WINDOW(modal), wctx->win);
     gtk_window_set_resizable(GTK_WINDOW(modal), FALSE);
     gtk_window_set_decorated(GTK_WINDOW(modal), FALSE);
     gtk_window_set_position(GTK_WINDOW(modal), GTK_WIN_POS_CENTER_ON_PARENT);
@@ -1419,7 +1507,7 @@ typedef struct {
 
 static gboolean on_deferred_rename_idle(gpointer data) {
     DeferredRenameReq *req = (DeferredRenameReq *)data;
-    if (req->win && GTK_IS_WINDOW(req->win) && req->finfo && !g_modal_open) {
+    if (req->win && GTK_IS_WINDOW(req->win) && req->finfo) {
         WinCtx *wctx = g_object_get_data(G_OBJECT(req->win), "thunar-wctx");
         if (wctx) {
             open_rename_modal(wctx, req->finfo);
@@ -1649,6 +1737,10 @@ static gboolean on_dialog_realize(GSignalInvocationHint *hint, guint count,
     if (count > 0) {
         GtkWidget *widget = g_value_get_object(&values[0]);
         if (GTK_IS_DIALOG(widget)) {
+            GtkWindow *window = GTK_WINDOW(widget);
+            GtkWindow *parent = gtk_window_get_transient_for(window);
+            if (parent && gtk_window_has_group(parent))
+                gtk_window_group_add_window(gtk_window_get_group(parent), window);
             check_native_dialog(widget);
         } else if (GTK_IS_CONTAINER(widget) &&
                    g_strcmp0(G_OBJECT_TYPE_NAME(widget), "ThunarLocationButtons") == 0 &&
@@ -1663,13 +1755,13 @@ static gboolean on_dialog_realize(GSignalInvocationHint *hint, guint count,
 
 static void handle_menu_item_activate(GtkMenuItem *mi, MenuItemActivateFn orig_fn) {
     gboolean into_folder = FALSE;
-    if (!g_modal_open && is_image_paste_item(mi, &into_folder) &&
-        try_paste_image(resolve_window_for_menu_item(mi), into_folder)) {
+    WinCtx *wctx = resolve_window_for_menu_item(mi);
+    if (wctx && !file_progress_is_blocking(wctx->win) && !command_modal_is_open(wctx->win) &&
+        is_image_paste_item(mi, &into_folder) && try_paste_image(wctx, into_folder)) {
         g_signal_stop_emission_by_name(mi, "activate");
         return;
     }
-    if (!g_modal_open && is_single_file_rename_item(mi)) {
-        WinCtx *wctx = resolve_window_for_menu_item(mi);
+    if (is_single_file_rename_item(mi)) {
         if (wctx) {
             GList *files = get_selected_files_copy(wctx);
             if (files && g_list_length(files) == 1) {
@@ -1699,220 +1791,6 @@ static void hooked_img_menu_item_activate(GtkMenuItem *mi) {
     handle_menu_item_activate(mi, g_orig_img_item_activate);
 }
 
-/* =========================================================================
- * Sequential File Operation Modals: Alert First -> Progress After Choice
- * ========================================================================= */
-#define PROGRESS_DEFER_MS 60
-
-static gboolean is_progress_dialog(GtkWidget *w) {
-    if (!w || !GTK_IS_WINDOW(w)) return FALSE;
-    if (strcmp(G_OBJECT_TYPE_NAME(w), "ThunarProgressDialog") == 0) return TRUE;
-    const char *title = gtk_window_get_title(GTK_WINDOW(w));
-    return title && strncmp(title, "File Operation Progress", 23) == 0;
-}
-
-static GtkWidget *find_existing_progress_dialog(void) {
-    if (g_progress_dialog && GTK_IS_WIDGET(g_progress_dialog) &&
-        !gtk_widget_in_destruction(g_progress_dialog)) {
-        return g_progress_dialog;
-    }
-    GtkWidget *found = NULL;
-    GList *toplevels = gtk_window_list_toplevels();
-    for (GList *l = toplevels; l; l = l->next) {
-        GtkWidget *w = GTK_WIDGET(l->data);
-        if (is_progress_dialog(w) && !gtk_widget_in_destruction(w)) {
-            found = w;
-            break;
-        }
-    }
-    g_list_free(toplevels);
-    return found;
-}
-
-static gboolean is_job_alert_dialog(GtkWidget *w) {
-    if (!w || !GTK_IS_DIALOG(w)) return FALSE;
-    GtkWindow *parent = gtk_window_get_transient_for(GTK_WINDOW(w));
-    if (parent && is_progress_dialog(GTK_WIDGET(parent))) return TRUE;
-    const char *title = gtk_window_get_title(GTK_WINDOW(w));
-    if (!title) return FALSE;
-    if (strncmp(title, "Confirm to replace", 18) == 0) return TRUE;
-    if (find_existing_progress_dialog() != NULL) {
-        return strcmp(title, "Attention") == 0 ||
-               strcmp(title, "Question") == 0 ||
-               strcmp(title, "Warning") == 0 ||
-               strcmp(title, "Error") == 0;
-    }
-    return FALSE;
-}
-
-static GtkWindow *find_active_thunar_window(void) {
-    GtkWindow *fallback = NULL;
-    GList *toplevels = gtk_window_list_toplevels();
-    for (GList *l = toplevels; l; l = l->next) {
-        GtkWidget *w = GTK_WIDGET(l->data);
-        if (strcmp(G_OBJECT_TYPE_NAME(w), "ThunarWindow") != 0 ||
-            !gtk_widget_get_visible(w)) {
-            continue;
-        }
-        if (gtk_window_is_active(GTK_WINDOW(w))) {
-            fallback = GTK_WINDOW(w);
-            break;
-        }
-        if (!fallback) fallback = GTK_WINDOW(w);
-    }
-    g_list_free(toplevels);
-    return fallback;
-}
-
-static gboolean progress_dialog_has_jobs(GtkWidget *dlg) {
-    if (!dlg || !GTK_IS_WIDGET(dlg) || gtk_widget_in_destruction(dlg)) return FALSE;
-    return find_descendant_by_type(dlg, "ThunarProgressView") != NULL;
-}
-
-static void cancel_progress_timer(void) {
-    if (g_progress_timer_id != 0) {
-        g_source_remove(g_progress_timer_id);
-        g_progress_timer_id = 0;
-    }
-}
-
-static gboolean on_progress_show_timeout(gpointer data) {
-    (void)data;
-    g_progress_timer_id = 0;
-    if (g_active_job_alerts > 0) return G_SOURCE_REMOVE;
-    if (!g_progress_suppressed || !g_progress_dialog) return G_SOURCE_REMOVE;
-    if (!progress_dialog_has_jobs(g_progress_dialog)) {
-        g_progress_suppressed = FALSE;
-        return G_SOURCE_REMOVE;
-    }
-    g_progress_suppressed = FALSE;
-    g_allow_progress_map = TRUE;
-    if (!gtk_widget_get_visible(g_progress_dialog)) {
-        gtk_widget_show(g_progress_dialog);
-    } else if (!gtk_widget_get_mapped(g_progress_dialog)) {
-        gtk_widget_map(g_progress_dialog);
-    }
-    gtk_window_present(GTK_WINDOW(g_progress_dialog));
-    g_allow_progress_map = FALSE;
-    return G_SOURCE_REMOVE;
-}
-
-static void schedule_progress_show(guint delay_ms) {
-    cancel_progress_timer();
-    g_progress_timer_id = g_timeout_add(delay_ms, on_progress_show_timeout, NULL);
-}
-
-static void on_progress_dialog_hide(GtkWidget *w, gpointer data) {
-    (void)data;
-    if (w == g_progress_dialog && !g_hiding_progress) {
-        g_progress_suppressed = FALSE;
-        cancel_progress_timer();
-    }
-}
-
-static void on_progress_dialog_destroy(GtkWidget *w, gpointer data) {
-    (void)data;
-    if (w == g_progress_dialog) {
-        g_progress_dialog = NULL;
-        g_progress_suppressed = FALSE;
-        cancel_progress_timer();
-    }
-}
-
-static void track_progress_dialog(GtkWidget *w) {
-    if (!w || !GTK_IS_WIDGET(w)) return;
-    g_progress_dialog = w;
-    if (!g_object_get_data(G_OBJECT(w), "thunar-progress-tracked")) {
-        g_object_set_data(G_OBJECT(w), "thunar-progress-tracked", GINT_TO_POINTER(1));
-        g_signal_connect(w, "hide", G_CALLBACK(on_progress_dialog_hide), NULL);
-        g_signal_connect(w, "destroy", G_CALLBACK(on_progress_dialog_destroy), NULL);
-    }
-}
-
-static void on_job_alert_closed(GtkWidget *w, gpointer data) {
-    (void)data;
-    if (!g_object_get_data(G_OBJECT(w), "thunar-job-alert-active")) return;
-    g_object_set_data(G_OBJECT(w), "thunar-job-alert-active", NULL);
-    if (g_active_job_alerts > 0) g_active_job_alerts--;
-    if (g_active_job_alerts == 0 && g_progress_suppressed && g_progress_dialog) {
-        schedule_progress_show(PROGRESS_DEFER_MS);
-    }
-}
-
-static void handle_window_map(GtkWidget *widget, WidgetMapFn orig_fn) {
-    if (is_progress_dialog(widget)) {
-        track_progress_dialog(widget);
-        if (!g_allow_progress_map) {
-            g_progress_suppressed = TRUE;
-            if (g_active_job_alerts == 0) {
-                schedule_progress_show(PROGRESS_DEFER_MS);
-            }
-            return;
-        }
-    } else if (is_job_alert_dialog(widget)) {
-        GtkWindow *parent = gtk_window_get_transient_for(GTK_WINDOW(widget));
-        GtkWidget *prog = (parent && is_progress_dialog(GTK_WIDGET(parent)))
-            ? GTK_WIDGET(parent)
-            : find_existing_progress_dialog();
-        if (prog) {
-            track_progress_dialog(prog);
-            cancel_progress_timer();
-            if (gtk_widget_get_mapped(prog) || gtk_widget_get_visible(prog)) {
-                g_progress_suppressed = TRUE;
-                if (gtk_widget_get_mapped(prog)) {
-                    g_hiding_progress = TRUE;
-                    gtk_widget_hide(prog);
-                    g_hiding_progress = FALSE;
-                }
-            }
-            if (parent && GTK_WIDGET(parent) == prog) {
-                gtk_window_set_transient_for(GTK_WINDOW(widget), find_active_thunar_window());
-            }
-        }
-        if (!g_object_get_data(G_OBJECT(widget), "thunar-job-alert-active")) {
-            g_object_set_data(G_OBJECT(widget), "thunar-job-alert-active", GINT_TO_POINTER(1));
-            g_active_job_alerts++;
-            g_signal_connect(widget, "unmap", G_CALLBACK(on_job_alert_closed), NULL);
-            g_signal_connect(widget, "hide", G_CALLBACK(on_job_alert_closed), NULL);
-            g_signal_connect(widget, "destroy", G_CALLBACK(on_job_alert_closed), NULL);
-        }
-    }
-    if (orig_fn) orig_fn(widget);
-}
-
-static void hooked_window_map(GtkWidget *widget) {
-    handle_window_map(widget, g_orig_window_map);
-}
-
-static void hooked_dialog_map(GtkWidget *widget) {
-    handle_window_map(widget, g_orig_dialog_map);
-}
-
-static void hooked_msg_dialog_map(GtkWidget *widget) {
-    handle_window_map(widget, g_orig_msg_dialog_map);
-}
-
-static void install_window_map_hook(void) {
-    GtkWidgetClass *win_klass = GTK_WIDGET_CLASS(g_type_class_ref(GTK_TYPE_WINDOW));
-    if (win_klass && win_klass->map != hooked_window_map) {
-        g_orig_window_map = win_klass->map;
-        win_klass->map = hooked_window_map;
-    }
-
-    GtkWidgetClass *dlg_klass = GTK_WIDGET_CLASS(g_type_class_ref(GTK_TYPE_DIALOG));
-    if (dlg_klass && dlg_klass->map != hooked_dialog_map && dlg_klass->map != hooked_window_map) {
-        g_orig_dialog_map = dlg_klass->map;
-        dlg_klass->map = hooked_dialog_map;
-    }
-
-    GtkWidgetClass *msg_klass = GTK_WIDGET_CLASS(g_type_class_ref(GTK_TYPE_MESSAGE_DIALOG));
-    if (msg_klass && msg_klass->map != hooked_msg_dialog_map &&
-        msg_klass->map != hooked_dialog_map && msg_klass->map != hooked_window_map) {
-        g_orig_msg_dialog_map = msg_klass->map;
-        msg_klass->map = hooked_msg_dialog_map;
-    }
-}
-
 static void install_menu_rename_hook(void) {
     GtkMenuItemClass *mi_klass = GTK_MENU_ITEM_CLASS(g_type_class_ref(GTK_TYPE_MENU_ITEM));
     if (mi_klass && mi_klass->activate != hooked_menu_item_activate) {
@@ -1939,7 +1817,7 @@ static void install_menu_rename_hook(void) {
 static gboolean on_window_key_press(GtkWidget *widget, GdkEventKey *ev, gpointer data) {
     (void)widget;
     WinCtx *wctx = (WinCtx *)data;
-    if (g_modal_open) return FALSE;
+    if (command_modal_is_open(wctx->win) || file_progress_is_blocking(wctx->win)) return FALSE;
 
     GtkWidget *focus = gtk_window_get_focus(wctx->win);
     if (focus && (GTK_IS_EDITABLE(focus) || GTK_IS_TEXT_VIEW(focus))) {
@@ -2031,6 +1909,8 @@ static void attach_to_thunar_window(GtkWidget *win) {
 
     g_object_set_data_full(G_OBJECT(win), "thunar-wctx", wctx, on_win_ctx_free);
 
+    if (GTK_IS_OVERLAY(gtk_bin_get_child(GTK_BIN(win))))
+        file_progress_get_panel(GTK_WINDOW(win));
     g_signal_connect(win, "key-press-event", G_CALLBACK(on_window_key_press), wctx);
     if (paned) {
         g_signal_connect(tb, "size-allocate", G_CALLBACK(on_toolbar_size_allocate), wctx);
@@ -2196,7 +2076,9 @@ G_MODULE_EXPORT void gtk_module_init(gint *argc, gchar ***argv) {
         return;
     }
     install_menu_rename_hook();
-    install_window_map_hook();
+    file_progress_install();
+    g_type_set_qdata(GTK_TYPE_WINDOW, g_quark_from_static_string("thunar-diskbar-usb-format-menu"),
+                     add_usb_format_menu_item);
     g_type_class_ref(GTK_TYPE_WIDGET);
     guint map_signal = g_signal_lookup("map", GTK_TYPE_WIDGET);
     guint realize_signal = g_signal_lookup("realize", GTK_TYPE_WIDGET);
