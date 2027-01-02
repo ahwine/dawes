@@ -969,21 +969,142 @@ def _bt_device_entry(mac: str, name: str, info: str) -> dict:
         "battery": c["battery"] if c["category"] in BT_BATTERY_CATEGORIES else None,
     }
 
+def _bluez_get_adapter_path(objs=None):
+    if objs is None:
+        objs = _bluez_get_managed_objects()
+    if objs:
+        for path, ifs in objs.items():
+            if "org.bluez.Adapter1" in ifs:
+                return path
+    return "/org/bluez/hci0"
+
+
+def _bt_start_discovery(transport: str = "bredr") -> bool:
+    bus = _get_sys_bus()
+    if bus is None:
+        return False
+    adapter_path = _bluez_get_adapter_path()
+    try:
+        filt = {
+            "Transport": GLib.Variant("s", transport),
+            "DuplicateData": GLib.Variant("b", True),
+        }
+        bus.call_sync(
+            "org.bluez",
+            adapter_path,
+            "org.bluez.Adapter1",
+            "SetDiscoveryFilter",
+            GLib.Variant("(a{sv})", (filt,)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+    except Exception:
+        pass
+    try:
+        bus.call_sync(
+            "org.bluez",
+            adapter_path,
+            "org.bluez.Adapter1",
+            "StartDiscovery",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        return True
+    except Exception as e:
+        return "InProgress" in str(e)
+
+
+def _bt_stop_discovery() -> None:
+    bus = _get_sys_bus()
+    if bus is None:
+        return
+    adapter_path = _bluez_get_adapter_path()
+    try:
+        bus.call_sync(
+            "org.bluez",
+            adapter_path,
+            "org.bluez.Adapter1",
+            "StopDiscovery",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+    except Exception:
+        pass
+
+
+def _bt_is_unnamed(mac: str, raw_name: str, alias: str) -> bool:
+    rn = (raw_name or "").strip()
+    al = (alias or "").strip()
+    mac_norm = (mac or "").strip().replace(":", "-").lower()
+    if rn and rn.replace(":", "-").lower() != mac_norm:
+        return False
+    if al and al.replace(":", "-").lower() != mac_norm:
+        return False
+    return True
+
+
+_BT_MFG_HINTS = {
+    0x004C: "Apple",
+    0x0075: "Samsung",
+    0x0006: "Microsoft",
+    0x00E0: "Google",
+    0x0059: "Nordic",
+    0x0157: "Anhui Huami",
+    0x038F: "Xiaomi",
+    0x012D: "Sony",
+    0x000F: "Broadcom",
+    0x000A: "Qualcomm",
+    0x005D: "Realtek",
+}
+
+
 def _bt_device_entry_dbus(ifs: dict):
     dev = ifs.get("org.bluez.Device1")
     if not dev:
         return None
     mac = str(dev.get("Address") or "")
-    name = str(dev.get("Alias") or dev.get("Name") or mac)
+    raw_name = str(dev.get("Name") or "").strip()
+    alias = str(dev.get("Alias") or "").strip()
+    unnamed = _bt_is_unnamed(mac, raw_name, alias)
+    name = "Unknown Device" if unnamed else (raw_name or alias or mac)
     dev_class = int(dev.get("Class") or 0)
+    appearance = int(dev.get("Appearance") or 0)
     bz_icon = str(dev.get("Icon") or "")
     uuids = " ".join(str(u) for u in (dev.get("UUIDs") or ())).lower()
+    rssi = int(dev["RSSI"]) if "RSSI" in dev else None
     bat_iface = ifs.get("org.bluez.Battery1")
     battery = int(bat_iface["Percentage"]) if (bat_iface and "Percentage" in bat_iface) else None
-    c = _classify_bt_fields(dev_class, bz_icon, uuids, battery, name)
+    c = _classify_bt_fields(dev_class, bz_icon, uuids, battery, "" if unnamed else name)
+    hint = ""
+    if unnamed:
+        if "0000fef3-" in uuids:
+            hint = "Fast Pair"
+        else:
+            mfg = dev.get("ManufacturerData") or {}
+            for mid in mfg.keys():
+                try:
+                    h = _BT_MFG_HINTS.get(int(mid))
+                    if h:
+                        hint = h
+                        break
+                except Exception:
+                    pass
     return {
         "mac": mac,
         "name": name,
+        "unnamed": unnamed,
+        "has_class": bool(dev_class),
+        "has_appearance": bool(appearance),
+        "hint": hint,
+        "rssi": rssi,
         "connected": bool(dev.get("Connected", False)),
         "paired": bool(dev.get("Paired", False)),
         "blocked": bool(dev.get("Blocked", False)),
@@ -1032,21 +1153,54 @@ def get_bluetooth_paired():
     except Exception:
         return []
 
+def get_bluetooth_nearby_dbus(objs=None):
+    if objs is None:
+        objs = _bluez_get_managed_objects()
+    if objs is None:
+        return []
+    nearby = []
+    for ifs in objs.values():
+        entry = _bt_device_entry_dbus(ifs)
+        if not entry or entry.get("paired") or entry.get("blocked"):
+            continue
+        # Match Windows Bluetooth picker behavior: hide nameless random BLE beacons
+        # that carry neither a resolved name nor a device Class/Appearance.
+        if entry.get("unnamed") and not entry.get("has_class") and not entry.get("has_appearance"):
+            continue
+        nearby.append(entry)
+    nearby.sort(
+        key=lambda d: (
+            1 if d.get("unnamed") else 0,
+            -(d["rssi"] if d.get("rssi") is not None else -999),
+            d["name"].lower(),
+            d["mac"],
+        )
+    )
+    return nearby
+
+
 def scan_bluetooth_nearby():
+    _bt_start_discovery()
+    nearby = get_bluetooth_nearby_dbus()
+    if nearby:
+        return nearby
     try:
-        run_cmd(["bluetoothctl", "--timeout", "3", "scan", "on"], timeout=5)
         out = run_cmd(["bluetoothctl", "devices"], timeout=2)
-        paired = get_bluetooth_paired()
-        paired_macs = {d["mac"] for d in paired}
-        nearby = []
+        paired_macs = {d["mac"] for d in get_bluetooth_paired()}
+        fallback = []
         for line in out.splitlines():
             p = line.split(" ", 2)
             if len(p) >= 3:
-                mac, name = p[1], p[2]
-                if mac not in paired_macs and not mac.replace(":", "-").lower() == name.lower():
+                mac, raw_name = p[1], p[2].strip()
+                if mac not in paired_macs:
+                    unnamed = _bt_is_unnamed(mac, raw_name, raw_name)
                     info = run_cmd(["bluetoothctl", "info", mac], timeout=2)
-                    nearby.append(_bt_device_entry(mac, name, info))
-        return nearby
+                    entry = _bt_device_entry(mac, "Unknown Device" if unnamed else raw_name, info)
+                    entry["unnamed"] = unnamed
+                    entry["rssi"] = None
+                    entry["hint"] = ""
+                    fallback.append(entry)
+        return fallback
     except Exception:
         return []
 
@@ -1151,9 +1305,11 @@ def forget_bluetooth_device(mac: str):
     run_cmd(["bluetoothctl", "remove", mac], timeout=3)
 
 def pair_bluetooth_device(mac: str):
-    run_cmd(["bluetoothctl", "pair", mac], timeout=10)
+    _bt_stop_discovery()
+    time.sleep(0.25)
+    run_cmd(["bluetoothctl", "pair", mac], timeout=15)
     run_cmd(["bluetoothctl", "trust", mac], timeout=3)
-    run_cmd(["bluetoothctl", "connect", mac], timeout=5)
+    run_cmd(["bluetoothctl", "connect", mac], timeout=6)
 
 _known_bluez_sinks = set()
 
@@ -5410,6 +5566,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
     def hide_panel(self):
         self._stop_controller_poll(close_device=True)
+        self._stop_bt_continuous_scan()
         self._stop_power_poll()
         self.set_visible(False)
         self.stop_timer()
@@ -5419,14 +5576,18 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             self.open_subpage(page)
         else:
             self._stop_controller_poll(close_device=True)
+            self._stop_bt_continuous_scan()
             self.stack.set_visible_child_name("main")
         self.set_visible(True)
         self.present()
         close_other_modals()
         self.grab_page_focus(page)
         self.start_timer()
-        if self.stack.get_visible_child_name() == "bluetooth" and getattr(self, "_bt_active_tab", "bluetooth") == "controllers":
-            self._start_controller_poll()
+        if self.stack.get_visible_child_name() == "bluetooth":
+            if getattr(self, "_bt_active_tab", "bluetooth") == "controllers":
+                self._start_controller_poll()
+            else:
+                self._start_bt_continuous_scan()
         self.schedule_state_refresh(include_subpages=False)
 
     def start_timer(self):
@@ -5834,6 +5995,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
     def go_back_to_main(self):
         self._stop_controller_poll(close_device=True)
+        self._stop_bt_continuous_scan()
         self._stop_power_poll()
         self.stack.set_visible_child_name("main")
         self.grab_page_focus("main")
@@ -5842,9 +6004,11 @@ class ControlCenterWindow(Adw.ApplicationWindow):
     def open_subpage(self, name):
         if name != "bluetooth" and name != "controllers":
             self._stop_controller_poll(close_device=True)
+            self._stop_bt_continuous_scan()
         if name != "power":
             self._stop_power_poll()
         if name == "controllers":
+            self._stop_bt_continuous_scan()
             self.stack.set_visible_child_name("bluetooth")
             self.set_bt_subtab("controllers")
             self.grab_page_focus("controllers")
@@ -5854,10 +6018,13 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             self.refresh_wifi_page(rescan=False)
             self._auto_rescan_wifi_once()
         elif name == "bluetooth":
-            self.refresh_bluetooth_page()
+            self.refresh_bluetooth_page(force_rebuild=True)
             if getattr(self, "_bt_active_tab", "bluetooth") == "controllers":
+                self._stop_bt_continuous_scan()
                 self.refresh_controllers_tab(force_rescan=True)
                 self._start_controller_poll()
+            else:
+                self._start_bt_continuous_scan()
         elif name == "nightlight":
             self.refresh_nightlight_page()
         elif name == "caffeine":
@@ -7103,6 +7270,12 @@ class ControlCenterWindow(Adw.ApplicationWindow):
     def build_bluetooth_page(self):
         self._bt_active_tab = "bluetooth"
         self._bt_scanning = False
+        self._bt_disc_active = False
+        self._bt_scan_phase = "bredr"
+        self._bt_scan_phase_ticks = 0
+        self._bt_poll_timer_id = None
+        self._bt_poll_inflight = False
+        self._bt_last_render_sig = None
         self._pad_list = []
         self._pad_denied = []
         self._pad_loading = False
@@ -7194,10 +7367,10 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         )
         self.bt_footer_radio.append(self.btn_bt_tui)
 
-        self.btn_bt_scan = Gtk.Button(label="Scan")
+        self.btn_bt_scan = Gtk.Button(label="Rescan")
         self.btn_bt_scan.set_css_classes(["wifi-btn-secondary"])
-        self.btn_bt_scan.set_tooltip_text("Scan for nearby Bluetooth devices")
-        _apply_control_affordance(self.btn_bt_scan, "Scan for nearby Bluetooth devices")
+        self.btn_bt_scan.set_tooltip_text("Restart continuous scan for nearby Bluetooth devices")
+        _apply_control_affordance(self.btn_bt_scan, "Restart Bluetooth scan for nearby devices")
         self.btn_bt_scan.connect("clicked", lambda b: self._on_bt_scan_clicked())
         self.bt_footer_radio.append(self.btn_bt_scan)
         page.append(self.bt_footer_radio)
@@ -7215,6 +7388,45 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
         self.stack.add_named(page, "bluetooth")
 
+    def _start_bt_continuous_scan(self):
+        if self._bt_poll_timer_id is None:
+            self._bt_poll_timer_id = GLib.timeout_add(2000, self._on_bt_poll_tick)
+        if not self._bt_disc_active:
+            self._bt_disc_active = True
+            self._bt_scan_phase = "bredr"
+            self._bt_scan_phase_ticks = 0
+            def _kick():
+                if is_bluetooth_on():
+                    _bt_start_discovery("bredr")
+                GLib.idle_add(lambda: (self.refresh_bluetooth_page(force_rebuild=False), False)[1])
+            threading.Thread(target=_kick, daemon=True).start()
+
+    def _stop_bt_continuous_scan(self):
+        if self._bt_poll_timer_id is not None:
+            GLib.source_remove(self._bt_poll_timer_id)
+            self._bt_poll_timer_id = None
+        if self._bt_disc_active:
+            self._bt_disc_active = False
+            threading.Thread(target=_bt_stop_discovery, daemon=True).start()
+
+    def _on_bt_poll_tick(self):
+        if (not self.get_visible()
+                or self.stack.get_visible_child_name() != "bluetooth"
+                or getattr(self, "_bt_active_tab", "bluetooth") != "bluetooth"):
+            self._stop_bt_continuous_scan()
+            return False
+        self._bt_scan_phase_ticks += 1
+        rotate_to = None
+        # Dual-sweep cycle: Classic BR/EDR (6s) <-> BLE (6s) so MT7921/BlueZ
+        # resolves Classic device names immediately instead of stalling in LE-only scan.
+        if self._bt_scan_phase_ticks >= 3:
+            self._bt_scan_phase_ticks = 0
+            self._bt_scan_phase = "le" if self._bt_scan_phase == "bredr" else "bredr"
+            rotate_to = self._bt_scan_phase
+        if not self._bt_poll_inflight:
+            self.refresh_bluetooth_page(force_rebuild=False, ensure_discovery=True, rotate_transport=rotate_to)
+        return True
+
     def _on_bt_scan_clicked(self):
         if self._bt_scanning:
             return
@@ -7222,7 +7434,17 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         if hasattr(self, "btn_bt_scan"):
             self.btn_bt_scan.set_label("Scanning...")
             self.btn_bt_scan.set_sensitive(False)
-        self.refresh_bluetooth_page(rescan=True)
+        def _restart_task():
+            if is_bluetooth_on():
+                _bt_stop_discovery()
+                time.sleep(0.25)
+                self._bt_scan_phase = "bredr"
+                self._bt_scan_phase_ticks = 0
+                _bt_start_discovery("bredr")
+                self._bt_disc_active = True
+            GLib.idle_add(self._start_bt_continuous_scan)
+            GLib.idle_add(lambda: (self.refresh_bluetooth_page(force_rebuild=True), False)[1])
+        threading.Thread(target=_restart_task, daemon=True).start()
 
     def _on_bt_header_refresh(self):
         if getattr(self, "_bt_active_tab", "bluetooth") == "controllers":
@@ -7236,6 +7458,7 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         if vadj:
             vadj.set_value(0.0)
         if tab == "controllers":
+            self._stop_bt_continuous_scan()
             self.btn_bt_tab_radio.set_css_classes(["wifi-seg-btn"])
             self.btn_bt_tab_pad.set_css_classes(["wifi-seg-btn", "is-active"])
             self.bt_radio_view.set_visible(False)
@@ -7254,7 +7477,8 @@ class ControlCenterWindow(Adw.ApplicationWindow):
             self.bt_footer_pad.set_visible(False)
             self.bt_footer_radio.set_visible(True)
             self.lbl_bt_hdr_title.set_text("BLUETOOTH")
-            self.refresh_bluetooth_page(rescan=False)
+            self.refresh_bluetooth_page(force_rebuild=True)
+            self._start_bt_continuous_scan()
 
     def _update_controller_tab_badge(self, count: int = None):
         if count is None:
@@ -7264,17 +7488,48 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         if hasattr(self, "btn_bt_tab_pad"):
             self.btn_bt_tab_pad.set_label(lbl)
 
-    def refresh_bluetooth_page(self, rescan=False):
+    def refresh_bluetooth_page(self, rescan=False, force_rebuild=True, ensure_discovery=False, rotate_transport=None):
+        if self._bt_poll_inflight and not force_rebuild:
+            return
+        self._bt_poll_inflight = True
         def task():
-            ctrl = get_bluetooth_controller()
-            bt_on = ctrl["powered"]
-            paired = get_bluetooth_paired() if bt_on else []
-            nearby = scan_bluetooth_nearby() if (bt_on and rescan) else []
-            pads, _ = discover_gamepads()
-            GLib.idle_add(self._update_bluetooth_ui, bt_on, ctrl, paired, nearby, len(pads))
+            try:
+                objs = _bluez_get_managed_objects()
+                ctrl = get_bluetooth_controller()
+                bt_on = ctrl["powered"]
+                if bt_on and rotate_transport and self._bt_disc_active:
+                    _bt_stop_discovery()
+                    time.sleep(0.2)
+                    _bt_start_discovery(rotate_transport)
+                    objs = _bluez_get_managed_objects()
+                elif bt_on and (rescan or (ensure_discovery and self._bt_disc_active)):
+                    ad_path = _bluez_get_adapter_path(objs)
+                    ad = (objs or {}).get(ad_path, {}).get("org.bluez.Adapter1", {})
+                    if rescan or not bool(ad.get("Discovering", False)):
+                        _bt_start_discovery(self._bt_scan_phase or "bredr")
+                        objs = _bluez_get_managed_objects()
+                paired = get_bluetooth_paired() if bt_on else []
+                nearby = get_bluetooth_nearby_dbus(objs) if bt_on else []
+                discovering = False
+                if bt_on and objs:
+                    ad_path = _bluez_get_adapter_path(objs)
+                    discovering = bool(objs.get(ad_path, {}).get("org.bluez.Adapter1", {}).get("Discovering", False))
+                pads, _ = discover_gamepads()
+                GLib.idle_add(
+                    self._update_bluetooth_ui,
+                    bt_on,
+                    ctrl,
+                    paired,
+                    nearby,
+                    len(pads),
+                    discovering or (bt_on and self._bt_disc_active),
+                    force_rebuild,
+                )
+            finally:
+                self._bt_poll_inflight = False
         threading.Thread(target=task, daemon=True).start()
 
-    def _update_bluetooth_ui(self, bt_on, ctrl, paired, nearby, pad_count=0):
+    def _update_bluetooth_ui(self, bt_on, ctrl, paired, nearby, pad_count=0, discovering=False, force_rebuild=True):
         self._bt_scanning = False
         self._update_controller_tab_badge(pad_count)
         self._syncing_switches = True
@@ -7282,8 +7537,37 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         self._syncing_switches = False
 
         if hasattr(self, "btn_bt_scan"):
-            self.btn_bt_scan.set_label("Scan")
+            self.btn_bt_scan.set_label("Rescan")
             self.btn_bt_scan.set_sensitive(bool(bt_on))
+
+        sig = (
+            bool(bt_on),
+            bool(discovering),
+            ctrl.get("name"),
+            ctrl.get("mac"),
+            bool(ctrl.get("discoverable")),
+            tuple(
+                (d["mac"], d["name"], bool(d.get("connected")), d.get("battery"), d.get("category"))
+                for d in paired
+            ),
+            tuple(
+                (
+                    d["mac"],
+                    d["name"],
+                    bool(d.get("unnamed")),
+                    d.get("hint", ""),
+                    (d["rssi"] // 5) if d.get("rssi") is not None else None,
+                    d.get("category"),
+                )
+                for d in nearby
+            ),
+        )
+        if not force_rebuild and sig == self._bt_last_render_sig:
+            return
+        self._bt_last_render_sig = sig
+
+        vadj = self.bt_body_scroll.get_vadjustment() if hasattr(self, "bt_body_scroll") else None
+        prev_scroll = vadj.get_value() if vadj else 0.0
 
         self._clear_box(self.bt_content_box)
 
@@ -7453,18 +7737,41 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
         self.bt_content_box.append(paired_frame)
 
-        # Nearby devices (after Scan)
-        if nearby:
-            lbl_near = Gtk.Label(label="NEARBY DEVICES", xalign=0)
-            lbl_near.set_css_classes(["wifi-section-lbl"])
-            self.bt_content_box.append(lbl_near)
+        # Nearby unpaired devices (continuously updated while Bluetooth tab is open)
+        near_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_near = Gtk.Label(label="NEARBY DEVICES", xalign=0)
+        lbl_near.set_css_classes(["wifi-section-lbl"])
+        lbl_near.set_hexpand(True)
+        near_hdr.append(lbl_near)
+        if discovering:
+            lbl_scan_st = Gtk.Label(label="Scanning...", xalign=1)
+            lbl_scan_st.set_css_classes(["wifi-hint-lbl"])
+            near_hdr.append(lbl_scan_st)
+        self.bt_content_box.append(near_hdr)
 
-            near_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            near_frame.set_css_classes(["wifi-list-frame"])
+        near_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        near_frame.set_css_classes(["wifi-list-frame"])
+        if not nearby:
+            empty_near = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            empty_near.set_css_classes(["wifi-empty-box"])
+            empty_txt = (
+                "Scanning for nearby unpaired devices..."
+                if discovering
+                else "No nearby devices found. Click Rescan below to search again."
+            )
+            lbl_en = Gtk.Label(label=empty_txt, xalign=0, wrap=True)
+            lbl_en.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl_en.set_css_classes(["wifi-hint-lbl"])
+            empty_near.append(lbl_en)
+            near_frame.append(empty_near)
+        else:
             for idx, dev in enumerate(nearby):
                 item = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
                 item_cls = ["wifi-net-item", "cc-row-pad", "wifi-row-last"] if idx == len(nearby) - 1 else ["wifi-net-item", "cc-row-pad"]
                 item.set_css_classes(item_cls)
+                rssi = dev.get("rssi")
+                rssi_txt = f"{rssi} dBm" if rssi is not None else "Ready to pair"
+                item.set_tooltip_text(f"{dev['name']}\nMAC: {dev['mac']}\nSignal: {rssi_txt}")
 
                 vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 vbox.set_hexpand(True)
@@ -7472,8 +7779,19 @@ class ControlCenterWindow(Adw.ApplicationWindow):
                 lbl_name.set_css_classes(["wifi-net-ssid"])
                 lbl_name.set_ellipsize(Pango.EllipsizeMode.END)
                 lbl_name.set_max_width_chars(20)
-                lbl_stat = Gtk.Label(label=f"{dev.get('category_label', 'Device')} · Ready to pair", xalign=0)
+                if dev.get("unnamed"):
+                    parts = [dev["mac"]]
+                    if dev.get("hint"):
+                        parts.append(dev["hint"])
+                    if rssi is not None:
+                        parts.append(f"{rssi} dBm")
+                    sub_txt = " · ".join(parts)
+                else:
+                    sub_txt = f"{dev.get('category_label', 'Device')} · {rssi_txt}"
+                lbl_stat = Gtk.Label(label=sub_txt, xalign=0)
                 lbl_stat.set_css_classes(["wifi-net-sub"])
+                lbl_stat.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl_stat.set_max_width_chars(28)
                 vbox.append(lbl_name)
                 vbox.append(lbl_stat)
                 item.append(vbox)
@@ -7481,12 +7799,22 @@ class ControlCenterWindow(Adw.ApplicationWindow):
                 btn_pair = Gtk.Button(label="Pair")
                 btn_pair.set_css_classes(["wifi-btn-compact"])
                 btn_pair.set_valign(Gtk.Align.CENTER)
-                _apply_control_affordance(btn_pair, f"Pair {dev['name']}")
+                _apply_control_affordance(btn_pair, f"Pair {dev['name']} ({dev['mac']})")
                 btn_pair.connect("clicked", lambda b, m=dev["mac"]: (self._busy(b), self.on_bt_pair(m)))
                 item.append(btn_pair)
 
                 near_frame.append(item)
-            self.bt_content_box.append(near_frame)
+        self.bt_content_box.append(near_frame)
+
+        if vadj and prev_scroll > 0.0:
+            def _restore_scroll():
+                try:
+                    upper = max(0.0, vadj.get_upper() - vadj.get_page_size())
+                    vadj.set_value(min(prev_scroll, upper))
+                except Exception:
+                    pass
+                return False
+            GLib.idle_add(_restore_scroll)
 
     def _start_controller_poll(self):
         if self._pad_poll_timer_id is None:
@@ -8053,9 +8381,12 @@ class ControlCenterWindow(Adw.ApplicationWindow):
 
     def on_bt_pair(self, mac):
         def task():
+            was_scanning = self._bt_disc_active
             pair_bluetooth_device(mac)
-            time.sleep(1.0)
-            GLib.idle_add(lambda: self.refresh_bluetooth_page(rescan=False))
+            time.sleep(0.8)
+            if was_scanning:
+                _bt_start_discovery()
+            GLib.idle_add(lambda: self.refresh_bluetooth_page(force_rebuild=True))
             GLib.idle_add(self.async_refresh_state)
         threading.Thread(target=task, daemon=True).start()
 
@@ -8063,10 +8394,17 @@ class ControlCenterWindow(Adw.ApplicationWindow):
         if getattr(self, "_syncing_switches", False):
             return False
         def task():
+            if not state:
+                GLib.idle_add(self._stop_bt_continuous_scan)
             set_bluetooth_power(state)
             time.sleep(0.5)
-            GLib.idle_add(self.refresh_bluetooth_page)
-            GLib.idle_add(self.async_refresh_state)
+            def _after():
+                self.refresh_bluetooth_page(force_rebuild=True)
+                if state and self.get_visible() and self.stack.get_visible_child_name() == "bluetooth" and getattr(self, "_bt_active_tab", "bluetooth") == "bluetooth":
+                    self._start_bt_continuous_scan()
+                self.async_refresh_state()
+                return False
+            GLib.idle_add(_after)
         threading.Thread(target=task, daemon=True).start()
         return False
 
