@@ -1008,12 +1008,6 @@ class TrayBarWindow(Gtk.Window):
         self.toggle_cell = TrayToggleCell(self.toggle_drawer)
         self.root.put(self.toggle_cell, MAX_SURFACE_W - CELL_W, 0)
 
-        self.empty_lbl = Gtk.Label(label="No apps")
-        self.empty_lbl.set_css_classes(["tray-empty-cell"])
-        self.empty_lbl.set_size_request(EMPTY_DRAWER_W, BAR_HEIGHT)
-        self.empty_lbl.set_visible(False)
-        self.root.put(self.empty_lbl, MAX_SURFACE_W - EMPTY_DRAWER_W, 0)
-
         self.connect("realize", lambda *_: self._apply_layout())
         self.set_visible(True)
 
@@ -1052,7 +1046,7 @@ class TrayBarWindow(Gtk.Window):
 
     def _full_drawer_width(self) -> int:
         if not self._items:
-            return EMPTY_DRAWER_W
+            return 0
         return min(MAX_SURFACE_W - CELL_W, len(self._items) * CELL_W)
 
     def set_tooltips_enabled(self, enabled: bool) -> None:
@@ -1161,7 +1155,6 @@ class TrayBarWindow(Gtk.Window):
         vis_w = CELL_W + drawer_w
 
         self.root.move(self.toggle_cell, MAX_SURFACE_W - vis_w, 0)
-        self.empty_lbl.set_visible(self._opened and total == 0)
         for idx, cell in enumerate(self._cells):
             cell.set_visible(self._opened)
             if self._opened:
