@@ -46,9 +46,10 @@
 #define DISK_LABEL_X 36
 #define DISK_RIGHT_PAD 12
 #define DISK_MIN_BAR_WIDTH 36
-#define DISK_EJECT_TARGET_WIDTH 20
+#define DISK_EJECT_MIN_TARGET_WIDTH 20
 #define DISK_EJECT_TARGET_HEIGHT 24
 #define DISK_TITLE_FONT "JetBrainsMono Nerd Font 9"
+#define DISK_TITLE_Y 8
 
 typedef struct {
     char     path[512];
@@ -426,17 +427,39 @@ static int disk_title_width(int bar_width, gboolean show_percentage) {
     return bar_width - (show_percentage ? 38 : 0);
 }
 
-static GdkRectangle disk_eject_area(GtkWidget *widget, const char *name,
-                                    int x, int row_y, int name_width) {
+typedef struct {
+    GdkRectangle target;
+    GdkRectangle glyph;
+    int name_width;
+} DiskEjectLayout;
+
+static DiskEjectLayout disk_eject_layout(GtkWidget *widget, const char *name,
+                                        int x, int row_y, int title_width) {
     PangoLayout *layout = gtk_widget_create_pango_layout(widget, name ? name : "");
     PangoFontDescription *font = pango_font_description_from_string(DISK_TITLE_FONT);
     pango_layout_set_font_description(layout, font);
     int width;
     pango_layout_get_pixel_size(layout, &width, NULL);
+
+    /* Use the capital height of the title font so descenders in individual
+       device names don't shift the icon and scaling keeps both aligned. */
+    PangoRectangle cap;
+    pango_layout_set_text(layout, "H", 1);
+    pango_layout_get_pixel_extents(layout, &cap, NULL);
     pango_font_description_free(font);
     g_object_unref(layout);
-    return (GdkRectangle) { x + MIN(width, name_width), row_y + 3,
-                            DISK_EJECT_TARGET_WIDTH, DISK_EJECT_TARGET_HEIGHT };
+
+    int height = MAX(cap.height, 1);
+    int icon_width = (height * 11 + 5) / 10;
+    int gap = (height * 3 + 2) / 4;
+    int target_width = MAX(DISK_EJECT_MIN_TARGET_WIDTH, gap + icon_width + 3);
+    int name_width = MAX(1, title_width - target_width);
+    int end = x + MIN(width, name_width);
+    return (DiskEjectLayout) {
+        .target = { end, row_y + 3, target_width, DISK_EJECT_TARGET_HEIGHT },
+        .glyph = { end + gap, row_y + DISK_TITLE_Y + cap.y, icon_width, height },
+        .name_width = name_width,
+    };
 }
 
 static int disk_spinner_width(void) {
@@ -445,16 +468,19 @@ static int disk_spinner_width(void) {
     return width + 6;
 }
 
-static void draw_disk_eject(cairo_t *cr, const GdkRectangle *area, double color) {
-    int x = area->x + 5;
-    int y = area->y + 6;
+static void draw_disk_eject(cairo_t *cr, const GdkRectangle *glyph, double color) {
+    int x = glyph->x;
+    int y = glyph->y;
+    int bar_height = MAX(1, (glyph->height + 2) / 5);
+    int bar_y = y + glyph->height - bar_height;
+    int triangle_base = bar_y - bar_height;
     cairo_save(cr);
     cairo_set_source_rgb(cr, color, color, color);
-    cairo_move_to(cr, x, y + 6);
-    cairo_line_to(cr, x + 5.5, y);
-    cairo_line_to(cr, x + 11, y + 6);
+    cairo_move_to(cr, x, triangle_base);
+    cairo_line_to(cr, x + glyph->width / 2.0, y);
+    cairo_line_to(cr, x + glyph->width, triangle_base);
     cairo_close_path(cr);
-    cairo_rectangle(cr, x, y + 8, 11, 2);
+    cairo_rectangle(cr, x, bar_y, glyph->width, bar_height);
     cairo_fill(cr);
     cairo_restore(cr);
 }
@@ -487,8 +513,8 @@ static gboolean on_disk_eject_press(GtkWidget *widget, GdkEventButton *event, gp
     gboolean mounted = FALSE;
     double ratio, used, total, free_gb;
     get_iter_disk_stats(model, &iter, &ratio, &used, &total, &free_gb, &mounted);
-    int name_width = disk_title_width(bar_width, mounted && bar_width >= 76) - DISK_EJECT_TARGET_WIDTH;
-    GdkRectangle area = disk_eject_area(widget, name, bar_x, row.y, name_width);
+    int title_width = disk_title_width(bar_width, mounted && bar_width >= 76);
+    const GdkRectangle area = disk_eject_layout(widget, name, bar_x, row.y, title_width).target;
 
     /* Thunar starts its normal eject action on release after a press in the
        trailing hit zone. Send it the corresponding press from the inline icon. */
@@ -588,12 +614,12 @@ static gboolean on_shortcuts_view_draw_after(GtkWidget *widget, cairo_t *cr, gpo
                                         pr, pr, pr, 0, wy + 9, TRUE, right_edge, 0);
                     }
                     if (inline_eject && !busy) {
-                        name_width -= DISK_EJECT_TARGET_WIDTH;
-                        GdkRectangle area = disk_eject_area(widget, raw_name, bar_x, wy, name_width);
-                        draw_disk_eject(cr, &area, nr);
+                        DiskEjectLayout eject = disk_eject_layout(widget, raw_name, bar_x, wy, name_width);
+                        name_width = eject.name_width;
+                        draw_disk_eject(cr, &eject.glyph, nr);
                     }
                     draw_pango_text(cr, widget, raw_name ? raw_name : "", DISK_TITLE_FONT,
-                                    nr, nr, nr, bar_x, wy + 8, FALSE, 0, name_width);
+                                    nr, nr, nr, bar_x, wy + DISK_TITLE_Y, FALSE, 0, name_width);
 
                     /* Shorter rows use fewer blocks to keep the gaps legible. */
                     const int n_segs = CLAMP((bar_w + 2) / 5, 2, 20);
